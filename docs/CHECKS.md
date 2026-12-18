@@ -15,6 +15,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
 | historyWitness | Compare desk membership, booking IDs and selected properties with base SQL. Omit a desk, drop a closed booking, change its holder or duplicate its ID. Also break the view itself. |
 | releaseDelta | Release one of 2,003 bookings. Only its reservation and stock travel. Remove North access and verify eviction. |
+| scopedReads | Compare Oracle’s mounted scopes with the actual collection. Count stock projections on a scoped write, change two locations together, rename shared equipment and withdraw one grant. |
 | droppedDelta | Lose a cancellation during review. The next update must cause a new snapshot and retire the old confirmation. |
 | temporaryCoverage | Give Bob temporary queue and release rights at Downtown. Check North stays unchanged. End coverage while a write waits. Reject both the fresh command and the earlier receipt, retire review and hide the queue. |
 | dataDrivenCatalog | Add an unseen item to one desk using SQL. The native offer, button, live review after a rename, pending command, stored inventory ID, release and recovered receipt must agree. |
@@ -49,6 +50,12 @@ Pass a model object without a command to `./kit oracle drill`. The inspector wal
 Use `./kit oracle drill --witness < case.json` for a bounded collection. Supply `observed` as the full collection model and `expected` as a map from workspace ID to relation names and expected rows. Include empty workspaces. Each named relation must match the exact set of row IDs. Add only the properties you want checked to each expected row. For example, a row with `id` and `customer_id` checks attribution. A mismatch exits with the workspace, relation, row and failing property where available.
 
 Generate the expected facts independently. [historyWitness](../checks/resident.mjs) uses a fixed grant fixture and base tables while the browser reads SQL views. The comparison assumes a stable fixture. A competing write between the two reads can also produce a difference. The ordinary snapshot report makes no claim about omitted desks or history.
+
+### Inspect read scope
+
+`./kit oracle drill --db` lists the workspace page under `reads.one` and the mounted collection views under `reads.across`. `overview_requires` is evaluated separately per location. `reads.relations` shows which relations widen on a grant. The compiler uses these same declarations for the server query. This describes the shared data required by the mount. It cannot infer the minimal fields used by arbitrary Rust code.
+
+Pipe a captured model to `./kit oracle drill` for its `scope`. A collection lists every supplied location ID, even one without a control. Use an independent witness to check for omitted locations.
 
 ### Check which tables refresh a screen
 
@@ -108,7 +115,7 @@ Keep a confirmed base and mark local results as provisional until coverage is kn
 3. Accept a reply only for its live query and scope. Ignore an old reply after a new search. Evict revoked data and refresh authorized coverage on a gap. A full window replacement is valid if a delta cannot be verified.
 4. For a command, show intent immediately and keep confirmed stock separate. Reconcile the receipt and any subscription update by operation ID. The transactional controller remains authoritative. Oracle runs outside the request path.
 
-The host diffs authorized projections per subscription. Use `releaseDelta` to measure decoded bytes separately from database work. Compare reconnect costs, query work and time to confirmed paint before extending this to large collections.
+The host reuses unchanged desks during scoped refreshes and diffs authorized projections per subscription. Use `releaseDelta` to measure decoded bytes separately from database work. Compare reconnect costs, query work and time to confirmed paint before extending this to large collections.
 
 ### Check a multi-workspace read
 

@@ -14,6 +14,8 @@ pub enum Relation<A> {
 pub(super) struct Plan {
     resource: &'static str,
     views: Vec<String>,
+    workspace: &'static str,
+    collection: Vec<&'static str>,
     actions: &'static [&'static str],
     pub(super) relations: serde_json::Value,
     pub(super) projection: String,
@@ -83,15 +85,36 @@ impl Plan {
                 Ok(identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?.to_owned())
             })
             .transpose()?;
+        let collection = M::COLLECTION
+            .map(|mount| {
+                mount
+                    .views
+                    .iter()
+                    .map(|view| view.title)
+                    .chain(mount.together)
+                    .collect()
+            })
+            .unwrap_or_default();
         // Even a currently excluded workspace can supply the next grant deadline.
-        let overview = requires.as_ref().map(|atom| {
-            format!(
-            "SELECT g.*, CASE WHEN g.permissions->'{atom}'='true'::jsonb THEN ({body}) END AS model
-             FROM ({}) g ORDER BY g.title,g.target", workspace_grants()
-        )
-        });
+        // One statement snapshots both authority and all relevant stamps.
+        // The third argument is private subscription state, never a client input.
+        let overview = requires.as_ref().map(|atom| format!(
+            "WITH scopes AS MATERIALIZED (
+               SELECT grants.*,
+                 (permissions->'{atom}'='true'::jsonb) IS TRUE AS admitted,
+                 jsonb_build_array(id,actor,permissions,local.stamp::text,shared.stamp::text) AS version
+               FROM ({}) grants
+               LEFT JOIN c1_stamps local ON local.scope=grants.target::text
+               LEFT JOIN c1_stamps shared ON shared.scope='*'
+             )
+             SELECT g.*, CASE WHEN g.admitted AND g.version IS DISTINCT FROM ($3::jsonb -> g.target::text)
+                 THEN ({body}) END AS model
+             FROM scopes g ORDER BY g.title,g.target", workspace_grants()
+        ));
         Ok(Self {
             resource: M::NAME,
+            workspace: M::SECTION,
+            collection,
             actions: M::Command::NAMES,
             views: seen.into_iter().collect(),
             relations: serde_json::to_value(M::READ)?,
@@ -120,7 +143,15 @@ impl Plan {
             }
         }
         Ok((
-            serde_json::json!({"resource":self.resource, "coverage":"catalog", "routes":routes,"overview_requires":self.requires}),
+            serde_json::json!({
+                "resource": self.resource, "coverage":"catalog", "routes":routes,
+                "overview_requires":self.requires,
+                "reads": {
+                    "one": self.workspace,
+                    "across": self.collection,
+                    "relations": self.relations,
+                }
+            }),
             covered,
         ))
     }

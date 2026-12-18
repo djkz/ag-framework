@@ -61,7 +61,7 @@ Keep the default `Screen::page` for a single workspace. When several views share
 - Use `workspace.page()` to reuse bound sections. For regrouped records, carry `workspace.origin()` with each row and call `row.at(origin)`. Each command goes to its source workspace. Keep selectors narrow by passing only the facts they read.
 - Pass the snapshot model to Oracle to inspect controls for each view. An invalid collection fails inspection.
 
-This experiment supports one combined scope per resource. Switching views uses the same records. The server keeps the previous projection per subscription and reads the next authorized projection in full. Use it for bounded sets.
+This experiment supports one combined scope per resource. Switching views uses the same records. The server keeps the previous projection per subscription. A scoped change refreshes affected workspaces. Access is rechecked for every workspace before reuse. Use it for bounded sets.
 
 Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
 
@@ -83,12 +83,14 @@ Open the task as Editor and Viewer. Complete it as Editor. The viewer should see
 
 `./kit init starter` installs triggers on ordinary tables in the kit’s dedicated schema. For an older installation or after adding tables or changing foreign keys, run `./kit watch starter` with the same `KIT_SCHEMA`. Use only a dedicated kit schema. The installer creates or replaces kit triggers throughout it.
 
+The installer creates the internal `c1_stamps` table. A scoped change updates a stamp in the same transaction. A move touches the source and destination. Shared changes update a common stamp. Stamps support equality checks only. They carry no rows or authority.
+
 The host listens once per process. The installer follows foreign keys to `targets.id`, including matching positions in composite keys. A table with one identifiable workspace column can wake just that workspace. Session and grant edits wake the actor’s open workspaces. Changes to shared tables, ambiguous keys and truncations wake all subscribers in the schema. This assumes workspace-local reads on scoped tables. Cross-workspace joins, external writers outside the schema and arbitrary time-dependent views require separate review.
 
 | Event | Framework behavior |
 | --- | --- |
 | Open or reconnect | Subscribe before reading. Send a fresh authorized snapshot over server-sent events. |
-| Committed change | Send changed keyed rows together. A new scope, changed scalar or unsupported edit requires a snapshot. Loss of all access clears the view. |
+| Committed change | Recheck grants, read changed workspaces and send changed keyed rows together. A new scope, changed scalar or unsupported edit requires a snapshot. Loss of all access clears the view. |
 | Waiting | Release the database connection. Read again at the nearest timed grant boundary, session expiry or 30 seconds. |
 | Confirm | Keep the stream open. The browser requests a minimal POST receipt. A lost reply retains the original request ID for retry. |
 | Listener error | Refresh subscribers and retry the database listener every four seconds. |

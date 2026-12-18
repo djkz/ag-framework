@@ -2,6 +2,8 @@
 use super::*;
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use futures_util::stream;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::{convert::Infallible, future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
     sync::broadcast,
@@ -50,9 +52,12 @@ async fn listen(feed: &Feed) -> Result<(), Error> {
     tokio::select! { result = subscribe => result, result = pump => result }
 }
 
-pub(super) struct Watch {
+// Stamps are useful only alongside the exact authorized records they describe.
+pub(super) struct Watch<M> {
+    revision: Uuid,
+    pub(super) data: Snapshot<Projection<M>>,
     actor: Uuid,
-    targets: Vec<Uuid>,
+    targets: BTreeMap<Uuid, Value>,
     deadline: Instant,
 }
 
@@ -61,44 +66,63 @@ pub(super) async fn snapshot<M: Store>(
     headers: &HeaderMap,
     alias: &str,
     target: Option<Uuid>,
-) -> Result<Option<(Watch, Snapshot<Projection<M>>)>, Error> {
+    previous: Option<&Watch<M>>,
+) -> Result<Option<Watch<M>>, Error> {
     let Some(target) = target else {
         let (Some(query), Some(token)) = (&plan.overview, cookie(headers)) else {
             return Ok(None);
         };
         let db = connect().await?;
         let now = Instant::now();
-        let rows = db.query(query, &[&token, &alias]).await?;
+        let mut known = BTreeMap::new();
+        let mut versions = Value::Null;
+        if let Some(watch) = previous
+            && let Projection::Across { workspaces } = &watch.data.model
+        {
+            versions = serde_json::to_value(&watch.targets)?;
+            known.extend(workspaces.iter().map(|w| (w.target, &w.model)));
+        }
+        let rows = db.query(query, &[&token, &alias, &versions]).await?;
         let Some(first) = rows.first() else {
             return Ok(None);
         };
         let session = first.get("id");
-        let mut watch = Watch {
-            actor: first.get("actor"),
-            targets: vec![],
-            deadline: now + Duration::from_secs(MAX_SILENCE_SECS.into()),
-        };
+        let first_actor = first.get("actor");
+        let mut targets = BTreeMap::new();
+        let mut deadline = now + Duration::from_secs(MAX_SILENCE_SECS.into());
         let mut workspaces = Vec::new();
         for row in rows {
             let millis = row.get::<_, i64>("lifetime").max(0) as u64;
-            watch.deadline = watch.deadline.min(now + Duration::from_millis(millis));
-            if let Some(value) = row.get("model") {
-                let target = row.get("target");
-                let model = decode::<M>(value, row.get("permissions"))?;
-                watch.targets.push(target);
-                workspaces.push(Workspace { target, model });
+            deadline = deadline.min(now + Duration::from_millis(millis));
+            if !row.get::<_, bool>("admitted") {
+                continue;
             }
+            let target: Uuid = row.get("target");
+            let version: Value = row.get("version");
+            let model = match row.get("model") {
+                Some(value) => decode::<M>(value, row.get("permissions"))?,
+                None if versions.get(target.to_string()) == Some(&version) => (*known
+                    .get(&target)
+                    .ok_or("Missing workspace for unchanged revision")?)
+                .clone(),
+                None => return Err("Missing authorized projection".into()),
+            };
+            targets.insert(target, version);
+            workspaces.push(Workspace { target, model });
         }
         if workspaces.is_empty() {
             return Ok(None);
         }
-        return Ok(Some((
-            watch,
-            Snapshot {
+        return Ok(Some(Watch {
+            actor: first_actor,
+            targets,
+            deadline,
+            revision: Uuid::new_v4(),
+            data: Snapshot {
                 session,
                 model: Projection::Across { workspaces },
             },
-        )));
+        }));
     };
     let mut db = connect().await?;
     let tx = db
@@ -112,39 +136,41 @@ pub(super) async fn snapshot<M: Store>(
     };
     let model = read::<M>(plan, &tx, &s).await?;
     let session = s.id;
-    Ok(Some((
-        Watch {
-            actor: s.scope.actor,
-            targets: vec![target],
-            deadline: s.refresh_at,
-        },
-        Snapshot {
+    Ok(Some(Watch {
+        actor: s.scope.actor,
+        targets: BTreeMap::from([(target, Value::Null)]),
+        deadline: s.refresh_at,
+        revision: Uuid::new_v4(),
+        data: Snapshot {
             session,
             model: Projection::One(model),
         },
-    )))
+    }))
 }
 
-struct Subscription {
+struct Subscription<M> {
     alias: String,
     target: Option<Uuid>,
     headers: HeaderMap,
     plan: Arc<Plan>,
     changes: broadcast::Receiver<Option<Uuid>>,
-    next: Option<Watch>,
+    current: Option<Watch<M>>,
 }
-impl Subscription {
-    async fn wait(&mut self) {
-        let Some(watch) = &self.next else {
-            return;
+impl<M> Subscription<M> {
+    async fn wait(&mut self) -> bool {
+        let Some(watch) = &self.current else {
+            return false;
         };
-        // Unrelated desks can stay asleep. A lagged receiver must reload.
+        // Broad wakes, listener gaps and deadlines take a fresh snapshot.
         while let Ok(Ok(Some(id))) = timeout_at(watch.deadline, self.changes.recv()).await {
-            if id == watch.actor || watch.targets.contains(&id) || Instant::now() >= watch.deadline
-            {
-                break;
+            if Instant::now() >= watch.deadline {
+                return false;
+            }
+            if id == watch.actor || watch.targets.contains_key(&id) {
+                return true;
             }
         }
+        false
     }
 }
 
@@ -162,44 +188,45 @@ pub(super) fn updates<M: Store + Screen>(
         headers,
         target,
         changes: feed.subscribe(),
-        next: None,
+        current: None,
     };
-    let events = stream::unfold(
-        Some((sub, None::<(Uuid, Snapshot<Projection<M>>)>)),
-        |state| async move {
-            let (mut sub, prev) = state?;
-            sub.wait().await;
-            // A single new snapshot covers every commit already queued.
-            sub.changes = sub.changes.resubscribe();
-            let (update, next) =
-                match snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target).await {
-                    Ok(Some((s, snap))) => {
-                        sub.next = Some(s);
-                        let revision = Uuid::new_v4();
-                        let update = prev
-                            .and_then(|(base, old)| {
-                                delta::between(&old, &snap).map(|edits| Refresh::Delta {
-                                    base,
-                                    revision,
-                                    edits,
-                                })
-                            })
-                            .unwrap_or_else(|| Refresh::Snapshot {
-                                revision,
-                                data: snap.clone(),
-                            });
-                        (update, Some((sub, Some((revision, snap)))))
-                    }
-                    Ok(None) => (Refresh::Revoked, None),
-                    Err(error) => {
-                        eprintln!("Refresh failed: {error}");
-                        return None;
-                    }
-                };
-            let event = Event::default().json_data(update).ok()?;
-            Some((Ok::<_, Infallible>(event), next))
-        },
-    );
+    let events = stream::unfold(Some(sub), |state| async move {
+        let mut sub = state?;
+        let reuse = sub.wait().await;
+        // The statement sees all commits before its snapshot, even if one hint
+        // covers a transaction that touched multiple workspaces.
+        sub.changes = sub.changes.resubscribe();
+        let previous = sub.current.as_ref().filter(|_| reuse);
+        let fresh = snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target, previous).await;
+        let (update, next) = match fresh {
+            Ok(Some(watch)) => {
+                let revision = watch.revision;
+                let update = sub
+                    .current
+                    .as_ref()
+                    .and_then(|old| {
+                        delta::between(&old.data, &watch.data).map(|edits| Refresh::Delta {
+                            base: old.revision,
+                            revision,
+                            edits,
+                        })
+                    })
+                    .unwrap_or_else(|| Refresh::Snapshot {
+                        revision,
+                        data: watch.data.clone(),
+                    });
+                sub.current = Some(watch);
+                (update, Some(sub))
+            }
+            Ok(None) => (Refresh::Revoked, None),
+            Err(error) => {
+                eprintln!("Refresh failed: {error}");
+                return None;
+            }
+        };
+        let event = Event::default().json_data(update).ok()?;
+        Some((Ok::<_, Infallible>(event), next))
+    });
     (
         [("x-accel-buffering", "no")],
         Sse::new(events).keep_alive(Default::default()),

@@ -283,3 +283,83 @@ export async function droppedDelta({ open, sql }) {
 	await expect(staff.locator(".record")).toHaveCount(2);
 	assert.equal(sql("select count(*) from receipts"), "3");
 }
+
+// Count evaluation of stock values on the server. A small SSE payload alone
+// cannot distinguish selective SQL from diffing an entire collection.
+export async function scopedReads({ open, sql, catalog }) {
+	const plan = JSON.parse(catalog().stdout);
+	assert.equal(plan.reads.one, "Tool desk");
+	const inspect = async (page) =>
+		JSON.parse(
+			execFileSync("target/debug/drill", ["--oracle"], {
+				input: JSON.stringify(await read(page)),
+			}),
+		);
+	const personal = await open("Alice", "Downtown");
+	const local = await inspect(personal);
+	assert.deepEqual(local.scope, { one: plan.reads.one });
+	await personal.context().close();
+	assert.equal(plan.overview_requires, "read_queue");
+	assert.deepEqual(plan.reads.relations, [
+		{ list: "stock" },
+		{ owned: ["customers", "read_queue"] },
+		{ owned: ["reservations", "read_queue"] },
+	]);
+	sql(`create sequence north_reads minvalue 0 start 0;
+        create sequence downtown_reads minvalue 0 start 0;
+        alter view read_stock rename to actual_stock;
+        create view read_stock as select target_id,owner_id,sort_key,id,equipment_id,name,units,
+        active + case when target_id=(select id from targets where title='North')
+            then 0*nextval('north_reads') else 0*nextval('downtown_reads') end as active
+        from actual_stock;`);
+	const reads = () =>
+		JSON.parse(
+			sql(
+				"select json_build_array((select last_value from downtown_reads),(select last_value from north_reads))",
+			),
+		);
+	const staff = await open("Staff", "Customers");
+	const initial = await inspect(staff);
+	assert.deepEqual(plan.reads.across, initial.navigation);
+	assert.equal(initial.scope.requires, plan.overview_requires);
+	assert.equal(initial.scope.across.length, 2);
+	await staff.getByRole("link", { name: "Inventory", exact: true }).click();
+	const area = staff.getByRole("region", { name: "Inventory", exact: true });
+	const desk = (name) =>
+		area.locator("section").filter({ hasText: name + " · Equipment" });
+	await expect(desk("Downtown")).toContainText("Drill");
+	await expect(desk("North")).toContainText("Drill");
+	const before = reads();
+	assert(before.every((n) => n > 0));
+	const drill = sql("select id from equipment where name='Drill'");
+	const update = (name) =>
+		`update inventory set units=units+10 where desk=(select id from targets where title='${name}') and equipment='${drill}';`;
+	sql(update("Downtown"));
+	await expect(desk("Downtown")).toContainText("11 available");
+	const after = reads();
+	assert(after[0] > before[0]);
+	assert.equal(after[1], before[1], "Downtown refreshed North in Postgres");
+	console.log(
+		"Projected stock rows after Downtown update",
+		after.map((v, i) => v - before[i]),
+	);
+	// Both desks changed in one commit. One notification cannot stand in for the set.
+	sql(update("North") + update("Downtown"));
+	await expect(desk("North")).toContainText("13 available");
+	await expect(desk("Downtown")).toContainText("21 available");
+	sql("update equipment set name='Hand drill' where name='Drill'");
+	for (const name of ["Downtown", "North"])
+		await expect(desk(name)).toContainText("Hand drill");
+	sql(
+		"update access set permissions=permissions-'read_queue' where actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')",
+	);
+	await expect(desk("North")).toHaveCount(0);
+	const scoped = await inspect(staff);
+	assert.deepEqual(scoped.scope.across, [
+		sql("select id from targets where title='Downtown'"),
+	]);
+	const permitted = reads();
+	sql(update("Downtown"));
+	await expect(desk("Downtown")).toContainText("31 available");
+	assert.equal(reads()[1], permitted[1], "a hidden location was read");
+}

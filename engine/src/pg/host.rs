@@ -187,11 +187,11 @@ async fn snapshot<M: Store + Screen>(
         )
             .into_response());
     }
-    let (_, snapshot) = live::snapshot::<M>(&plan, &headers, &alias, target)
+    let snapshot = live::snapshot::<M>(&plan, &headers, &alias, target, None)
         .await
         .map_err(fail)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    Ok((PRIVATE, Json(snapshot)).into_response())
+    Ok((PRIVATE, Json(snapshot.data)).into_response())
 }
 
 async fn submit<M: Store>(

@@ -107,9 +107,19 @@ pub(crate) fn inspect<M: Screen>(
             }
             views.push(json!({"title":page.title,"controls":controls}));
         }
-        return Ok(
-            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","witness":checked,"controls":views[0]["controls"],"views":views,"navigation":resident.titles().collect::<Vec<_>>(),"actions":<M::Command as crate::Actions>::NAMES}),
-        );
+        let scope = match &resident {
+            crate::Resident::One(_) => json!({"one":M::SECTION}),
+            crate::Resident::Collection(records) => json!({
+                "across":records.iter().map(|w|w.target).collect::<Vec<_>>(),
+                "requires":M::COLLECTION.map(|c|c.requires),
+            }),
+        };
+        return Ok(json!({
+            "resource":M::NAME, "scope":scope, "relations":relations, "coverage":"snapshot",
+            "witness":checked, "controls":views[0]["controls"], "views":views,
+            "navigation":resident.titles().collect::<Vec<_>>(),
+            "actions":<M::Command as crate::Actions>::NAMES,
+        }));
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)
         .map_err(|e| format!("{} expects [model, command] · {e}", M::NAME))?;

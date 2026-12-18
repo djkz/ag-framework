@@ -874,6 +874,6 @@ The decision about the saw is perfectly correct. The browser check catches the m
 
 A new way to group existing bookings needs a selector, a display label and a choice of what belongs on each row. The framework keeps the existing subscription and sends each command to its source. The same permission and review logic applies wherever the control appears.
 
-The author still defines when a collection is trustworthy. A stock count cannot establish that a closed booking was returned. Use [an independent witness](CHECKS.md#check-coverage) for claims about history. A write keeps the subscription open. The host still reads the full projection before it identifies changed rows. See [the experiment and its limits](RESIDENT.md).
+The author still defines when a collection is trustworthy. A stock count cannot establish that a closed booking was returned. Use [an independent witness](CHECKS.md#check-coverage) for claims about history. A write keeps the subscription open. A Downtown write rechecks grants across the collection and can reuse unchanged North records. The host still reads all of Downtown before it identifies changed rows. See [the experiment and its limits](RESIDENT.md).
 
 [Full benchmark schedules and limits](CHECKS.md) · [Start a clean project](START.md)
