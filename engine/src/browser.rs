@@ -7,49 +7,25 @@ use replica::{Replica, Status};
 // Only the mounted page can supply commands. Custom layouts receive finished controls.
 fn bind<M: Screen>(
     app: Replica<M>,
-    model: &M,
-    page: crate::Page<crate::Form<M::Command>>,
+    model: &Projection<M>,
+    page: crate::Page<crate::Form<At<M::Command>>>,
 ) -> crate::Page<AnyView> {
-    let render = |form: crate::Form<M::Command>| {
+    let render = |form: crate::Form<At<M::Command>>| {
         form.0
             .into_iter()
-            .filter_map(|command| button(app, model, command))
+            .filter_map(|command| button(app, model.resolve(&command)?, command))
             .collect_view()
             .into_any()
     };
-    let sections = page
-        .sections
-        .into_iter()
-        .map(|s| Section {
-            title: s.title,
-            empty: s.empty,
-            summary: s.summary,
-            rows: s
-                .rows
-                .into_iter()
-                .map(|r| Row {
-                    record: r.record,
-                    title: r.title,
-                    details: r.details,
-                    form: render(r.form),
-                })
-                .collect(),
-        })
-        .collect();
-    crate::Page {
-        title: page.title,
-        intro: page.intro,
-        form: render(page.form),
-        sections,
-    }
+    page.map_forms(render)
 }
 
 fn button<M: Screen>(
     app: Replica<M>,
     model: &M,
-    command: M::Command,
+    command: At<M::Command>,
 ) -> Option<impl IntoView + use<M>> {
-    let offer = offer(model, &command);
+    let offer = offer(model, &command.command);
     if offer.presentation == Presentation::Hidden {
         return None;
     }
@@ -69,10 +45,10 @@ fn button<M: Screen>(
 fn review<M: Screen>(
     app: Replica<M>,
     model: &M,
-    proposal: Intent<M::Command>,
+    proposal: Intent<At<M::Command>>,
 ) -> impl IntoView + use<M> {
     let Intent { id, command } = proposal;
-    let offer = offer(model, &command);
+    let offer = offer(model, &command.command);
     let title = offer.label;
     let reason = offer.refusal.as_ref().map(M::refusal);
     view! {
@@ -125,34 +101,20 @@ pub fn screen<M: Screen>() {
     })
 }
 
-fn views<M: Screen>(model: &M, hash: &str) -> (usize, Vec<Destination<M::Command>>) {
-    let pages: Vec<_> = std::iter::once(("", model.page()))
-        .chain(model.related())
-        .collect();
-    let active = pages
-        .iter()
-        .position(|(path, _)| *path == hash.trim_start_matches('#'))
-        .unwrap_or(0);
-    (active, pages)
-}
-
 fn workspace<M: Screen, V: IntoView + 'static>(
     app: Replica<M>,
-    model: &M,
+    model: &Projection<M>,
     render: &impl Fn(crate::Page<AnyView>) -> V,
 ) -> AnyView {
-    if let Some(proposal) = app.review.get() {
-        return review(app, model, proposal).into_any();
+    if let Some(proposal) = app.review.get()
+        && let Some(source) = model.resolve(&proposal.command)
+    {
+        return review(app, source, proposal).into_any();
     }
-    let (active, mut pages) = views(model, &app.route.get());
-    let tabs = (pages.len() > 1).then(|| {
-        let links = pages.iter().enumerate().map(|(index, (path, page))| {
-            view! {<a href=format!("#{path}") aria-current=(active == index).then_some("page")>{page.title.clone()}</a>}
-        }).collect_view();
-        view! {<nav class="views" aria-label="Workspace views">{links}</nav>}
-    });
-    let body = render(bind(app, model, pages.swap_remove(active).1));
-    view! { {tabs}{body} }.into_any()
+    model
+        .page(app.target)
+        .map(|page| render(bind(app, model, page)))
+        .into_any()
 }
 
 pub fn screen_with<M: Screen, V: IntoView + 'static>(
@@ -163,14 +125,12 @@ pub fn screen_with<M: Screen, V: IntoView + 'static>(
     let root = window.document().unwrap().get_element_by_id("app").unwrap();
     root.set_text_content(None);
     let path = window.location().pathname().unwrap();
-    let target = path.rsplit('/').next().unwrap().parse::<Uuid>().unwrap();
+    let target = match path.rsplit('/').next().unwrap() {
+        "overview" => None,
+        id => Some(id.parse::<Uuid>().unwrap()),
+    };
     leptos::mount::mount_to(root.unchecked_into(), move || {
         let app = Replica::<M>::new(target);
-        let listener = window_event_listener_untyped("hashchange", move |_| {
-            app.review.set(None);
-            app.route.set(window.location().hash().unwrap_or_default());
-        });
-        on_cleanup(move || listener.remove());
         app.follow();
         let page = move || app.model.with(|m| m.as_ref().map(|model| workspace(app, model, &render)));
         view!{

@@ -34,7 +34,7 @@ Follow the [toolchain and database setup](docs/START.md#run-locally). In this ch
 ./kit run drill
 ```
 
-Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Use `Staff` with password `Staff` at Downtown to open **Customers**. Each customer’s current reservations appear above their history. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
+Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Sign in as `Staff` with password `Staff`. Open **Customers** from the workspace picker to see current reservations and history across all permitted locations. Each booking keeps its own location’s permissions. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
 
 For a desk created with the earlier kit, run `./kit watch drill` once in its dedicated schema and restart the rebuilt host. This installs [change notifications](engine/watch.sql) without recreating the data.
 

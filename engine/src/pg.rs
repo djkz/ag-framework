@@ -52,6 +52,46 @@ struct Session {
     permissions: serde_json::Value,
     refresh_at: tokio::time::Instant,
 }
+fn grants(scope: &str, write: bool) -> String {
+    let (hold_terms, hold_subject) = if write {
+        ("FOR SHARE", "FOR SHARE OF s,a")
+    } else {
+        ("", "")
+    };
+    // A clock boundary can change authority without a database write.
+    let lifetime = if write {
+        "0::bigint".to_owned()
+    } else {
+        format!(
+            "ceil(1000 * extract(epoch FROM least(
+          statement_timestamp()+interval '{MAX_SILENCE_SECS} seconds',
+          (SELECT expires_at FROM sessions WHERE id=s.id),
+          (SELECT min(edge) FROM timed_grants g,
+            LATERAL (VALUES (g.starts_at),(g.ends_at)) AS edges(edge)
+            WHERE g.actor=s.actor AND g.target=t.id AND edge>statement_timestamp())
+          ) - statement_timestamp()))::bigint"
+        )
+    };
+    format!(
+        "SELECT s.id,s.actor,a.permissions || coalesce((
+            SELECT jsonb_object_agg(term.atom,true) FROM (
+                SELECT g.atom FROM timed_grants g WHERE g.actor=s.actor AND g.target=t.id
+                 AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp()
+                 {hold_terms}
+            ) term
+         ), '{{}}'::jsonb) AS permissions, {lifetime} AS lifetime, t.id AS target, t.title {scope} {hold_subject}"
+    )
+}
+
+fn workspace_grants() -> String {
+    grants(
+        "FROM signed_in s LEFT JOIN access a ON s.actor=a.actor
+        LEFT JOIN targets t ON t.id=a.target
+        WHERE s.token_hash=sha256(uuid_send($1)) AND s.name=$2",
+        false,
+    )
+}
+
 async fn authorize(
     tx: &Db<'_>,
     headers: &HeaderMap,
@@ -76,35 +116,8 @@ async fn authorize(
             return Ok(None);
         }
     }
-    let (hold_terms, hold_subject) = if write {
-        ("FOR SHARE", "FOR SHARE OF s,a")
-    } else {
-        ("", "")
-    };
-    // A clock boundary can change authority without a database write.
-    let lifetime = if write {
-        "0::bigint".to_owned()
-    } else {
-        format!(
-            "ceil(1000 * extract(epoch FROM least(
-          statement_timestamp()+interval '{MAX_SILENCE_SECS} seconds',
-          (SELECT expires_at FROM sessions WHERE id=s.id),
-          (SELECT min(edge) FROM timed_grants g,
-            LATERAL (VALUES (g.starts_at),(g.ends_at)) AS edges(edge)
-            WHERE g.actor=s.actor AND g.target=t.id AND edge>statement_timestamp())
-          ) - statement_timestamp()))::bigint"
-        )
-    };
     let now = tokio::time::Instant::now();
-    let sql = format!(
-        "SELECT s.id,s.actor,a.permissions || coalesce((
-            SELECT jsonb_object_agg(term.atom,true) FROM (
-                SELECT g.atom FROM timed_grants g WHERE g.actor=s.actor AND g.target=t.id
-                 AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp()
-                 {hold_terms}
-            ) term
-         ), '{{}}'::jsonb), {lifetime} {scope} {hold_subject}"
-    );
+    let sql = grants(scope, write);
     Ok(tx
         .query_opt(&sql, &[&token, &alias, &target])
         .await?
@@ -135,8 +148,12 @@ async fn read<M: Store>(plan: &Plan, tx: &Db<'_>, s: &Session) -> Result<M, Erro
             &[&s.scope.target, &s.scope.actor, &s.permissions],
         )
         .await?;
-    let model: M = serde_json::from_value(r.try_get(0)?)?;
-    if serde_json::to_value(model.permissions())? != s.permissions {
+    decode::<M>(r.try_get(0)?, s.permissions.clone())
+}
+
+fn decode<M: Store>(value: serde_json::Value, permissions: serde_json::Value) -> Result<M, Error> {
+    let model: M = serde_json::from_value(value)?;
+    if serde_json::to_value(model.permissions())? != permissions {
         return Err("projection permissions differ from the current scoped grant".into());
     }
     Ok(model)

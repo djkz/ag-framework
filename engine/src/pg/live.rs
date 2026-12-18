@@ -50,12 +50,56 @@ async fn listen(feed: &Feed) -> Result<(), Error> {
     tokio::select! { result = subscribe => result, result = pump => result }
 }
 
+pub(super) struct Watch {
+    actor: Uuid,
+    targets: Vec<Uuid>,
+    deadline: Instant,
+}
+
 pub(super) async fn snapshot<M: Store>(
     plan: &Plan,
     headers: &HeaderMap,
     alias: &str,
-    target: Uuid,
-) -> Result<Option<(Session, Snapshot<M>)>, Error> {
+    target: Option<Uuid>,
+) -> Result<Option<(Watch, Snapshot<Projection<M>>)>, Error> {
+    let Some(target) = target else {
+        let (Some(query), Some(token)) = (&plan.overview, cookie(headers)) else {
+            return Ok(None);
+        };
+        let db = connect().await?;
+        let now = Instant::now();
+        let rows = db.query(query, &[&token, &alias]).await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let session = first.get("id");
+        let mut watch = Watch {
+            actor: first.get("actor"),
+            targets: vec![],
+            deadline: now + Duration::from_secs(MAX_SILENCE_SECS.into()),
+        };
+        let mut workspaces = Vec::new();
+        for row in rows {
+            let millis = row.get::<_, i64>("lifetime").max(0) as u64;
+            watch.deadline = watch.deadline.min(now + Duration::from_millis(millis));
+            if let Some(value) = row.get("model") {
+                let target = row.get("target");
+                let model = decode::<M>(value, row.get("permissions"))?;
+                watch.targets.push(target);
+                workspaces.push(Workspace { target, model });
+            }
+        }
+        if workspaces.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some((
+            watch,
+            Snapshot {
+                session,
+                model: Projection::Across { workspaces },
+            },
+        )));
+    };
     let mut db = connect().await?;
     let tx = db
         .build_transaction()
@@ -68,25 +112,36 @@ pub(super) async fn snapshot<M: Store>(
     };
     let model = read::<M>(plan, &tx, &s).await?;
     let session = s.id;
-    Ok(Some((s, Snapshot { session, model })))
+    Ok(Some((
+        Watch {
+            actor: s.scope.actor,
+            targets: vec![target],
+            deadline: s.refresh_at,
+        },
+        Snapshot {
+            session,
+            model: Projection::One(model),
+        },
+    )))
 }
 
 struct Subscription {
     alias: String,
-    target: Uuid,
+    target: Option<Uuid>,
     headers: HeaderMap,
     plan: Arc<Plan>,
     changes: broadcast::Receiver<Option<Uuid>>,
-    next: Option<(Uuid, Instant)>,
+    next: Option<Watch>,
 }
 impl Subscription {
     async fn wait(&mut self) {
-        let Some((actor, deadline)) = self.next else {
+        let Some(watch) = &self.next else {
             return;
         };
         // Unrelated desks can stay asleep. A lagged receiver must reload.
-        while let Ok(Ok(Some(id))) = timeout_at(deadline, self.changes.recv()).await {
-            if id == actor || id == self.target || Instant::now() >= deadline {
+        while let Ok(Ok(Some(id))) = timeout_at(watch.deadline, self.changes.recv()).await {
+            if id == watch.actor || watch.targets.contains(&id) || Instant::now() >= watch.deadline
+            {
                 break;
             }
         }
@@ -97,7 +152,7 @@ pub(super) fn updates<M: Store>(
     plan: Arc<Plan>,
     feed: Feed,
     alias: String,
-    target: Uuid,
+    target: Option<Uuid>,
     headers: HeaderMap,
 ) -> Response {
     // Subscribe before reading. Hold no transaction or database connection between updates.
@@ -117,7 +172,7 @@ pub(super) fn updates<M: Store>(
         let (update, next) =
             match snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target).await {
                 Ok(Some((s, snap))) => {
-                    sub.next = Some((s.scope.actor, s.refresh_at));
+                    sub.next = Some(s);
                     (Refresh::Snapshot(snap), Some(sub))
                 }
                 Ok(None) => (Refresh::Revoked, None),

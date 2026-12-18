@@ -108,14 +108,22 @@ async fn home<M: Screen>(
     if !valid(&name) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let Some(targets) = account::workspaces(&headers, &name).await.map_err(fail)? else {
+    let Some(menu) = account::workspaces::<M>(&headers, &name)
+        .await
+        .map_err(fail)?
+    else {
         return Ok(Redirect::to("/").into_response());
     };
-    let mut body = format!("<p>Signed in as {name}</p><h1>Choose a workspace</h1>");
-    if targets.is_empty() {
-        body.push_str("<p role=\"status\">No workspaces available.</p>")
+    let mut body = format!("<p>Signed in as {name}</p>");
+    if let Some(title) = menu.overview {
+        body.push_str(&format!(r#"<h1>{}</h1><a class="workspace" href="/p/{name}/overview">{}</a><h2>Workspaces</h2>"#,escape(M::SECTION),escape(title)));
+    } else {
+        body.push_str("<h1>Choose a workspace</h1>");
     }
-    for (target, title) in targets {
+    if menu.targets.is_empty() {
+        body.push_str(r#"<p role="status">No workspaces available.</p>"#)
+    }
+    for (target, title) in menu.targets {
         body.push_str(&format!(
             r#"<a class="workspace" href="/p/{name}/{target}">{}</a>"#,
             escape(&title)
@@ -124,19 +132,29 @@ async fn home<M: Screen>(
     Ok((PRIVATE, shell::<M>(Some(&name), body)).into_response())
 }
 async fn page<M: Screen>(
-    Path((name, target)): Path<(String, Uuid)>,
+    Path((name, target)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     if !valid(&name) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut db = connect().await.map_err(fail)?;
-    let tx = db.transaction().await.map_err(|e| fail(e.into()))?;
-    if authorize(&tx, &headers, &name, target, false)
-        .await
-        .map_err(fail)?
-        .is_none()
-    {
+    let loader =
+        r#"<p>Opening…</p><script type="module">import init from '/app.js';await init();</script>"#;
+    let allowed = if target == "overview" && M::OVERVIEW.is_some() {
+        account::workspaces::<M>(&headers, &name)
+            .await
+            .map_err(fail)?
+            .is_some_and(|menu| menu.overview.is_some())
+    } else {
+        let target = target.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+        let mut db = connect().await.map_err(fail)?;
+        let tx = db.transaction().await.map_err(|e| fail(e.into()))?;
+        authorize(&tx, &headers, &name, target, false)
+            .await
+            .map_err(fail)?
+            .is_some()
+    };
+    if !allowed {
         return Ok((
             StatusCode::FORBIDDEN,
             PRIVATE,
@@ -147,16 +165,18 @@ async fn page<M: Screen>(
         )
             .into_response());
     }
-    let loader =
-        r#"<p>Opening…</p><script type="module">import init from '/app.js';await init();</script>"#;
     Ok((PRIVATE, shell::<M>(Some(&name), loader.into())).into_response())
 }
 async fn snapshot<M: Store>(
     Extension(plan): Extension<Arc<Plan>>,
     Extension(feed): Extension<live::Feed>,
-    Path((alias, target)): Path<(String, Uuid)>,
+    Path((alias, target)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
+    let target = match target.as_str() {
+        "overview" if plan.overview.is_some() => None,
+        _ => Some(target.parse().map_err(|_| StatusCode::NOT_FOUND)?),
+    };
     if headers
         .get("accept")
         .is_some_and(|h| h == "text/event-stream")

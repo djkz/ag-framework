@@ -136,10 +136,15 @@ pub enum Change {
     Cancel(ReservationId),
 }
 
+pub struct Booking<'a> {
+    pub desk: &'a c1::Workspace<Desk>,
+    pub reservation: &'a Reservation,
+}
+
 #[derive(Default)]
 pub struct CustomerHistory<'a> {
-    pub current: Vec<&'a Reservation>,
-    pub past: Vec<&'a Reservation>,
+    pub current: Vec<Booking<'a>>,
+    pub past: Vec<Booking<'a>>,
 }
 
 pub enum ReservationState {
@@ -185,22 +190,34 @@ impl Desk {
         }
     }
 
-    // Actor names are unique. The authorized queue is already ordered newest first.
-    pub fn customers(&self) -> Option<std::collections::BTreeMap<&str, CustomerHistory<'_>>> {
-        if let History::Personal = self.history() {
-            return None;
-        }
+    // Account names are unique. Reservation numbers are global, even across desks.
+    pub fn customers(
+        desks: &[c1::Workspace<Self>],
+    ) -> std::collections::BTreeMap<&str, CustomerHistory<'_>> {
         let mut customers = std::collections::BTreeMap::new();
-        for r in &self.reservations {
-            let history = customers
-                .entry(r.customer.as_str())
-                .or_insert_with(CustomerHistory::default);
-            match r.state() {
-                ReservationState::Reserved => history.current.push(r),
-                ReservationState::Released | ReservationState::Cancelled => history.past.push(r),
+        for desk in desks {
+            for r in &desk.model.reservations {
+                let history = customers
+                    .entry(r.customer.as_str())
+                    .or_insert_with(CustomerHistory::default);
+                let booking = Booking {
+                    desk,
+                    reservation: r,
+                };
+                match r.state() {
+                    ReservationState::Reserved => history.current.push(booking),
+                    ReservationState::Released | ReservationState::Cancelled => {
+                        history.past.push(booking)
+                    }
+                }
             }
         }
-        Some(customers)
+        for history in customers.values_mut() {
+            for list in [&mut history.current, &mut history.past] {
+                list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
+            }
+        }
+        customers
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {
@@ -442,8 +459,7 @@ impl Desk {
             .unwrap_or("Unavailable equipment")
     }
 
-    fn booking(&self, r: &Reservation) -> Row<Form<Command>> {
-        let title = format!("{} · {} #{}", self.name(r.inventory), r.customer, r.number);
+    fn booking(&self, r: &Reservation, title: String) -> Row<Form<Command>> {
         let status = match r.state() {
             ReservationState::Reserved => "Reserved",
             ReservationState::Released => "Released",
@@ -458,42 +474,53 @@ impl Desk {
     }
 }
 
+const CUSTOMERS: &str = "Customers";
+
+fn customers_page(desks: &[c1::Workspace<Desk>]) -> c1::OverviewPage<Command> {
+    let customers = Desk::customers(desks);
+    let mut page = Page::new(CUSTOMERS).intro("Current reservations and history");
+    if customers.is_empty() {
+        return page.section(Section::new("Reservations", []).empty("No customers yet."));
+    }
+    for (name, history) in customers {
+        let summary = format!(
+            "{} current · {} past",
+            history.current.len(),
+            history.past.len()
+        );
+        let rows = history.current.into_iter().chain(history.past).map(|b| {
+            let desk = &b.desk.model;
+            let r = b.reservation;
+            let title = format!("{} · {} #{}", desk.name(r.inventory), desk.title, r.number);
+            desk.booking(r, title).at(b.desk)
+        });
+        page = page.section(Section::new(name, rows).summary(summary));
+    }
+    page
+}
+
 impl Screen for Desk {
     fn page(&self) -> Page<Form<Command>> {
         let stock = self.stock.iter().map(|s| {
             Row::new(&s.name, form_for(s.id)).detail(format!("{} available", s.available()))
         });
-        let bookings = self.reservations.iter().map(|r| self.booking(r));
+        let bookings = self.reservations.iter().map(|r| {
+            self.booking(
+                r,
+                format!("{} · {} #{}", self.name(r.inventory), r.customer, r.number),
+            )
+        });
         Page::new(&self.title)
             .intro(format!("{} · Pickup location", self.actor))
             .section(Section::new("Equipment", stock))
             .section(Section::new(self.history_title(), bookings).empty("No reservations yet."))
     }
 
-    fn related(&self) -> Vec<c1::Destination<Command>> {
-        let Some(customers) = self.customers() else {
-            return vec![];
-        };
-        let mut page = Page::new("Customers")
-            .intro(format!("{} · Current reservations and history", self.title));
-        if customers.is_empty() {
-            page = page.section(Section::new("Reservations", []).empty("No customers yet."));
-        }
-        for (name, history) in customers {
-            let summary = format!(
-                "{} current · {} past",
-                history.current.len(),
-                history.past.len()
-            );
-            let rows = history
-                .current
-                .into_iter()
-                .chain(history.past)
-                .map(|r| self.booking(r));
-            page = page.section(Section::new(name, rows).summary(summary));
-        }
-        vec![("customers", page)]
-    }
+    const OVERVIEW: Option<c1::Overview<Self>> = Some(c1::Overview {
+        title: CUSTOMERS,
+        requires: Atom::ReadQueue,
+        page: customers_page,
+    });
 
     const SECTION: &'static str = "Tool desk";
     fn context(&self) -> String {
@@ -547,9 +574,15 @@ The view still chooses the queue heading and the text for a released record. It 
 
 ### Add a second way to release a drill
 
-Staff want to answer “What does Alice have out, and what did she have before?” Start at `Desk::customers`. It returns `None` for personal history. With queue access it groups the desk’s existing reservations by the unique account name and splits each group into current and past. An empty queue still gives Staff an empty Customers page. Someone who has never booked at this desk has no entry.
+Alice has a drill at Downtown and another at North. Staff cover both queues and can release equipment only at Downtown. Which button should they see?
 
-In `Screen::related`, each group becomes a section. Both pages call `booking`, so both bind `form_for(r.id)` to the same reservation. The read grant makes the page available. The separate release grant determines whether the action appears. Opening the page changes the URL fragment and reuses the current subscription. This works because the queue already includes the desk’s full history. A paged queue would need a separate authorized read.
+Start with `Screen::OVERVIEW`. Its `requires` atom selects the workspaces that may contribute to **Customers**. One SQL statement evaluates current grants and projects each eligible desk. The browser receives one live snapshot containing those workspaces, each with its own permissions. Someone who has never booked has no entry.
+
+`Desk::customers` groups the reservations by unique account name. It keeps the source workspace alongside every record and orders current and past items separately by the global booking number. The view calls the same `booking` helper as the queue. The one extra step is `.at(b.desk)`. It binds the form to the workspace that supplied the row.
+
+Now the Downtown button can open the usual review, even from the global page. Confirm sends the original Release command to Downtown. A reply from that desk alone cannot refresh the whole overview, so the browser resumes the combined subscription. North’s booking stays visible without a Release button. Withdrawing queue access to North removes its records and closes an open North review.
+
+The [customers check](../checks/drill.mjs) exercises this case, including a lost reply and a grant that expires while the page is open. Feed the overview model to `./kit oracle drill` to see each candidate’s source target, policy and offer. This exercise still reads full authorized desk models. A large directory with many desks would need a narrower projection.
 
 What happened to the rest of `client.tsx`?
 
@@ -593,11 +626,11 @@ export KIT_SCHEMA=desk_tutorial
 PORT=5204 ./kit run drill
 ```
 
-Open [the desk](http://localhost:5204/) in three tabs. Log in as **Alice**, **Bob** and **Staff**, one per tab. Each demo password is the exact username. Choose **Downtown** in each tab. The session cookie is scoped to that person's path. Signing Alice out leaves Bob and Staff signed in.
+Open [the desk](http://localhost:5204/) in three tabs. Log in as **Alice**, **Bob** and **Staff**, one per tab. Each demo password is the exact username. Choose **Downtown** in the Alice and Bob tabs. Leave Staff at the workspace picker. The session cookie is scoped to that person's path. Signing Alice out leaves Bob and Staff signed in.
 
-1. Alice and Bob both choose **Reserve Drill**. Staff still see one available. Review holds nothing.
+1. Alice and Bob both choose **Reserve Drill**. The desk still has one available. Review holds nothing.
 2. Alice confirms. The server streams Bob a fresh snapshot that disables confirmation. If Bob beats the refresh, the server refuses his write. Either way he gets no reservation.
-3. Staff open **Customers**, choose Alice’s **Release Drill** and cancel the review. The drill stays reserved. Open it again and confirm. Alice’s current count drops to zero and her booking stays visible as **Released**. Bob can now take the drill.
+3. From the workspace picker, Staff open **Customers**, choose Alice’s **Release Drill** and cancel the review. The drill stays reserved. Open it again and confirm. Alice’s current count drops to zero and her booking stays visible as **Released**. Bob can now take the drill.
 4. Return to Alice's tab. The history says **Released**. Alice sees no entry for Bob.
 
 What updated Bob’s tab? Both tabs use the same `/state` endpoint. Alice’s confirmation is a POST. Bob has an open GET for server-sent events. [Postgres triggers](../engine/watch.sql) signal a committed change at Downtown. The [host](../engine/src/pg/live.rs) reads Downtown again with Bob’s permissions. Bob gets the new count while Alice’s reservation stays private. No feature code publishes events.
@@ -692,13 +725,13 @@ These are source lines from the two implementations, including blank lines. The 
 
 | Feature responsibility | TypeScript v1 | Rust |
 | --- | ---: | ---: |
-| Model and domain types | 30 | 196 |
+| Model and domain types | 30 | 213 |
 | Store and read query | 143 | 55 |
 | Separate wire schema | 30 | 0 |
-| Client and page together | 253 | 110 |
-| **Comparable subtotal** | **456** | **361** |
+| Client and page together | 253 | 120 |
+| **Comparable subtotal** | **456** | **388** |
 
-The Rust package also has seven lines of mounting, 35 lines of tables and fixtures (the 15 lines of views count toward reads), eight of reminder SQL and 17 of package configuration. That brings it to **428 lines** before tests and shared framework code. The TypeScript comparison excluded its server, fixture, reusable controls, delivery code and checks.
+The Rust package also has seven lines of mounting, 35 lines of tables and fixtures (the 15 lines of views count toward reads), eight of reminder SQL and 17 of package configuration. That brings it to **455 lines** before tests and shared framework code. The TypeScript comparison excluded its server, fixture, reusable controls, delivery code and checks.
 
 I would keep the Rust store boundary and the single review binding. The model also carries forward the named business steps from TypeScript. The remaining handoff to review is the SQL. A typed offer can still come from a query that returns too many rows.
 

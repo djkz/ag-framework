@@ -79,10 +79,15 @@ pub enum Change {
     Cancel(ReservationId),
 }
 
+pub struct Booking<'a> {
+    pub desk: &'a c1::Workspace<Desk>,
+    pub reservation: &'a Reservation,
+}
+
 #[derive(Default)]
 pub struct CustomerHistory<'a> {
-    pub current: Vec<&'a Reservation>,
-    pub past: Vec<&'a Reservation>,
+    pub current: Vec<Booking<'a>>,
+    pub past: Vec<Booking<'a>>,
 }
 
 pub enum ReservationState {
@@ -119,22 +124,34 @@ impl Desk {
         }
     }
 
-    // Actor names are unique. The authorized queue is already ordered newest first.
-    pub fn customers(&self) -> Option<std::collections::BTreeMap<&str, CustomerHistory<'_>>> {
-        if let History::Personal = self.history() {
-            return None;
-        }
+    // Account names are unique. Reservation numbers are global, even across desks.
+    pub fn customers(
+        desks: &[c1::Workspace<Self>],
+    ) -> std::collections::BTreeMap<&str, CustomerHistory<'_>> {
         let mut customers = std::collections::BTreeMap::new();
-        for r in &self.reservations {
-            let history = customers
-                .entry(r.customer.as_str())
-                .or_insert_with(CustomerHistory::default);
-            match r.state() {
-                ReservationState::Reserved => history.current.push(r),
-                ReservationState::Released | ReservationState::Cancelled => history.past.push(r),
+        for desk in desks {
+            for r in &desk.model.reservations {
+                let history = customers
+                    .entry(r.customer.as_str())
+                    .or_insert_with(CustomerHistory::default);
+                let booking = Booking {
+                    desk,
+                    reservation: r,
+                };
+                match r.state() {
+                    ReservationState::Reserved => history.current.push(booking),
+                    ReservationState::Released | ReservationState::Cancelled => {
+                        history.past.push(booking)
+                    }
+                }
             }
         }
-        Some(customers)
+        for history in customers.values_mut() {
+            for list in [&mut history.current, &mut history.past] {
+                list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
+            }
+        }
+        customers
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {

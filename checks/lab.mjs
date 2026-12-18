@@ -29,14 +29,12 @@ export async function read(page) {
 }
 export async function verifyControls(page) {
 	const model = await read(page);
-	const { coverage, controls: home, related } = JSON.parse(
+	const { coverage, controls } = JSON.parse(
 		execFileSync("target/debug/" + page.app, ["--oracle"], {
 			input: JSON.stringify(model),
 		}),
 	);
 	assert.equal(coverage, "snapshot");
-	const path = new URL(page.url()).hash.slice(1);
-	const controls = related.find((view) => view.path === path)?.controls ?? home;
 	const visible = controls.filter((c) => c.offer.presentation !== "hidden");
 	const buttons = page.getByRole("main").getByRole("button");
 	await expect(buttons).toHaveCount(visible.length);

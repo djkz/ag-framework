@@ -17,6 +17,8 @@ pub(super) struct Plan {
     actions: &'static [&'static str],
     pub(super) relations: serde_json::Value,
     pub(super) projection: String,
+    pub(super) overview: Option<String>,
+    pub(super) requires: Option<String>,
 }
 fn identifier(key: &str) -> Result<&str, Error> {
     if key.is_empty()
@@ -30,7 +32,7 @@ fn identifier(key: &str) -> Result<&str, Error> {
     Ok(key)
 }
 impl Plan {
-    pub fn compile<M: Store>() -> Result<Self, Error> {
+    pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut seen = BTreeSet::new();
         let mut parts = Vec::new();
         for relation in M::READ {
@@ -42,34 +44,60 @@ impl Plan {
                     let atom = serde_json::to_value(atom)?;
                     let key = identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?;
                     let scope = format!(
-                        "r.owner_id IS NOT NULL AND (r.owner_id=$2 OR ($3::jsonb -> '{key}')='true'::jsonb)"
+                        "r.owner_id IS NOT NULL AND (r.owner_id=g.actor OR (g.permissions -> '{key}')='true'::jsonb)"
                     );
-                    (*name, scope, " || jsonb_build_object('mine',r.owner_id=$2)")
+                    (
+                        *name,
+                        scope,
+                        " || jsonb_build_object('mine',r.owner_id=g.actor)",
+                    )
                 }
             };
             identifier(name)?;
             let view = format!("read_{name}");
-            if !seen.insert(view.clone()) || matches!(name, "title" | "access" | "actor") {
+            if !seen.insert(view.clone())
+                || matches!(name, "title" | "access" | "actor" | "workspaces")
+            {
                 return Err(format!("Reserved or duplicate read {name}").into());
             }
-            let source = format!("FROM {view} r WHERE r.target_id=$1 AND {scope}");
+            let source = format!("FROM {view} r WHERE r.target_id=g.target AND {scope}");
             let data = format!("(to_jsonb(r) - 'target_id' - 'owner_id' - 'sort_key'){extra}");
             parts.push(match relation {
                 Relation::Detail(_) => format!("(SELECT {data} {source})"),
                 _ => format!("jsonb_build_object('{name}',(SELECT coalesce(jsonb_agg({data} ORDER BY r.sort_key,r.id),'[]') {source}))"),
             });
         }
-        parts.push("jsonb_build_object('title',t.title,'actor',u.name,'access',$3::jsonb)".into());
-        let projection = format!(
-            "SELECT {} FROM targets t JOIN actors u ON u.id=$2 WHERE t.id=$1",
+        parts.push(
+            "jsonb_build_object('title',t.title,'actor',u.name,'access',g.permissions)".into(),
+        );
+        let body = format!(
+            "SELECT {} FROM targets t JOIN actors u ON u.id=g.actor WHERE t.id=g.target",
             parts.join("\n || ")
         );
+        let projection = format!(
+            "SELECT ({body}) FROM (SELECT $1::uuid AS target, $2::uuid AS actor, $3::jsonb AS permissions) g"
+        );
+        let requires = M::OVERVIEW
+            .map(|o| -> Result<String, Error> {
+                let atom = serde_json::to_value(o.requires)?;
+                Ok(identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?.to_owned())
+            })
+            .transpose()?;
+        // Even a currently excluded workspace can supply the next grant deadline.
+        let overview = requires.as_ref().map(|atom| {
+            format!(
+            "SELECT g.*, CASE WHEN g.permissions->'{atom}'='true'::jsonb THEN ({body}) END AS model
+             FROM ({}) g ORDER BY g.title,g.target", workspace_grants()
+        )
+        });
         Ok(Self {
             resource: M::NAME,
             actions: M::Command::NAMES,
             views: seen.into_iter().collect(),
             relations: serde_json::to_value(M::READ)?,
             projection,
+            overview,
+            requires,
         })
     }
 
@@ -87,9 +115,12 @@ impl Plan {
         // Prepare the real query without executing it or disclosing an actor's rows.
         if covered {
             tx.prepare(&self.projection).await?;
+            if let Some(sql) = &self.overview {
+                tx.prepare(sql).await?;
+            }
         }
         Ok((
-            serde_json::json!({"resource":self.resource, "coverage":"catalog", "routes":routes}),
+            serde_json::json!({"resource":self.resource, "coverage":"catalog", "routes":routes,"overview_requires":self.requires}),
             covered,
         ))
     }

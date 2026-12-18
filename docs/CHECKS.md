@@ -11,7 +11,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | loginAndScope | Start with a login form. A wrong password creates no session. Omit a denied desk from the list and refuse both its HTML and data. Sign Alice out and go Back. Bob keeps access until expiry. |
 | independentGrants | Give Bob queue visibility at Downtown only. Check the projected rows, Oracle's observed permission dependencies, the absent release control and the refused command. |
 | ownerCancellation | Verify the resting controls for owner, queue reader and staff. Only the owner can cancel. An open staff review retires and its stale command cannot release the cancelled reservation. Replay returns the original receipt and no reminder is sent. |
-| customers | Group current, cancelled and released bookings by customer. Compare the release command on both pages. Dismiss one review, confirm the next and check the other customer’s booking. Check desk isolation, a personal deep link, Back, Forward and losing queue access. |
+| customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
 | temporaryCoverage | Give Bob temporary queue and release rights at Downtown. Check North stays unchanged. End coverage while a write waits. Reject both the fresh command and the earlier receipt, retire review and hide the queue. |
 | dataDrivenCatalog | Add an unseen item to one desk using SQL. The native offer, button, live review after a rename, pending command, stored inventory ID, release and recovered receipt must agree. |
 | replacedInventory | Replace stock with the same label and a new ID. The old command refuses and creates no receipt. |
@@ -38,7 +38,7 @@ The result includes the label Reserve Drill and the refusal Unavailable. Change 
 
 ### Inspect a whole screen
 
-Pass a model object without a command to `./kit oracle drill`. The inspector walks bound forms in `Screen::page` and each page from `Screen::related` for that snapshot. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
+Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It walks `Screen::OVERVIEW` and reports the source target alongside every command. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
 
 ### Check which tables refresh a screen
 
@@ -55,7 +55,7 @@ A missing trigger should produce a `gap` and exit 1. A connection or query error
 
 ### Trace a resource through the UI and storage
 
-Pipe the same input into `./kit oracle drill`. [The inspector](../engine/src/oracle.rs) changes one scalar at a time, then recomputes the [same offer](../engine/src/lib.rs) that drives the browser. It reports changes to the label, refusal, presentation and mounted row titles. `rows: []` means no control on any page in this snapshot binds the supplied command. A bound command can still be hidden. For unsigned numbers the probe tries zero, one and up to eight numeric values from sibling fields. This can reveal a threshold such as two active reservations on two units. It samples up to 256 decodable edits. Skipped edits include invalid enum substitutions and edits beyond that budget. No effect in this sample proves nothing about other inputs. A missing edge cannot justify skipping a test.
+Pipe the same input into `./kit oracle drill`. [The inspector](../engine/src/oracle.rs) changes one scalar at a time, then recomputes the [same offer](../engine/src/lib.rs) that drives the browser. It reports changes to the label, refusal, presentation and mounted row titles. `rows: []` means no control on this workspace page binds the supplied command. A bound command can still be hidden. For unsigned numbers the probe tries zero, one and up to eight numeric values from sibling fields. This can reveal a threshold such as two active reservations on two units. It samples up to 256 decodable edits. Skipped edits include invalid enum substitutions and edits beyond that budget. No effect in this sample proves nothing about other inputs. A missing edge cannot justify skipping a test.
 
 The separate catalog schedule uses a real database and browser to challenge those observations. It pauses a confirmation before the request reaches Postgres. The user sees Pending while the database still has no booking. A UUID in an offer identifies the desk's stock row. Changing a name never changes the target.
 

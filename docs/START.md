@@ -52,7 +52,11 @@ Every projection view must supply `target_id` and `owner_id`. Detail and List ta
 
 ## Render the page
 
-For another view of the same authorized data, implement `Screen::related`. Return a list of `(path, page)` pairs with unique, nonempty paths such as `"completed"`. The default is an empty list. The browser uses each page title as its link label, keeps the subscription open and closes any review on navigation. An unavailable path falls back to the main page. Scope data in the store and authorize commands in the model. Hiding a link cannot protect data. Oracle lists each path and its bound controls under `related`.
+For a page across workspaces, set `Screen::OVERVIEW` to `Some(Overview { title, requires, page })`. The kit supports one overview per resource. The required permission atom selects which workspaces contribute. The link appears on the workspace picker when at least one qualifies. Reserve the field name `workspaces` for this snapshot.
+
+The page function takes `&[Workspace<Self>]` and returns `OverviewPage<Command>`. Read each source through `workspace.model` and bind each row with `row.at(workspace)`. Keep the source with the record when grouping or sorting. Each action uses its source’s policy, review and transaction. Never pool grants across workspaces. Oracle reports the target for each control when given the overview model. A single-model command probe covers just that workspace.
+
+The overview reads all qualifying models in one statement. It uses one stream and refreshes at the earliest relevant grant boundary. Use it for bounded sets. It does not implement pagination or delta transfer.
 
 Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
 

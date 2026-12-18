@@ -1,4 +1,5 @@
-//! A page composes bound forms. The browser and inspector walk the same rows.
+use crate::{At, Resource, Uuid, Workspace};
+// A page composes bound forms. The browser and inspector walk the same rows.
 pub trait Actions {
     const NAMES: &'static [&'static str];
 }
@@ -10,6 +11,14 @@ pub fn form_for<K, C: ActionsFor<K>>(key: K) -> Form<C> {
     Form(C::bind(key))
 }
 impl<C> Form<C> {
+    pub(crate) fn at(self, target: Uuid) -> Form<At<C>> {
+        Form(
+            self.0
+                .into_iter()
+                .map(|command| At { target, command })
+                .collect(),
+        )
+    }
     pub fn single(command: C) -> Self {
         Self(vec![command])
     }
@@ -35,6 +44,9 @@ impl<C> Row<Form<C>> {
             record: true,
             ..Self::new(title, form)
         }
+    }
+    pub fn at<M: Resource<Command = C>>(self, source: &Workspace<M>) -> Row<Form<At<C>>> {
+        self.map_form(|form| form.at(source.target))
     }
     pub fn detail(mut self, value: impl Into<String>) -> Self {
         self.details.push(value.into());
@@ -98,5 +110,36 @@ impl<C> Page<Form<C>> {
         let root = self.form.0.iter().map(|c| (self.title.as_str(), c));
         let rows = self.sections.iter().flat_map(|s| &s.rows);
         root.chain(rows.flat_map(|r| r.form.0.iter().map(|c| (r.title.as_str(), c))))
+    }
+}
+
+impl<F> Row<F> {
+    fn map_form<G>(self, f: impl FnOnce(F) -> G) -> Row<G> {
+        Row {
+            record: self.record,
+            title: self.title,
+            details: self.details,
+            form: f(self.form),
+        }
+    }
+}
+
+impl<F> Page<F> {
+    pub(crate) fn map_forms<G>(self, f: impl Fn(F) -> G) -> Page<G> {
+        Page {
+            title: self.title,
+            intro: self.intro,
+            form: f(self.form),
+            sections: self
+                .sections
+                .into_iter()
+                .map(|s| Section {
+                    title: s.title,
+                    empty: s.empty,
+                    summary: s.summary,
+                    rows: s.rows.into_iter().map(|row| row.map_form(&f)).collect(),
+                })
+                .collect(),
+        }
     }
 }

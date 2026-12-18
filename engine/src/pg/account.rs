@@ -53,27 +53,40 @@ pub(super) async fn sign_in(
 pub(super) fn valid(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
-pub(super) async fn workspaces(
+pub(super) struct Menu {
+    pub targets: Vec<(Uuid, String)>,
+    pub overview: Option<&'static str>,
+}
+pub(super) async fn workspaces<M: Screen>(
     headers: &HeaderMap,
     name: &str,
-) -> Result<Option<Vec<(Uuid, String)>>, Error> {
+) -> Result<Option<Menu>, Error> {
     let Some(token) = cookie(headers) else {
         return Ok(None);
     };
     let db = connect().await?;
-    let rows = db.query(
-        "SELECT t.id,t.title FROM signed_in s LEFT JOIN access a ON a.actor=s.actor
-        LEFT JOIN targets t ON t.id=a.target WHERE s.token_hash=sha256(uuid_send($1)) AND s.name=$2 ORDER BY t.title,t.id",
-        &[&token,&name],
-    ).await?;
+    let query = format!("{} ORDER BY t.title,t.id", workspace_grants());
+    let rows = db.query(&query, &[&token, &name]).await?;
     if rows.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        rows.into_iter()
-            .filter_map(|r| Some((r.get::<_, Option<Uuid>>(0)?, r.get(1))))
-            .collect(),
-    ))
+    let mut menu = Menu {
+        targets: Vec::new(),
+        overview: None,
+    };
+    for row in rows {
+        let Some(id) = row.get::<_, Option<Uuid>>("target") else {
+            continue;
+        };
+        menu.targets.push((id, row.get("title")));
+        if let Some(page) = M::OVERVIEW {
+            let grants: Permissions<M::Atom> = serde_json::from_value(row.get("permissions"))?;
+            if grants.holds(page.requires) {
+                menu.overview = Some(page.title);
+            }
+        }
+    }
+    Ok(Some(menu))
 }
 pub(super) async fn sign_out(headers: &HeaderMap, name: &str) -> Result<(), Error> {
     if let Some(token) = cookie(headers) {

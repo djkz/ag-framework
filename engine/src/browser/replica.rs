@@ -19,16 +19,24 @@ pub enum Status {
     Offline,
 }
 
+impl<C> Intent<At<C>> {
+    fn unscoped(&self) -> Intent<&C> {
+        Intent {
+            id: self.id,
+            command: &self.command.command,
+        }
+    }
+}
+
 pub struct Replica<M: Screen> {
-    pub route: RwSignal<String>,
-    pub model: RwSignal<Option<M>>,
+    pub model: RwSignal<Option<Projection<M>>>,
     pub status: RwSignal<Status>,
     pub message: RwSignal<String>,
-    pub review: RwSignal<Option<Intent<M::Command>>>,
-    target: Uuid,
+    pub review: RwSignal<Option<Intent<At<M::Command>>>>,
+    pub target: Option<Uuid>,
     session: StoredValue<Option<Uuid>>,
     endpoint: StoredValue<String>,
-    flight: StoredValue<Flight<M::Command>>,
+    flight: StoredValue<Flight<At<M::Command>>>,
     stream: StoredValue<Option<AbortHandle>>,
 }
 impl<M: Screen> Copy for Replica<M> {}
@@ -39,9 +47,8 @@ impl<M: Screen> Clone for Replica<M> {
 }
 
 impl<M: Screen> Replica<M> {
-    pub fn new(target: Uuid) -> Self {
+    pub fn new(target: Option<Uuid>) -> Self {
         Self {
-            route: RwSignal::new(window().location().hash().unwrap_or_default()),
             model: RwSignal::new(None),
             status: RwSignal::new(Status::Loading),
             message: RwSignal::new(String::new()),
@@ -82,14 +89,16 @@ impl<M: Screen> Replica<M> {
         format!("c1:{}:{}", session, self.endpoint.get_value())
     }
 
-    fn apply(self, model: M) {
+    fn apply(self, model: Projection<M>) {
         // A withdrawn offer retires its open review, even if it later returns.
         if self.review.with_untracked(|current| {
             current.as_ref().is_some_and(|intent| {
-                let (active, pages) = super::views(&model, &self.route.get_untracked());
-                let page = &pages[active].1;
-                offer(&model, &intent.command).presentation == Presentation::Hidden
-                    || !page.controls().any(|(_, cmd)| cmd == &intent.command)
+                let at = &intent.command;
+                model.resolve(at).is_none_or(|source| {
+                    offer(source, &at.command).presentation == Presentation::Hidden
+                }) || model
+                    .page(self.target)
+                    .is_none_or(|page| !page.controls().any(|(_, cmd)| cmd == at))
             })
         }) {
             self.review.set(None);
@@ -104,13 +113,22 @@ impl<M: Screen> Replica<M> {
         self.status.set(Status::Forbidden);
     }
 
-    fn receive(self, snapshot: Snapshot<M>) {
+    fn receive(self, snapshot: Snapshot<Projection<M>>) {
         if self.session.get_value() != Some(snapshot.session) {
             self.forget();
             self.session.set_value(Some(snapshot.session));
-            if let Ok(intent) =
-                SessionStorage::get::<Intent<M::Command>>(&self.slot(snapshot.session))
-            {
+            let slot = self.slot(snapshot.session);
+            let pending = match self.target {
+                Some(target) => SessionStorage::get::<Intent<M::Command>>(&slot).map(|i| Intent {
+                    id: i.id,
+                    command: At {
+                        target,
+                        command: i.command,
+                    },
+                }),
+                None => SessionStorage::get::<Intent<At<M::Command>>>(&slot),
+            };
+            if let Ok(intent) = pending {
                 self.flight.set_value(Flight::Uncertain(intent))
             }
         }
@@ -166,7 +184,7 @@ impl<M: Screen> Replica<M> {
             deadline = MAX_SILENCE_SECS * 1000 + 5000;
         }
     }
-    pub fn act(self, command: M::Command) {
+    pub fn act(self, command: At<M::Command>) {
         if self.status.get_untracked() != Status::Ready {
             return;
         }
@@ -175,7 +193,12 @@ impl<M: Screen> Replica<M> {
         };
         if let Some(intent) = self.flight.try_update_value(|f| f.begin(command)).flatten() {
             // Journal once. An uncertain command already has a durable identity in this tab.
-            if SessionStorage::set(self.slot(session), &intent).is_err() {
+            let slot = self.slot(session);
+            let saved = match self.target {
+                Some(_) => SessionStorage::set(slot, intent.unscoped()),
+                None => SessionStorage::set(slot, &intent),
+            };
+            if saved.is_err() {
                 self.flight.set_value(Flight::Idle);
                 self.message
                     .set("Could not save this request. Nothing was sent.".into());
@@ -189,7 +212,7 @@ impl<M: Screen> Replica<M> {
             self.send(intent)
         }
     }
-    fn send(self, intent: Intent<M::Command>) {
+    fn send(self, intent: Intent<At<M::Command>>) {
         let Some(session) = self.session.get_value() else {
             return;
         };
@@ -199,7 +222,8 @@ impl<M: Screen> Replica<M> {
         // Give the gesture immediate feedback without predicting a scarce unit.
         let pending = self.model.with_untracked(|m| {
             m.as_ref()
-                .map(|model| format!("{} · Pending", model.label(&intent.command)))
+                .and_then(|model| model.resolve(&intent.command))
+                .map(|model| format!("{} · Pending", model.label(&intent.command.command)))
                 .unwrap_or_else(|| "Pending".to_owned())
         });
         self.message.set(pending);
@@ -207,9 +231,13 @@ impl<M: Screen> Replica<M> {
         let slot = self.slot(session);
         spawn_local(async move {
             let result = async {
-                let response = gloo_net::http::Request::post(&self.endpoint.get_value())
+                let target = intent.command.target;
+                let path = self.endpoint.get_value();
+                let base = path.rsplitn(3, '/').nth(2)?;
+                let intent = intent.unscoped();
+                let response = gloo_net::http::Request::post(&format!("{base}/{target}/state"))
                     .abort_signal(Some(&web_sys::AbortSignal::timeout_with_u32(12000)))
-                    .json(&serde_json::json!({"session":session,"target":self.target,"intent":intent}))
+                    .json(&serde_json::json!({"session":session,"target":target,"intent":intent}))
                     .ok()?
                     .send()
                     .await
@@ -247,12 +275,22 @@ impl<M: Screen> Replica<M> {
                     model
                 }
                 Outcome::Forbidden => {
-                    self.revoked();
+                    if self.target.is_some() {
+                        self.revoked();
+                    } else {
+                        self.status.set(Status::Loading);
+                        self.follow();
+                    }
                     return;
                 }
             };
-            self.apply(model);
-            self.status.set(Status::Ready);
+            if self.target.is_some() {
+                self.apply(Projection::One(model));
+                self.status.set(Status::Ready);
+            } else {
+                // A single write response cannot speak for the other workspaces.
+                self.status.set(Status::Loading);
+            }
             self.follow();
         })
     }

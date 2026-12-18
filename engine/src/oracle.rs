@@ -42,41 +42,37 @@ fn probe(value: &Value, path: &str, siblings: &[u64], visit: &mut impl FnMut(&st
 }
 
 fn rows<M: Screen>(model: &M, command: &M::Command) -> Vec<String> {
-    let mut names = Vec::new();
-    for (path, page) in std::iter::once(("", model.page())).chain(model.related()) {
-        for (title, bound) in page.controls() {
-            if bound == command {
-                names.push(if path.is_empty() {
-                    title.to_owned()
-                } else {
-                    format!("{path} / {title}")
-                });
-            }
-        }
-    }
-    names
+    model
+        .page()
+        .controls()
+        .filter(|(_, c)| *c == command)
+        .map(|(title, _)| title.to_owned())
+        .collect()
 }
 
 pub(crate) fn inspect<M: Screen>(trace: bool, relations: &Value) -> Result<Value, String> {
     let input: Value = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
     if trace && input.is_object() {
-        let model: M = serde_json::from_value(input).map_err(|e| e.to_string())?;
-        let controls = |page: &crate::Page<crate::Form<M::Command>>| {
-            page.controls()
-                .map(|(row, command)| {
-                    let policy = model.policy(command);
-                    let offer = offer(&model, command);
-                    json!({"row": row, "command": command, "policy": policy, "offer": offer})
-                })
-                .collect::<Vec<_>>()
-        };
-        let related: Vec<_> = model
-            .related()
-            .into_iter()
-            .map(|(path, page)| json!({"path":path,"title":page.title,"controls":controls(&page)}))
-            .collect();
+        let data: crate::Projection<M> =
+            serde_json::from_value(input).map_err(|e| e.to_string())?;
+        let one = matches!(data, crate::Projection::One(_));
+        let page = data
+            .page(one.then_some(Uuid::nil()))
+            .ok_or("Invalid overview scope")?;
+        let mut controls = Vec::new();
+        for (row, at) in page.controls() {
+            let model = data.resolve(at).ok_or("Control has no source workspace")?;
+            let command = &at.command;
+            let policy = model.policy(command);
+            let offer = offer(model, command);
+            let mut item = json!({"row":row,"command":command,"policy":policy,"offer":offer});
+            if !one {
+                item["target"] = json!(at.target);
+            }
+            controls.push(item);
+        }
         return Ok(
-            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":controls(&model.page()),"related":related,"actions":<M::Command as crate::Actions>::NAMES}),
+            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":controls,"actions":<M::Command as crate::Actions>::NAMES}),
         );
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)

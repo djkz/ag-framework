@@ -56,13 +56,30 @@ fn offer<M: Screen>(model: &M, command: &M::Command) -> Offer<M::Refusal> {
     }
 }
 
-pub type Destination<C> = (&'static str, Page<Form<C>>);
+/// A cross-workspace read never combines permissions. Each form retains its source.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workspace<M> {
+    target: Uuid,
+    pub model: M,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct At<C> {
+    target: Uuid,
+    command: C,
+}
+
+pub type OverviewPage<C> = Page<Form<At<C>>>;
+type OverviewBuilder<M> = fn(&[Workspace<M>]) -> OverviewPage<<M as Resource>::Command>;
+pub struct Overview<M: Resource> {
+    pub title: &'static str,
+    pub requires: M::Atom,
+    pub page: OverviewBuilder<M>,
+}
 
 pub trait Screen: Resource + PartialEq {
     fn page(&self) -> Page<Form<Self::Command>>;
-    fn related(&self) -> Vec<Destination<Self::Command>> {
-        Vec::new()
-    }
+    const OVERVIEW: Option<Overview<Self>> = None;
     const SECTION: &'static str;
     fn context(&self) -> String {
         Self::SECTION.to_owned()
@@ -74,6 +91,41 @@ pub trait Screen: Resource + PartialEq {
     fn refusal(reason: &Self::Refusal) -> &'static str;
 }
 pub mod delivery;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Projection<M> {
+    Across { workspaces: Vec<Workspace<M>> },
+    One(M),
+}
+impl<M: Screen> Projection<M> {
+    fn resolve(&self, at: &At<M::Command>) -> Option<&M> {
+        match self {
+            Self::One(model) => Some(model),
+            Self::Across { workspaces } => workspaces
+                .iter()
+                .find(|w| w.target == at.target)
+                .map(|w| &w.model),
+        }
+    }
+    fn page(&self, target: Option<Uuid>) -> Option<Page<Form<At<M::Command>>>> {
+        match (self, target) {
+            (Self::One(model), Some(id)) => Some(model.page().map_forms(|form| form.at(id))),
+            (Self::Across { workspaces }, None) => {
+                let overview = M::OVERVIEW?;
+                if workspaces.is_empty()
+                    || workspaces
+                        .iter()
+                        .any(|w| !w.model.permissions().holds(overview.requires))
+                {
+                    return None;
+                }
+                Some((overview.page)(workspaces))
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

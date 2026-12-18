@@ -235,57 +235,95 @@ await run("drill", [
 	},
 	async function customers({ open, sql }) {
 		const alice = await open("Alice");
-		const bob = await open("Bob");
+		const home = (page) => page.getByRole("link", { name: "Tool desk", exact: true });
+		const north = await open("Alice", "North", 390, alice.context());
 		const staff = await open("Staff");
-		const customers = (p) => p.getByRole("link", { name: "Customers", exact: true });
-		await expect(customers(alice)).toHaveCount(0);
+		const link = (p) => p.getByRole("link", { name: "Customers", exact: true });
+		const bob = await open("Bob");
 		const { reserve, saw } = orders(await read(alice));
-		const drill = await send(alice, request(alice, reserve));
+		const downtown = await send(alice, request(alice, reserve));
+		const northern = await send(north, request(north, orders(await read(north)).reserve));
 		const cancelled = await send(alice, request(alice, saw));
 		await send(alice, request(alice, { Cancel: cancelled.receipt }));
 		await send(bob, request(bob, saw));
-		const north = await open("Staff", "North", 390, staff.context());
-		await customers(north).click();
-		await expect(north.getByText("No customers yet.")).toBeVisible();
-		await alice.evaluate(() => { location.hash = "customers"; });
-		await expect(alice.getByRole("heading", { level: 1 })).toHaveText("Downtown");
-		await expect(alice.getByRole("main")).not.toContainText("Bob");
+		const grant = (atom, value) => sql(
+			"update access set permissions=jsonb_set(permissions,'{" + atom + "}','" + value + "') where actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')",
+		);
+		grant("release", false);
 		const label = "Release Drill · Alice #1";
+		const northLabel = "Release Drill · Alice #2";
 		await expect(button(staff, label)).toBeEnabled();
 		const queue = await verifyControls(staff);
-		await customers(staff).click();
+		await home(staff).click();
+		await link(staff).click();
+		staff.api = staff.url() + "/state";
+		const overview = staff.url();
 		await expect(staff.getByRole("heading", { level: 1 })).toHaveText("Customers");
 		const section = (name) => staff.locator("section").filter({
 			has: staff.getByRole("heading", { name, exact: true }),
 		});
-		await expect(section("Alice")).toContainText("Cancelled");
+		const a = section("Alice");
+		await expect(a).toContainText("2 current · 1 past");
+		await expect(a.locator(".record")).toHaveText([/North.*Reserved/, /Downtown.*Reserved/, /Downtown.*Cancelled/]);
 		await expect(section("Bob")).toContainText("Circular saw");
 		await expect(section("Bob")).not.toContainText("Drill");
-		await expect(section("Alice")).toContainText("1 current · 1 past");
+		await expect(button(staff, northLabel)).toHaveCount(0);
 		const controls = await verifyControls(staff);
-		const command = controls.find((c) => c.offer.label === label).command;
-		assert.deepEqual(command, release(drill.receipt));
-		assert.deepEqual(command, queue.find((c) => c.offer.label === label).command);
+		const bound = controls.find((c) => c.offer.label === label);
+		assert.equal(bound.target, alice.target);
+		assert.deepEqual(bound.command, release(downtown.receipt));
+		assert.deepEqual(bound.command, queue.find((c) => c.offer.label === label).command);
+		assert.equal(controls.find((c) => c.offer.label === northLabel).offer.presentation, "hidden");
 		await click(staff, label);
 		await click(staff, "Cancel");
-		assert.equal(receipts(sql), 4);
-		await click(staff, label);
-		await click(staff, "Confirm");
-		await expect(section("Alice")).toContainText("Released");
-		await expect(section("Alice")).toContainText("0 current · 2 past");
-		await expect(button(staff, label)).toHaveCount(0);
-		await expect(button(alice, "Reserve Drill")).toBeEnabled();
-		assert.equal(active(sql), "Bob");
 		assert.equal(receipts(sql), 5);
-		await staff.goBack();
-		await expect(staff.getByRole("heading", { level: 1 })).toHaveText("Downtown");
-		await expect(button(staff, label)).toHaveCount(0);
-		await staff.goForward();
-		await expect(section("Alice")).toContainText("Released");
+		await click(staff, label);
+		// Lose the response, then reload the global read and retry the original workspace request.
+		const endpoint = overview.replace(/overview$/, alice.target + "/state");
+		await staff.route(endpoint, async (route) => {
+			await route.fetch();
+			await route.abort();
+		});
+		const submitted = staff.waitForRequest((r) => r.method() === "POST");
+		await click(staff, "Confirm");
+		const post = await submitted;
+		assert.equal(post.url(), endpoint);
+		await expect(button(staff, "Retry same request")).toBeVisible();
+		await staff.unroute(endpoint);
+		await staff.reload();
+		const retry = staff.waitForRequest((r) => r.method() === "POST");
+		await click(staff, "Retry same request");
+		assert.deepEqual((await retry).postDataJSON(),post.postDataJSON());
+		await expect(button(staff, "Retry same request")).toBeHidden();
+		assert.equal(post.postDataJSON().target, alice.target);
+		await expect(a).toContainText("1 current · 2 past");
+		await expect(a).toContainText("Released");
+		await expect(button(alice, "Reserve Drill")).toBeEnabled();
+		await expect(button(north, "Reserve Drill")).toBeDisabled();
+		assert.equal(receipts(sql), 6);
+		grant("release", true);
+		await click(staff, northLabel);
+		await expect(staff.getByRole("main")).toContainText("North");
+		grant("read_queue", false);
+		await expect(button(staff,"Confirm")).toHaveCount(0);
+		await expect(a).toContainText("0 current · 2 past");
+		await expect(staff.getByRole("main")).not.toContainText("North");
+		assert.deepEqual((await read(staff)).workspaces.map(w => w.target), [alice.target]);
+		assert.equal(sql("select count(*) from reservations where id='" + northern.receipt + "' and released_at is null"), "1");
+		// A temporary grant can reveal the missing desk and expire without a database notification.
+		sql("insert into timed_grants(actor,target,atom,starts_at,ends_at) select u.id,t.id,'read_queue',now(),now()+interval '2 seconds' from actors u cross join targets t where u.name='Staff' and t.title='North'");
+		await expect(a).toContainText("1 current · 2 past");
+		await expect(a).toContainText("0 current · 2 past");
+		await home(bob).click();
+		await expect(link(bob)).toHaveCount(0);
+		for (const url of [overview,staff.api]) {
+			assert.equal((await bob.request.get(url.replace("/Staff/", "/Bob/"))).status(), 403);
+		}
 		sql("update access set permissions=permissions-'read_queue' where actor=(select id from actors where name='Staff')");
-		await expect(customers(staff)).toHaveCount(0);
+		await expect(staff.getByRole("status")).toHaveText("No access");
 		await expect(staff.getByRole("main")).not.toContainText("Alice");
-		await expect(staff.getByRole("heading", { level: 1 })).toHaveText("Downtown");
+		await home(staff).click();
+		await expect(link(staff)).toHaveCount(0);
 	},
 	async function temporaryCoverage({ open, sql, together }) {
 		const alice = await open("Alice"),

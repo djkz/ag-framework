@@ -13,8 +13,7 @@ impl Desk {
             .unwrap_or("Unavailable equipment")
     }
 
-    fn booking(&self, r: &Reservation) -> Row<Form<Command>> {
-        let title = format!("{} · {} #{}", self.name(r.inventory), r.customer, r.number);
+    fn booking(&self, r: &Reservation, title: String) -> Row<Form<Command>> {
         let status = match r.state() {
             ReservationState::Reserved => "Reserved",
             ReservationState::Released => "Released",
@@ -29,42 +28,53 @@ impl Desk {
     }
 }
 
+const CUSTOMERS: &str = "Customers";
+
+fn customers_page(desks: &[c1::Workspace<Desk>]) -> c1::OverviewPage<Command> {
+    let customers = Desk::customers(desks);
+    let mut page = Page::new(CUSTOMERS).intro("Current reservations and history");
+    if customers.is_empty() {
+        return page.section(Section::new("Reservations", []).empty("No customers yet."));
+    }
+    for (name, history) in customers {
+        let summary = format!(
+            "{} current · {} past",
+            history.current.len(),
+            history.past.len()
+        );
+        let rows = history.current.into_iter().chain(history.past).map(|b| {
+            let desk = &b.desk.model;
+            let r = b.reservation;
+            let title = format!("{} · {} #{}", desk.name(r.inventory), desk.title, r.number);
+            desk.booking(r, title).at(b.desk)
+        });
+        page = page.section(Section::new(name, rows).summary(summary));
+    }
+    page
+}
+
 impl Screen for Desk {
     fn page(&self) -> Page<Form<Command>> {
         let stock = self.stock.iter().map(|s| {
             Row::new(&s.name, form_for(s.id)).detail(format!("{} available", s.available()))
         });
-        let bookings = self.reservations.iter().map(|r| self.booking(r));
+        let bookings = self.reservations.iter().map(|r| {
+            self.booking(
+                r,
+                format!("{} · {} #{}", self.name(r.inventory), r.customer, r.number),
+            )
+        });
         Page::new(&self.title)
             .intro(format!("{} · Pickup location", self.actor))
             .section(Section::new("Equipment", stock))
             .section(Section::new(self.history_title(), bookings).empty("No reservations yet."))
     }
 
-    fn related(&self) -> Vec<c1::Destination<Command>> {
-        let Some(customers) = self.customers() else {
-            return vec![];
-        };
-        let mut page = Page::new("Customers")
-            .intro(format!("{} · Current reservations and history", self.title));
-        if customers.is_empty() {
-            page = page.section(Section::new("Reservations", []).empty("No customers yet."));
-        }
-        for (name, history) in customers {
-            let summary = format!(
-                "{} current · {} past",
-                history.current.len(),
-                history.past.len()
-            );
-            let rows = history
-                .current
-                .into_iter()
-                .chain(history.past)
-                .map(|r| self.booking(r));
-            page = page.section(Section::new(name, rows).summary(summary));
-        }
-        vec![("customers", page)]
-    }
+    const OVERVIEW: Option<c1::Overview<Self>> = Some(c1::Overview {
+        title: CUSTOMERS,
+        requires: Atom::ReadQueue,
+        page: customers_page,
+    });
 
     const SECTION: &'static str = "Tool desk";
     fn context(&self) -> String {
