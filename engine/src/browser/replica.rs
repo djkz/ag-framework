@@ -1,0 +1,259 @@
+use crate::{delivery::Flight, *};
+use futures_util::{
+    StreamExt,
+    future::{AbortHandle, Abortable, Either, select},
+};
+use gloo_net::eventsource::futures::EventSource;
+use gloo_storage::{SessionStorage, Storage};
+use gloo_timers::future::TimeoutFuture;
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Loading,
+    Ready,
+    Sending,
+    Retry,
+    Forbidden,
+    Offline,
+}
+
+pub struct Replica<M: Screen> {
+    pub route: RwSignal<String>,
+    pub model: RwSignal<Option<M>>,
+    pub status: RwSignal<Status>,
+    pub message: RwSignal<String>,
+    pub review: RwSignal<Option<Intent<M::Command>>>,
+    target: Uuid,
+    session: StoredValue<Option<Uuid>>,
+    endpoint: StoredValue<String>,
+    flight: StoredValue<Flight<M::Command>>,
+    stream: StoredValue<Option<AbortHandle>>,
+}
+impl<M: Screen> Copy for Replica<M> {}
+impl<M: Screen> Clone for Replica<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M: Screen> Replica<M> {
+    pub fn new(target: Uuid) -> Self {
+        Self {
+            route: RwSignal::new(window().location().hash().unwrap_or_default()),
+            model: RwSignal::new(None),
+            status: RwSignal::new(Status::Loading),
+            message: RwSignal::new(String::new()),
+            review: RwSignal::new(None),
+            target,
+            session: StoredValue::new(None),
+            endpoint: StoredValue::new(format!(
+                "{}/state",
+                web_sys::window().unwrap().location().pathname().unwrap()
+            )),
+            flight: StoredValue::new(Flight::Idle),
+            stream: StoredValue::new(None),
+        }
+    }
+    pub fn retire(self, id: Uuid) -> bool {
+        if self.status.get_untracked() != Status::Ready {
+            return false;
+        }
+        self.review
+            .try_update(|active| {
+                if active.as_ref().is_some_and(|r| r.id == id) {
+                    *active = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+    fn forget(&self) {
+        self.session.set_value(None);
+        self.model.set(None);
+        self.message.set(String::new());
+        self.flight.set_value(Flight::Idle);
+        self.review.set(None);
+    }
+    fn slot(&self, session: Uuid) -> String {
+        format!("c1:{}:{}", session, self.endpoint.get_value())
+    }
+
+    fn apply(self, model: M) {
+        // A withdrawn offer retires its open review, even if it later returns.
+        if self.review.with_untracked(|current| {
+            current.as_ref().is_some_and(|intent| {
+                let (active, pages) = super::views(&model, &self.route.get_untracked());
+                let page = &pages[active].1;
+                offer(&model, &intent.command).presentation == Presentation::Hidden
+                    || !page.controls().any(|(_, cmd)| cmd == &intent.command)
+            })
+        }) {
+            self.review.set(None);
+        }
+        if self.model.with_untracked(|m| m.as_ref() != Some(&model)) {
+            self.model.set(Some(model));
+        }
+    }
+
+    fn revoked(self) {
+        self.forget();
+        self.status.set(Status::Forbidden);
+    }
+
+    fn receive(self, snapshot: Snapshot<M>) {
+        if self.session.get_value() != Some(snapshot.session) {
+            self.forget();
+            self.session.set_value(Some(snapshot.session));
+            if let Ok(intent) =
+                SessionStorage::get::<Intent<M::Command>>(&self.slot(snapshot.session))
+            {
+                self.flight.set_value(Flight::Uncertain(intent))
+            }
+        }
+        self.apply(snapshot.model);
+        self.status
+            .set(if matches!(self.flight.get_value(), Flight::Uncertain(_)) {
+                Status::Retry
+            } else {
+                Status::Ready
+            });
+    }
+    // One subscription owns this replica. A command retires it before taking ownership.
+    pub fn follow(self) {
+        let (handle, cancel) = AbortHandle::new_pair();
+        self.stream.set_value(Some(handle));
+        spawn_local(async move {
+            let _ = Abortable::new(
+                async move {
+                    loop {
+                        self.listen().await;
+                        if self.status.get_untracked() == Status::Forbidden {
+                            return;
+                        }
+                        if self.status.get_untracked() != Status::Retry {
+                            self.status.set(Status::Offline);
+                        }
+                        TimeoutFuture::new(1000).await;
+                    }
+                },
+                cancel,
+            )
+            .await;
+        });
+    }
+    async fn listen(self) -> Option<()> {
+        let mut stream = EventSource::new(&self.endpoint.get_value()).ok()?;
+        let mut events = stream.subscribe("message").ok()?;
+        let mut deadline = 5000;
+        loop {
+            let Either::Left((Some(Ok((_, event))), _)) =
+                select(events.next(), TimeoutFuture::new(deadline)).await
+            else {
+                return None;
+            };
+            let update = serde_json::from_str(&event.data().as_string()?).ok()?;
+            match update {
+                Refresh::Snapshot(snapshot) => self.receive(snapshot),
+                Refresh::Revoked => {
+                    self.revoked();
+                    return None;
+                }
+            }
+            deadline = MAX_SILENCE_SECS * 1000 + 5000;
+        }
+    }
+    pub fn act(self, command: M::Command) {
+        if self.status.get_untracked() != Status::Ready {
+            return;
+        }
+        let Some(session) = self.session.get_value() else {
+            return;
+        };
+        if let Some(intent) = self.flight.try_update_value(|f| f.begin(command)).flatten() {
+            // Journal once. An uncertain command already has a durable identity in this tab.
+            if SessionStorage::set(self.slot(session), &intent).is_err() {
+                self.flight.set_value(Flight::Idle);
+                self.message
+                    .set("Could not save this request. Nothing was sent.".into());
+                return;
+            }
+            self.send(intent)
+        }
+    }
+    pub fn retry(self) {
+        if let Some(intent) = self.flight.try_update_value(|f| f.retry()).flatten() {
+            self.send(intent)
+        }
+    }
+    fn send(self, intent: Intent<M::Command>) {
+        let Some(session) = self.session.get_value() else {
+            return;
+        };
+        if let Some(stream) = self.stream.get_value() {
+            stream.abort();
+        }
+        // Give the gesture immediate feedback without predicting a scarce unit.
+        let pending = self.model.with_untracked(|m| {
+            m.as_ref()
+                .map(|model| format!("{} · Pending", model.label(&intent.command)))
+                .unwrap_or_else(|| "Pending".to_owned())
+        });
+        self.message.set(pending);
+        self.status.set(Status::Sending);
+        let slot = self.slot(session);
+        spawn_local(async move {
+            let result = async {
+                let response = gloo_net::http::Request::post(&self.endpoint.get_value())
+                    .abort_signal(Some(&web_sys::AbortSignal::timeout_with_u32(12000)))
+                    .json(&serde_json::json!({"session":session,"target":self.target,"intent":intent}))
+                    .ok()?
+                    .send()
+                    .await
+                    .ok()?;
+                if !response.ok() {
+                    return None;
+                }
+                response.json::<Answer<M, M::Refusal>>().await.ok()
+            }
+            .await;
+            self.message.set(String::new());
+            let matching = self
+                .flight
+                .try_update_value(|f| f.resolve(intent.id, result.as_ref().map(|r| r.id)))
+                .unwrap_or(false);
+            let Some(answer) = result.filter(|_| matching) else {
+                self.status.set(Status::Retry);
+                self.follow();
+                return;
+            };
+            SessionStorage::delete(&slot);
+            let model = match answer.outcome {
+                Outcome::Committed { model, receipt } => {
+                    self.review.set(None);
+                    self.message.set(format!("Confirmed · Receipt {receipt}"));
+                    model
+                }
+                Outcome::Rejected { reason, model } => {
+                    self.message.set(M::refusal(&reason).into());
+                    model
+                }
+                Outcome::Conflict { model } => {
+                    self.message
+                        .set("This request has already been used.".into());
+                    model
+                }
+                Outcome::Forbidden => {
+                    self.revoked();
+                    return;
+                }
+            };
+            self.apply(model);
+            self.status.set(Status::Ready);
+            self.follow();
+        })
+    }
+}

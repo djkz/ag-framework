@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { chromium } from "playwright";
+import { expect } from "@playwright/test";
+export { assert, expect };
+export const button = (p, name) => p.getByRole("button", { name, exact: true });
+export const click = (p, name) => button(p, name).click();
+export async function login(page, actor, password = actor) {
+	await page.getByLabel("Username").fill(actor);
+	await page.getByLabel("Password").fill(password);
+	await click(page, "Log in");
+}
+export const request = (page, command, id = crypto.randomUUID()) => ({
+	session: page.session,
+	target: page.target,
+	intent: { id, command },
+});
+export const send = async (page, body) => {
+	const reply = await page.request.post(page.api, { data: body });
+	assert.equal(reply.status(), 200);
+	return reply.json();
+};
+export async function read(page) {
+	const r = await page.request.get(page.api);
+	assert.equal(r.status(), 200);
+	return (await r.json()).model;
+}
+export async function verifyControls(page) {
+	const model = await read(page);
+	const { coverage, controls: home, related } = JSON.parse(
+		execFileSync("target/debug/" + page.app, ["--oracle"], {
+			input: JSON.stringify(model),
+		}),
+	);
+	assert.equal(coverage, "snapshot");
+	const path = new URL(page.url()).hash.slice(1);
+	const controls = related.find((view) => view.path === path)?.controls ?? home;
+	const visible = controls.filter((c) => c.offer.presentation !== "hidden");
+	const buttons = page.getByRole("main").getByRole("button");
+	await expect(buttons).toHaveCount(visible.length);
+	for (const [index, { offer }] of visible.entries()) {
+		const control = buttons.nth(index);
+		await expect(control).toHaveAccessibleName(offer.label);
+		await expect(control).toBeEnabled({ enabled: offer.presentation === "enabled" });
+	}
+	return controls;
+}
+export async function run(app, checks, workspace) {
+	assert(checks.length, "No browser checks registered for " + app);
+	const db = process.env.KIT_DB;
+	assert.equal(new URL(db).host, "127.0.0.1:5560");
+	const schema = "verify_" + crypto.randomUUID().replaceAll("-", "");
+	const args = [db, "-XqAt", "-v", "ON_ERROR_STOP=1"];
+	const sql = (text) =>
+		execFileSync(
+			"psql",
+			[
+				...args,
+				"-c",
+				"set client_min_messages to warning; set search_path to " +
+					schema +
+					";" +
+					text,
+			],
+			{ encoding: "utf8" },
+		).trim();
+	const reset = () =>
+		sql(
+			"drop schema if exists " +
+				schema +
+				" cascade;create schema " +
+				schema +
+				";set search_path to " +
+				schema +
+				";" +
+				readFileSync("engine/schema.sql", "utf8") +
+				readFileSync(app + "/schema.sql", "utf8") +
+				readFileSync("engine/watch.sql", "utf8"),
+		);
+	// Hold the shared row until the two independent command connections queue, in a known order.
+	async function together(target, first, second) {
+		assert.match(target, /^[0-9a-f-]{36}$/);
+		const gate = spawn("psql", args, { stdio: ["pipe", "pipe", "inherit"] });
+		const closed = once(gate, "close");
+		try {
+			gate.stdin.write(
+				"BEGIN; SELECT pg_backend_pid() FROM " +
+					schema +
+					".targets WHERE id='" +
+					target +
+					"' FOR UPDATE;\n",
+			);
+			const pid = Number(
+				(await once(gate.stdout, "data"))[0].toString().trim(),
+			);
+			assert(Number.isInteger(pid) && pid > 0);
+			const blocked = () =>
+				Number(
+					sql(
+						"WITH RECURSIVE w(pid) AS (values (" +
+							pid +
+							") UNION SELECT a.pid FROM pg_stat_activity a JOIN w ON w.pid=ANY(pg_blocking_pids(a.pid))) SELECT count(*)-1 FROM w",
+					),
+				);
+			const a = first();
+			await expect.poll(blocked).toBe(1);
+			const b = second();
+			await expect.poll(blocked).toBe(2);
+			gate.stdin.end("COMMIT;\n");
+			assert.equal((await closed)[0], 0);
+			return await Promise.all([a, b]);
+		} finally {
+			if (!gate.stdin.writableEnded) gate.stdin.end("ROLLBACK;\n");
+		}
+	}
+	reset();
+	const env = {
+		...process.env,
+		C1_DATABASE: db + "?options=-csearch_path%3D" + schema,
+		PORT: "0",
+		C1_DEMO: "1",
+	};
+	const catalog = () =>
+		spawnSync("target/debug/" + app, ["--oracle-db"], { env, encoding: "utf8" });
+	const server = spawn("target/debug/" + app, [], {
+		env,
+		stdio: ["ignore", "pipe", "inherit"],
+	});
+	let browser;
+	try {
+		const base = new URL(
+			(await once(server.stdout, "data"))[0].toString().trim(),
+		).origin;
+		const audit = catalog();
+		assert.equal(audit.status, 0, audit.stderr || audit.stdout);
+		assert.equal(JSON.parse(audit.stdout).coverage, "catalog");
+		browser = await chromium.launch();
+		for (const test of checks) {
+			if (test !== checks[0]) reset();
+			const errors = [];
+			async function open(actor, desk = workspace, width = 390, context) {
+				assert(desk, "Specify a workspace to open");
+				const session =
+					context ??
+					(await browser.newContext({ viewport: { width, height: 840 } }));
+				const page = await session.newPage();
+				page.setDefaultTimeout(5500);
+				page.on("pageerror", (e) => errors.push(e.message));
+				await page.goto(context ? base + "/p/" + actor + "/" : base);
+				if (new URL(page.url()).pathname === "/") await login(page, actor);
+				await expect(
+					page.getByText("Signed in as " + actor, { exact: true }),
+				).toBeVisible();
+				await page.getByRole("link", { name: desk, exact: true }).click();
+				await expect(page.getByRole("heading", { level: 1 })).toHaveText(desk);
+				page.app = app;
+				page.api = page.url() + "/state";
+				page.target = page.url().split("/").at(-1);
+				page.session = (
+					await (await page.request.get(page.api)).json()
+				).session;
+				assert.equal(
+					await page.evaluate(
+						() => document.documentElement.scrollWidth <= innerWidth,
+					),
+					true,
+				);
+				return page;
+			}
+			await test({ sql, open, together, base, browser, catalog });
+			for (const context of browser.contexts()) await context.close();
+			assert.deepEqual(errors, []);
+			console.log("PASS", test.name);
+		}
+	} finally {
+		server.kill();
+		if (browser) await browser.close();
+		sql("drop schema if exists " + schema + " cascade");
+	}
+}

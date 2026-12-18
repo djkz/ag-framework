@@ -1,0 +1,137 @@
+//! Bounded counterexamples for a single offer. No absent edge implies independence.
+use crate::{Screen, Uuid, offer};
+use serde_json::{Value, json};
+
+fn probe(value: &Value, path: &str, siblings: &[u64], visit: &mut impl FnMut(&str, Value)) {
+    match value {
+        Value::Object(fields) => {
+            // Sibling values exercise thresholds such as active == units without knowing either name.
+            let bounds: Vec<_> = fields.values().filter_map(Value::as_u64).take(8).collect();
+            for (key, field) in fields {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                probe(field, &format!("{path}/{key}"), &bounds, visit);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                probe(item, &format!("{path}/{i}"), &[], visit);
+            }
+        }
+        Value::Bool(b) => visit(path, json!(!b)),
+        Value::String(s) => {
+            // Probe identity separately from display text. An enum may reject the edit.
+            let next = match Uuid::parse_str(s) {
+                Ok(id) => json!(Uuid::from_u128(id.as_u128() ^ 1)),
+                Err(_) => json!(format!("{s} (edited)")),
+            };
+            visit(path, next);
+        }
+        Value::Number(n) if n.is_u64() => {
+            let mut candidates = vec![0, 1];
+            candidates.extend_from_slice(siblings);
+            candidates.sort_unstable();
+            candidates.dedup();
+            for candidate in candidates {
+                if n.as_u64() != Some(candidate) {
+                    visit(path, json!(candidate))
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rows<M: Screen>(model: &M, command: &M::Command) -> Vec<String> {
+    let mut names = Vec::new();
+    for (path, page) in std::iter::once(("", model.page())).chain(model.related()) {
+        for (title, bound) in page.controls() {
+            if bound == command {
+                names.push(if path.is_empty() {
+                    title.to_owned()
+                } else {
+                    format!("{path} / {title}")
+                });
+            }
+        }
+    }
+    names
+}
+
+pub(crate) fn inspect<M: Screen>(trace: bool, relations: &Value) -> Result<Value, String> {
+    let input: Value = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+    if trace && input.is_object() {
+        let model: M = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        let controls = |page: &crate::Page<crate::Form<M::Command>>| {
+            page.controls()
+                .map(|(row, command)| {
+                    let policy = model.policy(command);
+                    let offer = offer(&model, command);
+                    json!({"row": row, "command": command, "policy": policy, "offer": offer})
+                })
+                .collect::<Vec<_>>()
+        };
+        let related: Vec<_> = model
+            .related()
+            .into_iter()
+            .map(|(path, page)| json!({"path":path,"title":page.title,"controls":controls(&page)}))
+            .collect();
+        return Ok(
+            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":controls(&model.page()),"related":related,"actions":<M::Command as crate::Actions>::NAMES}),
+        );
+    }
+    let (model, command): (M, M::Command) = serde_json::from_value(input)
+        .map_err(|e| format!("{} expects [model, command] · {e}", M::NAME))?;
+    let before = offer(&model, &command);
+    if !trace {
+        return Ok(json!({"label":before.label,"refusal":before.refusal}));
+    }
+    let mut input = json!(model);
+    let mounted = rows(&model, &command);
+    let mut effects = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    let mut tested = 0;
+    let mut skipped = 0;
+    probe(&input.clone(), "", &[], &mut |path, value| {
+        if tested >= 256 {
+            skipped += 1;
+            return;
+        }
+        let old = input.pointer_mut(path).unwrap().take();
+        *input.pointer_mut(path).unwrap() = value;
+        if let Ok(candidate) = serde_json::from_value::<M>(input.clone()) {
+            tested += 1;
+            let after = offer(&candidate, &command);
+            let mut changed = vec![];
+            if before.label != after.label {
+                changed.push("label")
+            }
+            if json!(before.refusal) != json!(after.refusal) {
+                changed.push("refusal")
+            }
+            if before.presentation != after.presentation {
+                changed.push("presentation")
+            }
+            if rows(&candidate, &command) != mounted {
+                changed.push("rows")
+            }
+            if !changed.is_empty() {
+                let observed = effects.entry(path.to_owned()).or_default();
+                for effect in changed {
+                    if !observed.contains(&effect) {
+                        observed.push(effect)
+                    }
+                }
+            }
+        } else {
+            skipped += 1
+        }
+        *input.pointer_mut(path).unwrap() = old;
+    });
+    let observed: Vec<_> = effects
+        .into_iter()
+        .map(|(path, changes)| json!({ "path":path, "changes":changes }))
+        .collect();
+    Ok(
+        json!({"resource":M::NAME,"command":command,"rows":mounted,"policy":model.policy(&command),"offer":before,"observed":observed,
+              "tested":tested,"skipped":skipped,"coverage":"sampled"}),
+    )
+}

@@ -1,0 +1,68 @@
+# AG Framework
+
+Build a Rust web app with one domain model shared by a WebAssembly interface and a native Postgres server. The browser can answer “can I do this?” immediately. The server checks again under a lock when you confirm.
+
+## Try the last drill
+
+Two people see one drill. Both click Confirm. One loses the response. Can you still tell who owns the reservation?
+
+[Build the pickup desk](docs/LAST-UNIT.md) · [Start your own app](docs/START.md) · [Run the benchmark](docs/CHECKS.md)
+
+Define the permission and transition on the resource. Bind its actions to a row in the view.
+
+```rust
+Row::new(&s.name, form_for(s.id))
+    .detail(format!("{} available", s.available()))
+```
+
+Oracle can explain which actions a user sees and why. The kit handles confirmation, retries and live updates. Your database queries and writes stay on the server.
+
+| Folder | Purpose |
+| --- | --- |
+| [engine](engine/src/lib.rs) | Rust contracts, Leptos controls, scoped Postgres transactions and an inspector |
+| [starter](starter/src/lib.rs) | A small task with an editor and a viewer |
+| [drill](drill/src/model.rs) | The Last Unit benchmark, with customers and staff at two pickup desks |
+| [checks](checks/drill.mjs) | Browser journeys, interleavings and independent database assertions |
+
+## Play
+
+Follow the [toolchain and database setup](docs/START.md#run-locally). In this checkout, run the following commands.
+
+```sh
+./kit init drill     # once per fresh database
+./kit test drill     # builds both targets and tests disposable schemas
+./kit run drill
+```
+
+Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Use `Staff` with password `Staff` at Downtown to open **Customers**. Each customer’s current reservations appear above their history. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
+
+For a desk created with the earlier kit, run `./kit watch drill` once in its dedicated schema and restart the rebuilt host. This installs [change notifications](engine/watch.sql) without recreating the data.
+
+## Inspect a change
+
+From a fresh checkout, `./kit plan drill` compiles the current resource and prints its actions and SQL. After initializing Postgres, run `./kit oracle drill --db` to see which tables feed each view and which changes wake the browser. For example, `read_stock` depends on both inventory and reservations. Both should wake a single desk. Equipment names are shared across desks.
+
+The [checks guide](docs/CHECKS.md#inspect-the-decision-that-actually-runs) shows how to explain one decision without a database. Run `./kit change drill` to challenge the compiler, Oracle and the browser with deliberate mistakes in a disposable copy.
+
+## Under the hood
+
+The native host compiles one immutable [read plan](engine/src/pg/reader.rs) per application. Inspect it with `./kit plan drill`. The plan holds action names, relations and SQL. A request supplies a live session, scoped permissions and one transaction. The browser receives the authorized projection. The same [page composition](drill/src/view.rs) drives the browser and the inspector. Oracle can replay an offer for a snapshot without receiving a database connection or write authority.
+
+[Live updates](engine/src/pg/live.rs) use the same resource endpoint as commands. A Postgres notification wakes the host. It reads the authorized model again and streams it to the browser. The [starter guide](docs/START.md#live-updates) covers expiration, recovery and the limits of this approach.
+
+This boundary assumes trusted application code. The native process and its database adapter can use their ambient system privileges. The kit provides no isolation for untrusted plugins.
+
+## Start clean
+
+```sh
+./kit new ../my-project
+cd ../my-project
+```
+
+The generated directory contains the engine, task example, setup guide and task checks. It excludes Drill and its grading scripts. Follow its README. Choose a distinct KIT_SCHEMA if you run multiple copies against one database.
+
+**Local demonstration only.** The loopback server offers synthetic sign-ins. These passwords are public fixtures. Sign out ends the current person's session without signing the other person out. No real account data or messages belong here. The Wasm module is public. All test data is disposable. No deployment or external identity provider is configured.
+
+## License
+
+[MIT](LICENSE). The starter includes a copy of the license.

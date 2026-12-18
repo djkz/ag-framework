@@ -1,0 +1,9 @@
+{
+  "name": "c1-native-checks",
+  "private": true,
+  "license": "MIT",
+  "devDependencies": {
+    "@playwright/test": "1.59.1",
+    "playwright": "1.59.1"
+  }
+}

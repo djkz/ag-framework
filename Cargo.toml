@@ -1,0 +1,16 @@
+[workspace]
+members = ["engine","starter","drill"]
+resolver = "2"
+[workspace.dependencies]
+serde = {version="1", features=["derive"]}
+serde_json = "1"
+uuid = {version="1", features=["serde","js","v4"]}
+tokio-postgres = { version="0.7", features=["with-uuid-1","with-serde_json-1"] }
+[profile.release]
+opt-level = "s"
+lto = "thin"
+[profile.dev]
+debug = 0
+
+[profile.dev.package.argon2]
+opt-level = 3

@@ -1,0 +1,53 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: c1
+          POSTGRES_PASSWORD: lab_only
+          POSTGRES_DB: c1
+        ports:
+          - 5560:5432
+        options: >-
+          --health-cmd "pg_isready -U c1 -d c1"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Install Rust and browser tools
+        run: |
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked --root .lab/wasm
+          bun install --frozen-lockfile
+          bunx playwright install --with-deps chromium
+      - name: Check both compilation targets
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Starter and reservation journeys
+        run: |
+          ./kit test starter
+          ./kit test drill
+          ./kit change drill
+      - name: Check standalone export
+        run: |
+          ./kit new "$RUNNER_TEMP/my-app"
+          cd "$RUNNER_TEMP/my-app"
+          test -s LICENSE
+          test ! -e drill
+          cargo check --locked --workspace
+          cargo check --locked --workspace --lib --target wasm32-unknown-unknown

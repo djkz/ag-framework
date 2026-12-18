@@ -1,0 +1,101 @@
+# A Rust app with a shared decision
+
+The starter is a task. Editor can complete and reopen it. Viewer can read it. Both see the same task. The browser receives a projection and runs the same decision the server will recheck inside a Postgres transaction.
+
+## Run locally
+
+Use a Rust toolchain supporting edition 2024, Bun, psql and Docker. Install the browser tools once per checkout.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked --root .lab/wasm
+env -u NODE_OPTIONS bun install --frozen-lockfile
+env -u NODE_OPTIONS bunx playwright install chromium
+```
+
+Use an isolated demo database. Skip this command if the local c1 database is already running on 5560. Stopping this disposable container erases the database.
+
+```sh
+docker run --rm -d --name c1-native-pg --tmpfs /var/lib/postgresql/data \
+  -e POSTGRES_USER=c1 -e POSTGRES_PASSWORD=lab_only -e POSTGRES_DB=c1 \
+  -p 127.0.0.1:5560:5432 postgres:17-alpine
+```
+
+Once Postgres accepts connections, initialize the schema once. Checks use separate temporary schemas. Open [the task](http://localhost:5203/) after starting the server.
+
+```sh
+./kit init starter
+./kit test starter
+./kit run starter
+```
+
+Log in as `Editor` with password `Editor` or `Viewer` with password `Viewer`. Choose **Check the packing list**. Only Editor can confirm a change. Open the root in another tab to compare both accounts.
+
+After changing code use `./kit build starter` and restart the server. Set `PORT=5204` before the run command to use another port. Set `KIT_SCHEMA=my_task` on init and run to give another copy its own tables. Use lowercase letters and underscores.
+
+## Build a feature
+
+1. Define commands and permission atoms in `starter/src/lib.rs`. Derive `c1::Actions` on the command enum. Match each command explicitly in `policy` and `transition`. Both Complete and Reopen require Edit.
+2. In `starter/schema.sql` expose a view named `read_task`. Mount it with `Relation::Detail("task")` in `starter/src/store.rs`. Use `grant.into_parts()` for the transaction, scope and admitted change. Return a stable receipt UUID.
+3. Compose `Screen::page` with `Page`, `Section` and `Row`. Use `Form::single(self.next())` for a single transition or `form_for(item.id)` to bind every single-key command variant for that Rust ID type. Distinct resources should have distinct key types. Policy and transition determine eligibility. The design system handles the confirmation form for an already constructed command.
+4. Change `checks/starter.mjs` to describe the customer outcome. Check the saved rows separately. Run `./kit test starter`. Inspect the mounted query with `./kit plan starter`.
+
+The package name, the Resource NAME and the folder agree. Keep one resource per application in this kit. The row in targets serializes all writes for that target. Other database writers must use the same boundary. The engine assumes a record belongs to one target.
+
+## Scope
+
+The login form runs only in local demo mode. Passwords here are public fixtures. The host checks the Argon2id hash and issues an eight-hour session. Each login has a separate private cookie and a public session ID for matching replies. Signing out ends the current session.
+
+An `access` row grants a person access to one target. Its `permissions` object carries app-specific rights. A missing atom denies the action. Unknown names fail decoding. Add a row to `timed_grants` for a temporary permission on an existing target. The interval includes its start and excludes its end. The transaction resolves permission after taking the target lock. A receipt requires the same effective permissions.
+
+Every projection view must supply `target_id` and `owner_id`. Detail and List take only rows with a null owner. Owned requires an owner and limits rows to that person unless the declared widening atom is held. Lists also supply `sort_key` and `id`. Keep private fields out of the view. Joins and aggregate definitions are trusted application code.
+
+## Render the page
+
+For another view of the same authorized data, implement `Screen::related`. Return a list of `(path, page)` pairs with unique, nonempty paths such as `"completed"`. The default is an empty list. The browser uses each page title as its link label, keeps the subscription open and closes any review on navigation. An unavailable path falls back to the main page. Scope data in the store and authorize commands in the model. Hiding a link cannot protect data. Oracle lists each path and its bound controls under `related`.
+
+Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
+
+```rust
+c1::browser::screen_with::<Task, _>(|page| view! {
+    <article>
+        <h1>{page.title}</h1>
+        <p>{page.intro}</p>
+        {page.form}
+    </article>
+})
+```
+
+The public Wasm bundle contains the rules. Keep private fields and secrets on the server. This kit includes no production identity provider. Reload recovery uses session storage in the original tab.
+
+## Live updates
+
+Open the task as Editor and Viewer. Complete it as Editor. The viewer should see **Reopen task** without reloading, with the control still disabled.
+
+`./kit init starter` installs triggers on ordinary tables in the kit’s dedicated schema. For an older installation or after adding tables or changing foreign keys, run `./kit watch starter` with the same `KIT_SCHEMA`. Use only a dedicated kit schema. The installer creates or replaces kit triggers throughout it.
+
+The host listens once per process. The installer follows foreign keys to `targets.id`, including matching positions in composite keys. A table with one identifiable workspace column can wake just that workspace. Session and grant edits wake the actor’s open workspaces. Changes to shared tables, ambiguous keys and truncations wake all subscribers in the schema. This assumes workspace-local reads on scoped tables. Cross-workspace joins, external writers outside the schema and arbitrary time-dependent views require separate review.
+
+| Event | Framework behavior |
+| --- | --- |
+| Open or reconnect | Subscribe before reading. Send a fresh authorized snapshot over server-sent events. |
+| Committed change | Recheck the session and grants for affected subscribers. Replace the snapshot or clear the view on revocation. |
+| Waiting | Release the database connection. Read again at the nearest timed grant boundary, session expiry or 30 seconds. |
+| Confirm | Retire the stream, send the command by POST and resume from a fresh snapshot. A lost reply retains the original request ID for retry. |
+| Listener error | Refresh subscribers and retry the database listener every four seconds. |
+
+The browser keeps the last model for local decisions. Every server read, command and receipt replay checks authority again. A disconnected client can retain data already received. Reconnection replaces it. The demo uses one event stream per open workspace tab. Test connection limits before deploying on HTTP/1.1.
+
+## Inspect a resource
+
+Pipe a synthetic model and command to the native inspector. The inspection commands rebuild the native binary when the Rust source changes.
+
+```sh
+echo '[{"title":"Check the packing list","done":false,"access":{"edit":true}},"Complete"]' | ./kit oracle starter
+```
+
+Pass only the model object to inspect all candidate controls. An editor sees an enabled action. A viewer sees the same action disabled. Use `Screen::hide` to omit a control for a particular refusal. Changing either completion or edit authority changes the refusal. This uses the same offer as the browser. The `rows` array names the rows that actually bind this command. For an open task, try `"Reopen"`. The decision still explains a hypothetical request, but `rows` is empty. An observed change identifies a dependency. Sampling can miss others.
+
+After `./kit init starter`, run `./kit oracle starter --db`. Look for `read_task` → `tasks` → `id`. This read-only check follows Postgres view dependencies, checks enabled change and truncate triggers and prepares the compiled projection. A `wake` of `*` means every workspace in the schema. A `gap` identifies missing coverage and exits with status 1. Inspect the named table and rerun `./kit watch starter` after schema changes. Connection or query errors exit with status 2.
+
+`./kit test starter` checks the catalog in a disposable schema. It also compares the visible controls’ accessible names and availability against the mounted page. Keep independent expectations about who may act and what gets saved. A missing business rule can fool both the page and the inspector.

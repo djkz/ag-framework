@@ -1,0 +1,251 @@
+:root {
+	font:
+		16px / 1.5 system-ui,
+		sans-serif;
+	color: #1b2c2a;
+	background: #f4f5f1;
+	--ink: #153e35;
+	--soft: #566862;
+	--line: #e0e6df;
+}
+* {
+	box-sizing: border-box;
+}
+body {
+	width: min(100% - 28px, 720px);
+	margin: 0 auto 64px;
+}
+nav,
+.row,
+.actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+nav {
+	padding: 24px 4px;
+}
+nav span,
+small,
+p {
+	color: var(--soft);
+}
+nav a {
+	font-size: 21px;
+	font-weight: 800;
+	letter-spacing: -0.04em;
+	text-decoration: none;
+	color: var(--ink);
+}
+main {
+	border: 1px solid var(--line);
+	border-radius: 24px;
+	padding: clamp(18px, 5vw, 36px);
+	background: white;
+	box-shadow: 0 8px 32px #1b2c2a08;
+}
+h1,
+h2,
+p {
+	margin: 0;
+}
+h1 {
+	font-size: clamp(26px, 5vw, 36px);
+	letter-spacing: -0.05em;
+	line-height: 1.2;
+	margin-bottom: 10px;
+}
+h2 {
+	font-size: 19px;
+	letter-spacing: -0.025em;
+	margin: 30px 0 10px;
+}
+form {
+	display: inline-block;
+	margin: 0 8px 8px 0;
+}
+button {
+	font: inherit;
+	font-size: 15px;
+	font-weight: 650;
+	padding: 10px 17px;
+	border: none;
+	border-radius: 24px;
+	min-height: 44px;
+	background: var(--ink);
+	color: white;
+	cursor: pointer;
+}
+button:hover:enabled {
+	background: #28614d;
+	color: white;
+}
+button:disabled,
+.secondary {
+	background: #eef2ee;
+	color: #52655e;
+}
+button:disabled {
+	cursor: default;
+}
+button:focus-visible,
+a:focus-visible {
+	outline: 3px solid #d78519;
+	outline-offset: 4px;
+}
+.row {
+	border-top: 1px solid var(--line);
+	padding: 18px 0;
+}
+.row div {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.row > div:last-child {
+	text-align: right;
+}
+.row button {
+	max-width: 100%;
+}
+small {
+	display: block;
+	font-size: 14px;
+}
+.actions {
+	margin-top: 24px;
+	justify-content: flex-start;
+}
+[role="status"]:not(:empty) {
+	color: var(--ink);
+	background: #e8f3de;
+	border-radius: 14px;
+	font-size: 14px;
+	padding: 12px;
+	margin-bottom: 18px;
+	overflow-wrap: anywhere;
+}
+[role="status"] + button {
+	margin-bottom: 18px;
+}
+@media (max-width: 500px) {
+	.row {
+		align-items: flex-start;
+	}
+	.row button {
+		padding-inline: 13px;
+	}
+	.row > div:last-child {
+		max-width: 56%;
+	}
+	.record {
+		flex-wrap: wrap;
+	}
+	.record > div:last-child {
+		text-align: left;
+		max-width: 100%;
+	}
+}
+body:has(.login) {
+	max-width: 428px;
+}
+nav form {
+	margin: 0;
+}
+.login {
+	display: grid;
+	gap: 20px;
+	margin: 24px 0 0;
+}
+.login label {
+	display: grid;
+	gap: 6px;
+	font-size: 15px;
+	font-weight: 650;
+}
+.login input {
+	font:
+		400 16px / 1.5 system-ui,
+		sans-serif;
+	color: inherit;
+	width: 100%;
+	min-width: 0;
+	padding: 12px 14px;
+	background: #f6f8f5;
+	border: 1px solid #c4d0c8;
+	border-radius: 12px;
+}
+.login input:focus-visible {
+	outline: 2px solid var(--ink);
+	outline-offset: 2px;
+}
+.login button {
+	min-height: 48px;
+	font-size: 16px;
+}
+.login [role="alert"] {
+	color: #98351f;
+}
+.workspace {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 18px 0;
+	border-top: 1px solid var(--line);
+	color: var(--ink);
+	font-weight: 650;
+	text-decoration: none;
+	overflow-wrap: anywhere;
+}
+.workspace::after {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-top: 2px solid;
+	border-right: 2px solid;
+	transform: rotate(45deg);
+	margin-right: 6px;
+}
+.workspace:hover {
+	text-decoration: underline;
+}
+
+form.review {
+	display: block;
+	margin: 0;
+}
+
+.views {
+	justify-content: start;
+	flex-wrap: wrap;
+	padding: 4px;
+	gap: 4px;
+	border-radius: 16px;
+	background: #eff3ef;
+	margin-bottom: 22px;
+}
+.views a {
+	flex: 1;
+	text-align: center;
+	font-size: 15px;
+	letter-spacing: normal;
+	padding: 11px 14px;
+	border-radius: 13px;
+	overflow-wrap: anywhere;
+}
+.views [aria-current] {
+	background: var(--ink);
+	color: white;
+}
+section header {
+	display: flex;
+	gap: 6px;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: baseline;
+	margin: 30px 0 10px;
+}
+section header h2 {
+	margin: 0;
+	overflow-wrap: anywhere;
+}

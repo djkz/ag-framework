@@ -1,0 +1,17 @@
+[package]
+license = "MIT"
+name="starter"
+version="0.1.0"
+edition="2024"
+publish=false
+[lib]
+crate-type=["cdylib","rlib"]
+[dependencies]
+c1={path="../engine"}
+serde.workspace=true
+uuid.workspace=true
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio-postgres.workspace=true
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+leptos = { version="0.8", features=["csr"] }
+wasm-bindgen="=0.2.130"

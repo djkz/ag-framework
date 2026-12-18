@@ -1,0 +1,96 @@
+//! Compile declared projections once. No subject, session or grant lives in the plan.
+use super::*;
+use std::collections::BTreeSet;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation<A> {
+    Detail(&'static str),
+    List(&'static str),
+    Owned(&'static str, A),
+}
+
+#[derive(Serialize)]
+pub(super) struct Plan {
+    resource: &'static str,
+    views: Vec<String>,
+    actions: &'static [&'static str],
+    pub(super) relations: serde_json::Value,
+    pub(super) projection: String,
+}
+fn identifier(key: &str) -> Result<&str, Error> {
+    if key.is_empty()
+        || key.len() > 58
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(format!("Invalid projection identifier {key:?}").into());
+    }
+    Ok(key)
+}
+impl Plan {
+    pub fn compile<M: Store>() -> Result<Self, Error> {
+        let mut seen = BTreeSet::new();
+        let mut parts = Vec::new();
+        for relation in M::READ {
+            let (name, scope, extra) = match relation {
+                Relation::Detail(name) | Relation::List(name) => {
+                    (*name, "r.owner_id IS NULL".to_string(), "")
+                }
+                Relation::Owned(name, atom) => {
+                    let atom = serde_json::to_value(atom)?;
+                    let key = identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?;
+                    let scope = format!(
+                        "r.owner_id IS NOT NULL AND (r.owner_id=$2 OR ($3::jsonb -> '{key}')='true'::jsonb)"
+                    );
+                    (*name, scope, " || jsonb_build_object('mine',r.owner_id=$2)")
+                }
+            };
+            identifier(name)?;
+            let view = format!("read_{name}");
+            if !seen.insert(view.clone()) || matches!(name, "title" | "access" | "actor") {
+                return Err(format!("Reserved or duplicate read {name}").into());
+            }
+            let source = format!("FROM {view} r WHERE r.target_id=$1 AND {scope}");
+            let data = format!("(to_jsonb(r) - 'target_id' - 'owner_id' - 'sort_key'){extra}");
+            parts.push(match relation {
+                Relation::Detail(_) => format!("(SELECT {data} {source})"),
+                _ => format!("jsonb_build_object('{name}',(SELECT coalesce(jsonb_agg({data} ORDER BY r.sort_key,r.id),'[]') {source}))"),
+            });
+        }
+        parts.push("jsonb_build_object('title',t.title,'actor',u.name,'access',$3::jsonb)".into());
+        let projection = format!(
+            "SELECT {} FROM targets t JOIN actors u ON u.id=$2 WHERE t.id=$1",
+            parts.join("\n || ")
+        );
+        Ok(Self {
+            resource: M::NAME,
+            actions: M::Command::NAMES,
+            views: seen.into_iter().collect(),
+            relations: serde_json::to_value(M::READ)?,
+            projection,
+        })
+    }
+
+    pub(super) async fn catalog(&self) -> Result<(serde_json::Value, bool), Error> {
+        let mut db = connect().await?;
+        let tx = db.build_transaction().read_only(true).start().await?;
+        let mut roots = self.views.clone();
+        roots.extend(["targets", "signed_in", "access", "timed_grants"].map(String::from));
+        let mut routes = vec![];
+        let mut covered = true;
+        for row in tx.query(include_str!("catalog.sql"), &[&roots]).await? {
+            covered &= row.try_get::<_, bool>(1)?;
+            routes.push(row.try_get::<_, serde_json::Value>(0)?);
+        }
+        // Prepare the real query without executing it or disclosing an actor's rows.
+        if covered {
+            tx.prepare(&self.projection).await?;
+        }
+        Ok((
+            serde_json::json!({"resource":self.resource, "coverage":"catalog", "routes":routes}),
+            covered,
+        ))
+    }
+}
