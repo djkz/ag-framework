@@ -140,7 +140,7 @@ async fn page<M: Screen>(
     }
     let loader =
         r#"<p>Opening…</p><script type="module">import init from '/app.js';await init();</script>"#;
-    let allowed = if target == "overview" && M::OVERVIEW.is_some() {
+    let allowed = if target == "overview" && M::COLLECTION.is_some() {
         account::workspaces::<M>(&headers, &name)
             .await
             .map_err(fail)?

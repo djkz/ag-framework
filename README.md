@@ -2,6 +2,8 @@
 
 Build a Rust web app with one domain model shared by a WebAssembly interface and a native Postgres server. The browser can answer “can I do this?” immediately. The server checks again under a lock when you confirm.
 
+This branch tests [several views over one authorized snapshot](docs/RESIDENT.md). Sign in as Staff and choose **Customers** to switch between the views.
+
 ## Try the last drill
 
 Two people see one drill. Both click Confirm. One loses the response. Can you still tell who owns the reservation?

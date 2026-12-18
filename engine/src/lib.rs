@@ -69,17 +69,13 @@ pub struct At<C> {
     command: C,
 }
 
-pub type OverviewPage<C> = Page<Form<At<C>>>;
-type OverviewBuilder<M> = fn(&[Workspace<M>]) -> OverviewPage<<M as Resource>::Command>;
-pub struct Overview<M: Resource> {
-    pub title: &'static str,
-    pub requires: M::Atom,
-    pub page: OverviewBuilder<M>,
-}
+mod records;
+use records::Resident;
+pub use records::{BoundPage, Collection, Origin, Records, View};
 
 pub trait Screen: Resource + PartialEq {
     fn page(&self) -> Page<Form<Self::Command>>;
-    const OVERVIEW: Option<Overview<Self>> = None;
+    const COLLECTION: Option<Collection<Self>> = None;
     const SECTION: &'static str;
     fn context(&self) -> String {
         Self::SECTION.to_owned()
@@ -98,35 +94,6 @@ pub(crate) enum Projection<M> {
     Across { workspaces: Vec<Workspace<M>> },
     One(M),
 }
-impl<M: Screen> Projection<M> {
-    fn resolve(&self, at: &At<M::Command>) -> Option<&M> {
-        match self {
-            Self::One(model) => Some(model),
-            Self::Across { workspaces } => workspaces
-                .iter()
-                .find(|w| w.target == at.target)
-                .map(|w| &w.model),
-        }
-    }
-    fn page(&self, target: Option<Uuid>) -> Option<Page<Form<At<M::Command>>>> {
-        match (self, target) {
-            (Self::One(model), Some(id)) => Some(model.page().map_forms(|form| form.at(id))),
-            (Self::Across { workspaces }, None) => {
-                let overview = M::OVERVIEW?;
-                if workspaces.is_empty()
-                    || workspaces
-                        .iter()
-                        .any(|w| !w.model.permissions().holds(overview.requires))
-                {
-                    return None;
-                }
-                Some((overview.page)(workspaces))
-            }
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intent<C> {

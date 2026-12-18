@@ -1,6 +1,6 @@
 # Building the reservation app, v2
 
-The best part of our first reservation app was four lines of TypeScript.
+The first reservation app made the decision easy to read in TypeScript.
 
 ```ts
 export function reserve(stock: Stock, customer: Customer) {
@@ -11,11 +11,11 @@ export function reserve(stock: Stock, customer: Customer) {
 
 You can read that aloud. Find an available item. If you find one, make a reservation for this customer.
 
-The surprising file was `client.tsx`. It took 209 lines to choose a desk, wire up review and confirmation, check replies, and recover interrupted requests. We already had a separate 44-line page. How much of that work would the next app have to repeat?
+The harder part was in `client.tsx`. It chose a desk, managed confirmation, matched replies to requests and recovered interrupted work. How many of those decisions would another feature have to repeat?
 
 Let's build the same pickup desk in Rust. Alice and Bob can both see the last Downtown drill. Either can review it. Only one gets it. Staff can release that exact reservation. We'll also lose Alice's confirmation, give the drill to Bob, and see what Alice gets when she retries.
 
-The shortest route through the code is [the decision](../drill/src/model.rs), [the database adapter](../drill/src/store.rs), then [the page](../drill/src/view.rs). If you've built the TypeScript version, skip ahead to [the evidence](#7-ask-the-inspector-then-break-the-app) or [the line counts](#what-did-we-actually-subtract).
+The shortest route through the code is [the decision](../drill/src/model.rs), [the database adapter](../drill/src/store.rs), then [the page](../drill/src/view.rs). If you've built the TypeScript version, skip ahead to [the evidence](#7-ask-the-inspector-then-break-the-app) or [the design tradeoffs](#what-did-we-actually-subtract).
 
 ## Start with the kit
 
@@ -24,7 +24,7 @@ Follow the [toolchain and database setup](START.md#run-locally) in the framework
 ```sh
 export PATH="$PWD/.lab/wasm/bin:$PATH"
 ./kit new ../my-desk
-cp checks/drill.mjs checks/drill-change.mjs ../my-desk/checks/
+cp checks/drill.mjs checks/drill-change.mjs checks/resident.mjs ../my-desk/checks/
 cd ../my-desk
 env -u NODE_OPTIONS bun install --frozen-lockfile
 mkdir -p drill/src
@@ -55,8 +55,9 @@ Create `drill/src/model.rs` with the following definitions. The folded block inc
 <summary>First half of model.rs · the complete data types and lookups</summary>
 
 ```rust
-use c1::{Permissions, Policy, Resource};
+use c1::{Permissions, Policy, Records, Resource};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -137,12 +138,14 @@ pub enum Change {
 }
 
 pub struct Booking<'a> {
-    pub desk: &'a c1::Workspace<Desk>,
+    pub source: c1::Origin<'a, Desk>,
+    pub equipment: &'a str,
+    pub location: &'a str,
     pub reservation: &'a Reservation,
 }
 
 #[derive(Default)]
-pub struct CustomerHistory<'a> {
+pub struct BookingHistory<'a> {
     pub current: Vec<Booking<'a>>,
     pub past: Vec<Booking<'a>>,
 }
@@ -188,36 +191,6 @@ impl Desk {
         } else {
             History::Personal
         }
-    }
-
-    // Account names are unique. Reservation numbers are global, even across desks.
-    pub fn customers(
-        desks: &[c1::Workspace<Self>],
-    ) -> std::collections::BTreeMap<&str, CustomerHistory<'_>> {
-        let mut customers = std::collections::BTreeMap::new();
-        for desk in desks {
-            for r in &desk.model.reservations {
-                let history = customers
-                    .entry(r.customer.as_str())
-                    .or_insert_with(CustomerHistory::default);
-                let booking = Booking {
-                    desk,
-                    reservation: r,
-                };
-                match r.state() {
-                    ReservationState::Reserved => history.current.push(booking),
-                    ReservationState::Released | ReservationState::Cancelled => {
-                        history.past.push(booking)
-                    }
-                }
-            }
-        }
-        for history in customers.values_mut() {
-            for list in [&mut history.current, &mut history.past] {
-                list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
-            }
-        }
-        customers
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {
@@ -276,6 +249,97 @@ impl Resource for Desk {
             Command::Cancel(id) => self.active(id).map(Change::Cancel),
         }
     }
+}
+
+// Only the authorized, cross-desk read can provide these facts.
+pub trait ReadsBookings {
+    fn bookings(&self) -> impl Iterator<Item = Booking<'_>>;
+}
+
+impl ReadsBookings for Records<Desk> {
+    fn bookings(&self) -> impl Iterator<Item = Booking<'_>> {
+        self.iter().flat_map(|desk| {
+            desk.model
+                .reservations
+                .iter()
+                .map(move |reservation| Booking {
+                    source: desk.origin(),
+                    location: &desk.model.title,
+                    equipment: &desk
+                        .model
+                        .inventory(reservation.inventory)
+                        .expect("checked inventory reference")
+                        .name,
+                    reservation,
+                })
+        })
+    }
+}
+
+// Both equipment names and account names are unique in this schema.
+// The key is a grouping label. Commands always bind the reservation ID.
+pub fn customers(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
+    grouped(data, |b| &b.reservation.customer)
+}
+
+pub fn equipment_history(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
+    grouped(data, |b| b.equipment)
+}
+
+fn grouped<'a>(
+    data: &'a impl ReadsBookings,
+    key: impl Fn(&Booking<'a>) -> &'a str,
+) -> BTreeMap<&'a str, BookingHistory<'a>> {
+    let mut groups = BTreeMap::new();
+    for b in data.bookings() {
+        let history = groups
+            .entry(key(&b))
+            .or_insert_with(BookingHistory::default);
+        match b.reservation.state() {
+            ReservationState::Reserved => history.current.push(b),
+            ReservationState::Released | ReservationState::Cancelled => history.past.push(b),
+        }
+    }
+    for history in groups.values_mut() {
+        for list in [&mut history.current, &mut history.past] {
+            list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
+        }
+    }
+    groups
+}
+
+pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
+    let mut ids = BTreeSet::new();
+    let mut items = BTreeSet::new();
+    let mut actor = None;
+    for desk in data.iter() {
+        if actor
+            .replace(&desk.model.actor)
+            .is_some_and(|a| a != &desk.model.actor)
+        {
+            return Err("Mixed actors");
+        }
+        let mut counts = BTreeMap::new();
+        for item in &desk.model.stock {
+            if !items.insert(item.id) {
+                return Err("Duplicate inventory");
+            }
+            counts.insert(item.id, 0u32);
+        }
+        for r in &desk.model.reservations {
+            if !ids.insert(r.id) || (r.active && r.cancelled) {
+                return Err("Invalid reservation");
+            }
+            let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
+            *count += u32::from(r.active);
+        }
+        for item in &desk.model.stock {
+            if item.active != counts[&item.id] || item.active > item.units {
+                return Err("Incomplete queue");
+            }
+        }
+    }
+    Ok(())
 }
 ```
 
@@ -446,7 +510,7 @@ Start `drill/src/view.rs` with the words the customer and staff will see.
 
 ```rust
 use super::model::*;
-use c1::{Form, Page, Row, Screen, Section, form_for};
+use c1::{BoundPage, Form, Page, Records, Row, Screen, Section, View, form_for};
 impl Desk {
     fn history_title(&self) -> &'static str {
         match self.history() {
@@ -459,15 +523,17 @@ impl Desk {
             .map(|s| s.name.as_str())
             .unwrap_or("Unavailable equipment")
     }
+}
 
-    fn booking(&self, r: &Reservation, title: String) -> Row<Form<Command>> {
-        let status = match r.state() {
+impl Reservation {
+    fn row(&self, title: String) -> Row<Form<Command>> {
+        let status = match self.state() {
             ReservationState::Reserved => "Reserved",
             ReservationState::Released => "Released",
             ReservationState::Cancelled => "Cancelled",
         };
-        let row = Row::record(title, form_for(r.id)).detail(status);
-        if r.pickup_reminded() {
+        let row = Row::record(title, form_for(self.id)).detail(status);
+        if self.pickup_reminded() {
             row.detail("Pickup reminder sent")
         } else {
             row
@@ -475,27 +541,39 @@ impl Desk {
     }
 }
 
-const CUSTOMERS: &str = "Customers";
-
-fn customers_page(desks: &[c1::Workspace<Desk>]) -> c1::OverviewPage<Command> {
-    let customers = Desk::customers(desks);
-    let mut page = Page::new(CUSTOMERS).intro("Current reservations and history");
-    if customers.is_empty() {
-        return page.section(Section::new("Reservations", []).empty("No customers yet."));
+fn history_page(
+    page: BoundPage<Command>,
+    groups: std::collections::BTreeMap<&str, BookingHistory<'_>>,
+    caption: impl Fn(&Booking<'_>) -> String,
+) -> BoundPage<Command> {
+    let mut page = page.intro("Current reservations and history");
+    if groups.is_empty() {
+        return page.section(Section::new("Reservations", []).empty("No reservations yet."));
     }
-    for (name, history) in customers {
+    for (name, history) in groups {
         let summary = format!(
             "{} current · {} past",
             history.current.len(),
             history.past.len()
         );
         let rows = history.current.into_iter().chain(history.past).map(|b| {
-            let desk = &b.desk.model;
-            let r = b.reservation;
-            let title = format!("{} · {} #{}", desk.name(r.inventory), desk.title, r.number);
-            desk.booking(r, title).at(b.desk)
+            let title = format!("{} · {} #{}", caption(&b), b.location, b.reservation.number);
+            b.reservation.row(title).at(b.source)
         });
         page = page.section(Section::new(name, rows).summary(summary));
+    }
+    page
+}
+
+fn inventory_page(data: &Records<Desk>, page: BoundPage<Command>) -> BoundPage<Command> {
+    let mut page = page.intro("Availability and bookings by location");
+    let mut locations: Vec<_> = data.iter().collect();
+    locations.sort_by_key(|desk| &desk.model.title);
+    for desk in locations {
+        for mut section in desk.page().sections {
+            section.title = format!("{} · {}", desk.model.title, section.title);
+            page = page.section(section);
+        }
     }
     page
 }
@@ -506,10 +584,12 @@ impl Screen for Desk {
             Row::new(&s.name, form_for(s.id)).detail(format!("{} available", s.available()))
         });
         let bookings = self.reservations.iter().map(|r| {
-            self.booking(
-                r,
-                format!("{} · {} #{}", self.name(r.inventory), r.customer, r.number),
-            )
+            r.row(format!(
+                "{} · {} #{}",
+                self.name(r.inventory),
+                r.customer,
+                r.number
+            ))
         });
         Page::new(&self.title)
             .intro(format!("{} · Pickup location", self.actor))
@@ -517,10 +597,30 @@ impl Screen for Desk {
             .section(Section::new(self.history_title(), bookings).empty("No reservations yet."))
     }
 
-    const OVERVIEW: Option<c1::Overview<Self>> = Some(c1::Overview {
-        title: CUSTOMERS,
+    const COLLECTION: Option<c1::Collection<Self>> = Some(c1::Collection {
         requires: Atom::ReadQueue,
-        page: customers_page,
+        validate: validate_queues,
+        together: Some("All views"),
+        views: &[
+            View {
+                title: "Customers",
+                render: |data, page| {
+                    history_page(page, customers(data), |b| b.equipment.to_owned())
+                },
+            },
+            View {
+                title: "Inventory",
+                render: inventory_page,
+            },
+            View {
+                title: "Equipment history",
+                render: |data, page| {
+                    history_page(page, equipment_history(data), |b| {
+                        b.reservation.customer.clone()
+                    })
+                },
+            },
+        ],
     });
 
     const SECTION: &'static str = "Tool desk";
@@ -577,9 +677,13 @@ The view still chooses the queue heading and the text for a released record. It 
 
 Alice has a drill at Downtown and another at North. Staff cover both queues and can release equipment only at Downtown. Which button should they see?
 
-Start with `Screen::OVERVIEW`. Its `requires` atom selects the workspaces that may contribute to **Customers**. One SQL statement evaluates current grants and projects each eligible desk. The browser receives one live snapshot containing those workspaces, each with its own permissions. Someone who has never booked has no entry.
+Start with `Screen::COLLECTION`. Its `requires` atom selects which desks contribute. One statement evaluates current grants and reads those desks. A personal read cannot serve as the whole queue. One customer may have an active reservation while another sees zero bookings and zero available drills.
 
-`Desk::customers` groups the reservations by unique account name. It keeps the source workspace alongside every record and orders current and past items separately by the global booking number. The view calls the same `booking` helper as the queue. The one extra step is `.at(b.desk)`. It binds the form to the workspace that supplied the row.
+The browser checks the snapshot before mounting a view. For example, a full queue must contain as many active bookings as the stock count reports. A mismatch clears the collection and closes any review. This check cannot detect a missing closed reservation or an omitted desk.
+
+The `customers` selector groups reservations by the account name, which is unique in this schema. `equipment_history` groups those same bookings by the equipment name. Both take `&impl ReadsBookings`. The selector sees a booking, the location and equipment labels, and an opaque origin. The origin lets `row.at(b.source)` route a command without granting the selector access to the parent desk. A view that explicitly asks for `&Records<Desk>` can read every authorized desk.
+
+**Inventory** reuses each desk’s existing page sections. Choose **All views** to keep the three perspectives onscreen together. The [browser check](../checks/resident.mjs) counts requests while switching views. It then releases a booking from each perspective and verifies that the others agree. No local view owns a copy of the booking.
 
 Now the Downtown button can open the usual review, even from the global page. Confirm sends the original Release command to Downtown. A reply from that desk alone cannot refresh the whole overview, so the browser resumes the combined subscription. North’s booking stays visible without a Release button. Withdrawing queue access to North removes its records and closes an open North review.
 
@@ -722,18 +826,8 @@ The decision about the saw is perfectly correct. The browser check catches the m
 
 ## What did we actually subtract?
 
-These are source lines from the two implementations, including blank lines. The v1 column uses the original five-file accounting. Rust also covers owner cancellation, the Customers page, staff release and reminder status. The numbers describe what the author can see in each implementation. They are a poor measure of how long either took to write.
+A new way to group existing bookings needs a selector, a display label and a choice of what belongs on each row. The framework keeps the existing subscription and sends each command to its source. The same permission and review logic applies wherever the control appears.
 
-| Feature responsibility | TypeScript v1 | Rust |
-| --- | ---: | ---: |
-| Model and domain types | 30 | 213 |
-| Store and read query | 143 | 55 |
-| Separate wire schema | 30 | 0 |
-| Client and page together | 253 | 120 |
-| **Comparable subtotal** | **456** | **388** |
-
-The Rust package also has seven lines of mounting, 36 lines of tables and fixtures (the 15 lines of views count toward reads), eight of reminder SQL and 17 of package configuration. That brings it to **456 lines** before tests and shared framework code. The TypeScript comparison excluded its server, fixture, reusable controls, delivery code and checks.
-
-I would keep the Rust store boundary and the single review binding. The model also carries forward the named business steps from TypeScript. The remaining handoff to review is the SQL. A typed offer can still come from a query that returns too many rows.
+The author still defines when a collection is trustworthy. The engine cannot infer the relationship between an inventory count and a booking. The server still sends full desk models, and a confirmed write reopens the stream. Switching views is local only while the collection remains mounted. See [the experiment and its limits](RESIDENT.md).
 
 [Full benchmark schedules and limits](CHECKS.md) · [Start a clean project](START.md)

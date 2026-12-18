@@ -12,6 +12,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | independentGrants | Give Bob queue visibility at Downtown only. Check the projected rows, Oracle's observed permission dependencies, the absent release control and the refused command. |
 | ownerCancellation | Verify the resting controls for owner, queue reader and staff. Only the owner can cancel. An open staff review retires and its stale command cannot release the cancelled reservation. Replay returns the original receipt and no reminder is sent. |
 | customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
+| [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
 | temporaryCoverage | Give Bob temporary queue and release rights at Downtown. Check North stays unchanged. End coverage while a write waits. Reject both the fresh command and the earlier receipt, retire review and hide the queue. |
 | dataDrivenCatalog | Add an unseen item to one desk using SQL. The native offer, button, live review after a rename, pending command, stored inventory ID, release and recovered receipt must agree. |
 | replacedInventory | Replace stock with the same label and a new ID. The old command refuses and creates no receipt. |
@@ -38,7 +39,7 @@ The result includes the label Reserve Drill and the refusal Unavailable. Change 
 
 ### Inspect a whole screen
 
-Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It walks `Screen::OVERVIEW` and reports the source target alongside every command. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
+Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It validates the collection, then lists each view with its controls, policy and source target under `views`. The top-level `controls` are for the first view. A single-model command probe only inspects the desk page. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
 
 ### Check which tables refresh a screen
 

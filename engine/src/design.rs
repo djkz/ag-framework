@@ -1,4 +1,4 @@
-use crate::{At, Resource, Uuid, Workspace};
+use crate::{At, Origin, Resource, Uuid};
 // A page composes bound forms. The browser and inspector walk the same rows.
 pub trait Actions {
     const NAMES: &'static [&'static str];
@@ -45,8 +45,8 @@ impl<C> Row<Form<C>> {
             ..Self::new(title, form)
         }
     }
-    pub fn at<M: Resource<Command = C>>(self, source: &Workspace<M>) -> Row<Form<At<C>>> {
-        self.map_form(|form| form.at(source.target))
+    pub fn at<M: Resource<Command = C>>(self, source: Origin<'_, M>) -> Row<Form<At<C>>> {
+        self.map_form(|form| form.at(source.0.target))
     }
     pub fn detail(mut self, value: impl Into<String>) -> Self {
         self.details.push(value.into());

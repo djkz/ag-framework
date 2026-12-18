@@ -227,3 +227,30 @@ section header h2 {
 	margin: 0;
 	overflow-wrap: anywhere;
 }
+
+nav.views {
+  display:flex;
+  flex-wrap:wrap;
+  gap:4px;
+  padding:4px;
+  margin:0 0 22px;
+  border-radius:16px;
+  background:#eff3ef;
+}
+.views a {
+  flex:1 0 max-content;
+  text-align:center;
+  padding:11px 13px;
+  border-radius:13px;
+  font-size:15px;
+  letter-spacing:normal;
+}
+.views [aria-current] {
+  background:var(--ink);
+  color:white;
+}
+.panel + .panel {
+  margin-top:36px;
+  padding-top:32px;
+  border-top:2px solid var(--line);
+}

@@ -7,7 +7,7 @@ use replica::{Replica, Status};
 // Only the mounted page can supply commands. Custom layouts receive finished controls.
 fn bind<M: Screen>(
     app: Replica<M>,
-    model: &Projection<M>,
+    model: &Resident<M>,
     page: crate::Page<crate::Form<At<M::Command>>>,
 ) -> crate::Page<AnyView> {
     let render = |form: crate::Form<At<M::Command>>| {
@@ -101,9 +101,19 @@ pub fn screen<M: Screen>() {
     })
 }
 
+fn selection<M: Screen>(model: &Resident<M>, route: &str) -> usize {
+    route
+        .strip_prefix("#view-")
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .filter(|i| *i < model.titles().count())
+        .unwrap_or(0)
+}
+
 fn workspace<M: Screen, V: IntoView + 'static>(
     app: Replica<M>,
-    model: &Projection<M>,
+    model: &Resident<M>,
+    route: &str,
     render: &impl Fn(crate::Page<AnyView>) -> V,
 ) -> AnyView {
     if let Some(proposal) = app.review.get()
@@ -111,10 +121,32 @@ fn workspace<M: Screen, V: IntoView + 'static>(
     {
         return review(app, source, proposal).into_any();
     }
-    model
-        .page(app.target)
-        .map(|page| render(bind(app, model, page)))
-        .into_any()
+    let views = model.views();
+    let draw = |page| render(bind(app, model, page));
+    if views.len() < 2 {
+        return draw(model.page(0)).into_any();
+    }
+    let entries = model
+        .titles()
+        .enumerate()
+        .map(|(index, title)| (title, format!("#view-{}", index + 1)));
+    let selected = selection(model, route);
+    let links = entries
+        .enumerate()
+        .map(|(i, (title, href))| {
+            view! { <a href=href aria-current=(selected==i).then_some("page")>{title}</a> }
+        })
+        .collect_view();
+    let panels = views
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| selected == views.len() || selected == *i)
+        .map(|(index, v)| {
+            let body = draw(model.page(index));
+            view! { <div class="panel" role="region" aria-label=v.title>{body}</div> }
+        })
+        .collect_view();
+    view! { <nav aria-label="Views" class="views">{links}</nav>{panels} }.into_any()
 }
 
 pub fn screen_with<M: Screen, V: IntoView + 'static>(
@@ -131,12 +163,19 @@ pub fn screen_with<M: Screen, V: IntoView + 'static>(
     };
     leptos::mount::mount_to(root.unchecked_into(), move || {
         let app = Replica::<M>::new(target);
+        let route=app.route;
+        let listener = window_event_listener_untyped("hashchange",move |_|{
+            app.review.set(None);
+            route.set(window.location().hash().unwrap_or_default());
+        });
+        on_cleanup(move||listener.remove());
         app.follow();
-        let page = move || app.model.with(|m| m.as_ref().map(|model| workspace(app, model, &render)));
+        let page = move || app.model.with(|m| m.as_ref().map(|model| workspace(app, model, &route.get(), &render)));
         view!{
             <div role="status" aria-live="polite">{move||match app.status.get(){
                 Status::Forbidden=>"No access".to_owned(),
                 Status::Loading=>"Opening…".to_owned(),
+                Status::Incomplete=>"Incomplete data · waiting for an update".to_owned(),
                 Status::Offline=>"Offline · reconnecting".to_owned(),
                 Status::Retry=>"Waiting for confirmation".to_owned(),
                 Status::Sending|Status::Ready=>app.message.get(),

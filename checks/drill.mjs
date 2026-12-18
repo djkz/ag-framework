@@ -1,3 +1,4 @@
+import { resident } from "./resident.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
@@ -325,6 +326,7 @@ await run("drill", [
 		await home(staff).click();
 		await expect(link(staff)).toHaveCount(0);
 	},
+	resident,
 	async function temporaryCoverage({ open, sql, together }) {
 		const alice = await open("Alice"),
 			bob = await open("Bob");

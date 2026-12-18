@@ -17,6 +17,7 @@ pub enum Status {
     Retry,
     Forbidden,
     Offline,
+    Incomplete,
 }
 
 impl<C> Intent<At<C>> {
@@ -29,11 +30,12 @@ impl<C> Intent<At<C>> {
 }
 
 pub struct Replica<M: Screen> {
-    pub model: RwSignal<Option<Projection<M>>>,
+    pub model: RwSignal<Option<Resident<M>>>,
     pub status: RwSignal<Status>,
     pub message: RwSignal<String>,
     pub review: RwSignal<Option<Intent<At<M::Command>>>>,
     pub target: Option<Uuid>,
+    pub route: RwSignal<String>,
     session: StoredValue<Option<Uuid>>,
     endpoint: StoredValue<String>,
     flight: StoredValue<Flight<At<M::Command>>>,
@@ -54,6 +56,7 @@ impl<M: Screen> Replica<M> {
             message: RwSignal::new(String::new()),
             review: RwSignal::new(None),
             target,
+            route: RwSignal::new(window().location().hash().unwrap_or_default()),
             session: StoredValue::new(None),
             endpoint: StoredValue::new(format!(
                 "{}/state",
@@ -89,16 +92,27 @@ impl<M: Screen> Replica<M> {
         format!("c1:{}:{}", session, self.endpoint.get_value())
     }
 
-    fn apply(self, model: Projection<M>) {
+    fn apply(self, data: Projection<M>) -> bool {
+        let Ok(model) = Resident::load(data, self.target) else {
+            self.review.set(None);
+            self.model.set(None);
+            self.status.set(Status::Incomplete);
+            return false;
+        };
         // A withdrawn offer retires its open review, even if it later returns.
         if self.review.with_untracked(|current| {
             current.as_ref().is_some_and(|intent| {
                 let at = &intent.command;
+                let selected = super::selection(&model, &self.route.get_untracked());
+                let mounted =
+                    |page: BoundPage<M::Command>| page.controls().any(|(_, cmd)| cmd == at);
                 model.resolve(at).is_none_or(|source| {
                     offer(source, &at.command).presentation == Presentation::Hidden
-                }) || model
-                    .page(self.target)
-                    .is_none_or(|page| !page.controls().any(|(_, cmd)| cmd == at))
+                }) || if model.views().is_empty() || selected < model.views().len() {
+                    !mounted(model.page(selected))
+                } else {
+                    !model.pages().any(mounted)
+                }
             })
         }) {
             self.review.set(None);
@@ -106,6 +120,7 @@ impl<M: Screen> Replica<M> {
         if self.model.with_untracked(|m| m.as_ref() != Some(&model)) {
             self.model.set(Some(model));
         }
+        true
     }
 
     fn revoked(self) {
@@ -132,7 +147,9 @@ impl<M: Screen> Replica<M> {
                 self.flight.set_value(Flight::Uncertain(intent))
             }
         }
-        self.apply(snapshot.model);
+        if !self.apply(snapshot.model) {
+            return;
+        }
         self.status
             .set(if matches!(self.flight.get_value(), Flight::Uncertain(_)) {
                 Status::Retry
@@ -151,6 +168,11 @@ impl<M: Screen> Replica<M> {
                         self.listen().await;
                         if self.status.get_untracked() == Status::Forbidden {
                             return;
+                        }
+                        // A disconnected collection can no longer attest to visibility or counts.
+                        if self.target.is_none() {
+                            self.model.set(None);
+                            self.review.set(None);
                         }
                         if self.status.get_untracked() != Status::Retry {
                             self.status.set(Status::Offline);
@@ -285,8 +307,9 @@ impl<M: Screen> Replica<M> {
                 }
             };
             if self.target.is_some() {
-                self.apply(Projection::One(model));
-                self.status.set(Status::Ready);
+                if self.apply(Projection::One(model)) {
+                    self.status.set(Status::Ready);
+                }
             } else {
                 // A single write response cannot speak for the other workspaces.
                 self.status.set(Status::Loading);

@@ -79,10 +79,10 @@ pub(super) async fn workspaces<M: Screen>(
             continue;
         };
         menu.targets.push((id, row.get("title")));
-        if let Some(page) = M::OVERVIEW {
+        if let Some(page) = M::COLLECTION {
             let grants: Permissions<M::Atom> = serde_json::from_value(row.get("permissions"))?;
             if grants.holds(page.requires) {
-                menu.overview = Some(page.title);
+                menu.overview = page.views.first().map(|view| view.title);
             }
         }
     }

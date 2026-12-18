@@ -77,7 +77,7 @@ impl Plan {
         let projection = format!(
             "SELECT ({body}) FROM (SELECT $1::uuid AS target, $2::uuid AS actor, $3::jsonb AS permissions) g"
         );
-        let requires = M::OVERVIEW
+        let requires = M::COLLECTION
             .map(|o| -> Result<String, Error> {
                 let atom = serde_json::to_value(o.requires)?;
                 Ok(identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?.to_owned())

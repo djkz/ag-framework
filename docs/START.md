@@ -52,11 +52,14 @@ Every projection view must supply `target_id` and `owner_id`. Detail and List ta
 
 ## Render the page
 
-For a page across workspaces, set `Screen::OVERVIEW` to `Some(Overview { title, requires, page })`. The kit supports one overview per resource. The required permission atom selects which workspaces contribute. The link appears on the workspace picker when at least one qualifies. Reserve the field name `workspaces` for this snapshot.
+Keep the default `Screen::page` for a single workspace. When several views share one authorized set of workspaces, set `Screen::COLLECTION` to `Some(Collection { requires, validate, views, together })`. The picker links to the first view for a user with the required atom on at least one workspace. Reserve the field name `workspaces` for the combined snapshot.
 
-The page function takes `&[Workspace<Self>]` and returns `OverviewPage<Command>`. Read each source through `workspace.model` and bind each row with `row.at(workspace)`. Keep the source with the record when grouping or sorting. Each action uses its source’s policy, review and transaction. Never pool grants across workspaces. Oracle reports the target for each control when given the overview model. A single-model command probe covers just that workspace.
+- `validate` receives `&Records<Self>` once per incoming snapshot. Check the consistency conditions that must hold before a view can use it. Return an error to clear invalid data and retire the review.
+- Each `View` supplies a unique title and a function that takes the records and an empty `BoundPage<Command>` carrying that title. Add sections and return the page. Set `together` to `None` or supply a label to display all views together.
+- Use `workspace.page()` to reuse bound sections. For regrouped records, carry `workspace.origin()` with each row and call `row.at(origin)`. Each command goes to its source workspace. Keep selectors narrow by passing only the facts they read.
+- Pass the snapshot model to Oracle to inspect controls for each view. An invalid collection fails inspection.
 
-The overview reads all qualifying models in one statement. It uses one stream and refreshes at the earliest relevant grant boundary. Use it for bounded sets. It does not implement pagination or delta transfer.
+This experiment supports one combined scope per resource. It reads full models for every qualifying workspace over a single stream. Switching views does not subscribe again. A write, reload or leaving the collection can require a fresh read. Use it only for bounded sets.
 
 Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
 

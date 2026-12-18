@@ -1,5 +1,6 @@
-use c1::{Permissions, Policy, Resource};
+use c1::{Permissions, Policy, Records, Resource};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -80,12 +81,14 @@ pub enum Change {
 }
 
 pub struct Booking<'a> {
-    pub desk: &'a c1::Workspace<Desk>,
+    pub source: c1::Origin<'a, Desk>,
+    pub equipment: &'a str,
+    pub location: &'a str,
     pub reservation: &'a Reservation,
 }
 
 #[derive(Default)]
-pub struct CustomerHistory<'a> {
+pub struct BookingHistory<'a> {
     pub current: Vec<Booking<'a>>,
     pub past: Vec<Booking<'a>>,
 }
@@ -122,36 +125,6 @@ impl Desk {
         } else {
             History::Personal
         }
-    }
-
-    // Account names are unique. Reservation numbers are global, even across desks.
-    pub fn customers(
-        desks: &[c1::Workspace<Self>],
-    ) -> std::collections::BTreeMap<&str, CustomerHistory<'_>> {
-        let mut customers = std::collections::BTreeMap::new();
-        for desk in desks {
-            for r in &desk.model.reservations {
-                let history = customers
-                    .entry(r.customer.as_str())
-                    .or_insert_with(CustomerHistory::default);
-                let booking = Booking {
-                    desk,
-                    reservation: r,
-                };
-                match r.state() {
-                    ReservationState::Reserved => history.current.push(booking),
-                    ReservationState::Released | ReservationState::Cancelled => {
-                        history.past.push(booking)
-                    }
-                }
-            }
-        }
-        for history in customers.values_mut() {
-            for list in [&mut history.current, &mut history.past] {
-                list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
-            }
-        }
-        customers
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {
@@ -210,4 +183,95 @@ impl Resource for Desk {
             Command::Cancel(id) => self.active(id).map(Change::Cancel),
         }
     }
+}
+
+// Only the authorized, cross-desk read can provide these facts.
+pub trait ReadsBookings {
+    fn bookings(&self) -> impl Iterator<Item = Booking<'_>>;
+}
+
+impl ReadsBookings for Records<Desk> {
+    fn bookings(&self) -> impl Iterator<Item = Booking<'_>> {
+        self.iter().flat_map(|desk| {
+            desk.model
+                .reservations
+                .iter()
+                .map(move |reservation| Booking {
+                    source: desk.origin(),
+                    location: &desk.model.title,
+                    equipment: &desk
+                        .model
+                        .inventory(reservation.inventory)
+                        .expect("checked inventory reference")
+                        .name,
+                    reservation,
+                })
+        })
+    }
+}
+
+// Both equipment names and account names are unique in this schema.
+// The key is a grouping label. Commands always bind the reservation ID.
+pub fn customers(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
+    grouped(data, |b| &b.reservation.customer)
+}
+
+pub fn equipment_history(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
+    grouped(data, |b| b.equipment)
+}
+
+fn grouped<'a>(
+    data: &'a impl ReadsBookings,
+    key: impl Fn(&Booking<'a>) -> &'a str,
+) -> BTreeMap<&'a str, BookingHistory<'a>> {
+    let mut groups = BTreeMap::new();
+    for b in data.bookings() {
+        let history = groups
+            .entry(key(&b))
+            .or_insert_with(BookingHistory::default);
+        match b.reservation.state() {
+            ReservationState::Reserved => history.current.push(b),
+            ReservationState::Released | ReservationState::Cancelled => history.past.push(b),
+        }
+    }
+    for history in groups.values_mut() {
+        for list in [&mut history.current, &mut history.past] {
+            list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
+        }
+    }
+    groups
+}
+
+pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
+    let mut ids = BTreeSet::new();
+    let mut items = BTreeSet::new();
+    let mut actor = None;
+    for desk in data.iter() {
+        if actor
+            .replace(&desk.model.actor)
+            .is_some_and(|a| a != &desk.model.actor)
+        {
+            return Err("Mixed actors");
+        }
+        let mut counts = BTreeMap::new();
+        for item in &desk.model.stock {
+            if !items.insert(item.id) {
+                return Err("Duplicate inventory");
+            }
+            counts.insert(item.id, 0u32);
+        }
+        for r in &desk.model.reservations {
+            if !ids.insert(r.id) || (r.active && r.cancelled) {
+                return Err("Invalid reservation");
+            }
+            let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
+            *count += u32::from(r.active);
+        }
+        for item in &desk.model.stock {
+            if item.active != counts[&item.id] || item.active > item.units {
+                return Err("Incomplete queue");
+            }
+        }
+    }
+    Ok(())
 }

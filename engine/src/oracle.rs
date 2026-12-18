@@ -56,23 +56,27 @@ pub(crate) fn inspect<M: Screen>(trace: bool, relations: &Value) -> Result<Value
         let data: crate::Projection<M> =
             serde_json::from_value(input).map_err(|e| e.to_string())?;
         let one = matches!(data, crate::Projection::One(_));
-        let page = data
-            .page(one.then_some(Uuid::nil()))
-            .ok_or("Invalid overview scope")?;
-        let mut controls = Vec::new();
-        for (row, at) in page.controls() {
-            let model = data.resolve(at).ok_or("Control has no source workspace")?;
-            let command = &at.command;
-            let policy = model.policy(command);
-            let offer = offer(model, command);
-            let mut item = json!({"row":row,"command":command,"policy":policy,"offer":offer});
-            if !one {
-                item["target"] = json!(at.target);
+        let resident = crate::Resident::load(data, one.then_some(Uuid::nil()))?;
+        let mut views = Vec::new();
+        for page in resident.pages() {
+            let mut controls = Vec::new();
+            for (row, at) in page.controls() {
+                let model = resident
+                    .resolve(at)
+                    .ok_or("Control has no source workspace")?;
+                let command = &at.command;
+                let policy = model.policy(command);
+                let offer = offer(model, command);
+                let mut item = json!({"row":row,"command":command,"policy":policy,"offer":offer});
+                if !one {
+                    item["target"] = json!(at.target);
+                }
+                controls.push(item);
             }
-            controls.push(item);
+            views.push(json!({"title":page.title,"controls":controls}));
         }
         return Ok(
-            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":controls,"actions":<M::Command as crate::Actions>::NAMES}),
+            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":views[0]["controls"],"views":views,"navigation":resident.titles().collect::<Vec<_>>(),"actions":<M::Command as crate::Actions>::NAMES}),
         );
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)
