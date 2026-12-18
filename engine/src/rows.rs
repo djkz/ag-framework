@@ -1,56 +1,175 @@
+use crate::{RowEdit, Wire};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 pub trait Keyed {
     type Key: Copy + Ord;
     fn key(&self) -> Self::Key;
 }
-#[derive(Clone)]
-pub struct Rows<T: Keyed>(Arc<Index<T>>);
-struct Index<T: Keyed> {
-    rows: Vec<T>,
-    keys: BTreeMap<T::Key, usize>,
+
+/// A row may contribute to a named group. Only row-local facts belong here.
+pub trait Membership<T>: Ord + Copy {
+    fn group(row: &T) -> Option<Self>;
 }
-impl<T: Keyed + PartialEq> PartialEq for Rows<T> {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0.rows == other.0.rows
-    }
-}
-impl<T: Keyed + Serialize> Serialize for Rows<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.rows.serialize(serializer)
-    }
-}
-impl<'de, T: Deserialize<'de> + Keyed> Deserialize<'de> for Rows<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let rows = Vec::<T>::deserialize(deserializer)?;
-        let keys = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.key(), index))
-            .collect::<BTreeMap<_, _>>();
-        if keys.len() != rows.len() {
-            return Err(D::Error::custom(format!(
-                "Duplicate {} identity",
-                std::any::type_name::<T>()
-            )));
-        }
-        Ok(Self(Arc::new(Index { rows, keys })))
-    }
-}
-impl<T: Keyed> Rows<T> {
-    pub fn get(&self, id: T::Key) -> Option<&T> {
-        self.0.keys.get(&id).map(|i| &self.0.rows[*i])
-    }
-    pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.0.rows.iter()
+impl<T> Membership<T> for () {
+    fn group(_: &T) -> Option<()> {
+        None
     }
 }
 
-impl<'a, T: Keyed> IntoIterator for &'a Rows<T> {
+pub struct Rows<T: Keyed, I: Membership<T> = ()>(Arc<Index<T, I>>);
+const BLOCK: usize = 64;
+struct Index<T: Keyed, I: Membership<T>> {
+    rows: Vec<Arc<[T]>>,
+    keys: Arc<BTreeMap<T::Key, usize>>,
+    counts: BTreeMap<I, usize>,
+}
+impl<T: Keyed, I: Membership<T>> Clone for Rows<T, I> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T: Keyed + PartialEq, I: Membership<T>> PartialEq for Rows<T, I> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.rows == other.0.rows
+                && self.0.counts == other.0.counts
+                && self.0.keys == other.0.keys)
+    }
+}
+impl<T: Keyed + Serialize, I: Membership<T>> Serialize for Rows<T, I> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+impl<'de, T: Deserialize<'de> + Keyed, I: Membership<T>> Deserialize<'de> for Rows<T, I> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let rows = Vec::<T>::deserialize(deserializer)?;
+        let mut counts = BTreeMap::new();
+        for row in &rows {
+            if let Some(group) = I::group(row) {
+                *counts.entry(group).or_default() += 1
+            }
+        }
+        Self::build(rows, counts).ok_or_else(|| {
+            D::Error::custom(format!("Duplicate {} identity", std::any::type_name::<T>()))
+        })
+    }
+}
+impl<T: Keyed, I: Membership<T>> Rows<T, I> {
+    fn build(rows: Vec<T>, counts: BTreeMap<I, usize>) -> Option<Self> {
+        let keys: BTreeMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.key(), i))
+            .collect();
+        (keys.len() == rows.len()).then(|| {
+            let mut source = rows.into_iter();
+            let mut blocks = Vec::with_capacity(source.len().div_ceil(BLOCK));
+            while source.len() != 0 {
+                blocks.push(Arc::from(source.by_ref().take(BLOCK).collect::<Vec<_>>()));
+            }
+            Self(Arc::new(Index {
+                rows: blocks,
+                keys: Arc::new(keys),
+                counts,
+            }))
+        })
+    }
+    pub fn get(&self, key: T::Key) -> Option<&T> {
+        self.0
+            .keys
+            .get(&key)
+            .map(|i| &self.0.rows[*i / BLOCK][*i % BLOCK])
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.into_iter()
+    }
+    pub fn count(&self, group: I) -> usize {
+        self.0.counts.get(&group).copied().unwrap_or(0)
+    }
+}
+impl<'a, T: Keyed, I: Membership<T>> IntoIterator for &'a Rows<T, I> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter =
+        std::iter::FlatMap<std::slice::Iter<'a, Arc<[T]>>, &'a [T], fn(&'a Arc<[T]>) -> &'a [T]>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.rows.iter()
+        self.0.rows.iter().flat_map(AsRef::as_ref)
+    }
+}
+impl RowEdit {
+    /// Generated bindings pass the appropriate typed collection. Stage all
+    /// replacements against one base, then publish the new index atomically.
+    #[doc(hidden)]
+    pub fn update<T: Keyed + Wire, I: Membership<T>>(self, rows: &mut Rows<T, I>) -> Option<()>
+    where
+        T::Key: serde::de::DeserializeOwned,
+    {
+        let mut touched = BTreeSet::new();
+        let mut counts = rows.0.counts.clone();
+        let mut put = Vec::with_capacity(self.put.len());
+        for value in self.remove {
+            let key = serde_json::from_value(serde_json::Value::String(value)).ok()?;
+            rows.get(key)?;
+            if !touched.insert(key) {
+                return None;
+            }
+        }
+        for (position, value) in self.put {
+            let row = serde_json::from_value::<T>(value).ok()?;
+            if !touched.insert(row.key()) {
+                return None;
+            }
+            put.push((position, row));
+        }
+        for key in &touched {
+            if let Some(group) = rows.get(*key).and_then(I::group) {
+                let count = counts.get_mut(&group)?;
+                *count = count.checked_sub(1)?;
+                if *count == 0 {
+                    counts.remove(&group);
+                }
+            }
+        }
+        for (_, row) in &put {
+            if let Some(group) = I::group(row) {
+                *counts.entry(group).or_default() += 1;
+            }
+        }
+        // Stable positions preserve the existing key index. Insertions and
+        // moves rebuild positions but retain all untouched group contributions.
+        if touched.len() == put.len()
+            && put
+                .iter()
+                .all(|(i, r)| rows.0.keys.get(&r.key()) == Some(i))
+        {
+            let mut next = rows.0.rows.clone();
+            for (at, row) in put {
+                Arc::make_mut(&mut next[at / BLOCK])[at % BLOCK] = row;
+            }
+            *rows = Rows(Arc::new(Index {
+                rows: next,
+                keys: rows.0.keys.clone(),
+                counts,
+            }));
+            return Some(());
+        }
+        let mut retained = rows
+            .iter()
+            .filter(|row| !touched.contains(&row.key()))
+            .cloned();
+        let mut next = Vec::with_capacity(rows.0.keys.len() + put.len());
+        for (position, row) in put {
+            if position < next.len() {
+                return None;
+            }
+            while next.len() < position {
+                next.push(retained.next()?);
+            }
+            next.push(row);
+        }
+        next.extend(retained);
+        *rows = Rows::build(next, counts)?;
+        Some(())
     }
 }

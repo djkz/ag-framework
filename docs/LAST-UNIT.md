@@ -49,6 +49,8 @@ impl Stock {
 
 There is one unit and one active reservation. Bob sees zero available even though **his own reservation list is empty**. That gives us two different facts to carry through the app. Stock needs a count for the whole desk. History needs only the reservations this person can read.
 
+One more question affects Reserve. Does this person already hold the item? Let each active reservation marked `mine` contribute its inventory ID to `MyHold`. The desk can then look up a count for each item. The model derives `c1::Replicated` so a live change replaces the old contribution automatically. The desk-wide stock count still comes from SQL because this person cannot see everyone’s reservations.
+
 Create `drill/src/model.rs` with the following definitions. The folded block includes the calculation above. Append the decision immediately below it.
 
 <details>
@@ -113,14 +115,22 @@ pub struct Reservation {
     pub active: bool,
     pub reminded: bool,
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MyHold(InventoryId);
+impl c1::Membership<Reservation> for MyHold {
+    fn group(row: &Reservation) -> Option<Self> {
+        (row.mine && row.active).then_some(MyHold(row.inventory))
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Replicated)]
 pub struct Desk {
     pub title: String,
     pub actor: String,
     access: Permissions<Atom>,
     pub stock: Rows<Stock>,
     pub customers: Rows<Customer>,
-    pub reservations: Rows<Reservation>,
+    pub reservations: Rows<Reservation, MyHold>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
@@ -213,9 +223,7 @@ impl Desk {
         self.reservations.get(id)
     }
     fn already_reserved(&self, id: InventoryId) -> bool {
-        self.reservations
-            .iter()
-            .any(|r| r.mine && r.active && r.inventory == id)
+        self.reservations.count(MyHold(id)) > 0
     }
     fn reserve(&self, id: InventoryId) -> Result<Change, Refusal> {
         let stock = self.inventory(id).ok_or(Refusal::Unavailable)?;

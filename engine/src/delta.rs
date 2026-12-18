@@ -3,17 +3,24 @@
 use crate::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
-#[cfg(any(test, target_arch = "wasm32"))]
-use std::collections::BTreeSet;
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Edit {
-    target: Option<Uuid>,
-    relation: String,
-    remove: Vec<String>,
-    put: Vec<(usize, Value)>,
+// Implemented by the derive. The feature never matches relation names.
+pub trait Replicated {
+    #[doc(hidden)]
+    fn apply_rows(&mut self, edit: Edit) -> Option<()>;
+    #[doc(hidden)]
+    const ROWS: &'static [&'static str];
 }
 
+#[derive(Serialize, Deserialize)]
+#[doc(hidden)]
+pub struct Edit {
+    target: Option<Uuid>,
+    pub relation: String,
+    pub(crate) remove: Vec<String>,
+    pub(crate) put: Vec<(usize, Value)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn id(row: &Value) -> Option<&str> {
     row.get("id")?.as_str()
 }
@@ -117,51 +124,23 @@ pub(crate) fn between<M: Screen>(
         }
         _ => return None,
     }
-    Some(edits)
+    edits
+        .iter()
+        .all(|e| M::ROWS.contains(&e.relation.as_str()))
+        .then_some(edits)
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
-fn patch(model: &mut Value, edit: Edit) -> Option<()> {
-    let rows = model.get_mut(&edit.relation)?.as_array_mut()?;
-    let mut touched: BTreeSet<_> = edit.remove.iter().map(String::as_str).collect();
-    for (_, row) in &edit.put {
-        if !touched.insert(id(row)?) {
+pub(crate) fn apply<M: Wire + Replicated>(model: &M, edits: Vec<Edit>) -> Option<M> {
+    let mut next = model.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for edit in edits {
+        if !seen.insert(edit.relation.clone()) {
             return None;
         }
+        next.apply_rows(edit)?;
     }
-    let mut removed: BTreeSet<_> = edit.remove.iter().map(String::as_str).collect();
-    rows.retain(|r| {
-        let Some(key) = id(r) else { return true };
-        removed.remove(key);
-        !touched.contains(key)
-    });
-    if !removed.is_empty() {
-        return None;
-    }
-    let mut retained = std::mem::take(rows).into_iter();
-    let mut put = edit.put.into_iter().peekable();
-    for index in 0..retained.len() + put.len() {
-        if put.peek().is_some_and(|(at, _)| *at == index) {
-            rows.push(put.next()?.1)
-        } else {
-            rows.push(retained.next()?)
-        }
-    }
-    if put.next().is_some() {
-        return None;
-    }
-    Some(())
+    Some(next)
 }
-
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) fn apply<M: Wire>(model: &M, edits: Vec<Edit>) -> Option<M> {
-    let mut next = serde_json::to_value(model).ok()?;
-    for edit in edits {
-        patch(&mut next, edit)?
-    }
-    serde_json::from_value(next).ok()
-}
-#[cfg(target_arch = "wasm32")]
 pub(crate) fn by_target(edits: Vec<Edit>) -> BTreeMap<Option<Uuid>, Vec<Edit>> {
     let mut by = BTreeMap::<_, Vec<_>>::new();
     for edit in edits {
@@ -181,7 +160,7 @@ mod tests {
         let mut edits = vec![];
         changes(None, &start, &end, &mut edits).unwrap();
         assert_eq!(edits[0].put.len(), 2);
-        assert_eq!(apply(&start, edits), Some(end.clone()));
+        assert_eq!(edits[0].remove, ["c"]);
         for invalid in [
             json!({"items":[],"permission":false}),
             json!({"items":[{"id":"c"},{"id":"a"}],"permission":true}),
@@ -189,5 +168,81 @@ mod tests {
         ] {
             assert!(changes(None, &start, &invalid, &mut vec![]).is_none());
         }
+    }
+    #[derive(PartialEq, Serialize, Deserialize)]
+    struct Item {
+        id: Uuid,
+        #[serde(default)]
+        owner: u32,
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static EVALUATIONS: AtomicUsize = AtomicUsize::new(0);
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
+    impl Clone for Item {
+        fn clone(&self) -> Self {
+            COPIES.fetch_add(1, Ordering::Relaxed);
+            Self {
+                id: self.id,
+                owner: self.owner,
+            }
+        }
+    }
+    impl Keyed for Item {
+        type Key = Uuid;
+        fn key(&self) -> Uuid {
+            self.id
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct Holder(u32);
+    impl Membership<Item> for Holder {
+        fn group(row: &Item) -> Option<Self> {
+            EVALUATIONS.fetch_add(1, Ordering::Relaxed);
+            (row.owner != 0).then_some(Holder(row.owner))
+        }
+    }
+
+    #[test]
+    fn only_modified_members_change_groups() {
+        let mut values: Vec<_> = (0..2003)
+            .map(|n| json!({"id":Uuid::from_u128(n),"owner":1}))
+            .collect();
+        let mut rows: Rows<Item, Holder> = serde_json::from_value(json!(&values)).unwrap();
+        let original = rows.clone();
+        assert_eq!(EVALUATIONS.swap(0, Ordering::Relaxed), 2003);
+        for _ in 0..100 {
+            assert_eq!(rows.count(Holder(1)), 2003);
+        }
+        assert_eq!(EVALUATIONS.load(Ordering::Relaxed), 0);
+        COPIES.store(0, Ordering::Relaxed);
+        values[1000]["owner"] = json!(2);
+        let edit = |v| serde_json::from_value::<Edit>(v).unwrap();
+        edit(json!({"target":null,"relation":"items","remove":[],"put":[[1000,&values[1000]]]}))
+            .update(&mut rows)
+            .unwrap();
+        let calls = EVALUATIONS.swap(0, Ordering::Relaxed);
+        let copied = COPIES.load(Ordering::Relaxed);
+        println!(
+            "2003 records, reassigned one: {calls} contributions evaluated, {copied} records cloned"
+        );
+        assert_eq!(calls, 2);
+        assert!(copied <= 64);
+        assert_eq!(original.count(Holder(2)), 0);
+        assert_eq!(rows.count(Holder(1)), 2002);
+        assert_eq!(rows.count(Holder(2)), 1);
+        let fresh = |values: &Vec<Value>| {
+            serde_json::from_value::<Rows<Item, Holder>>(json!(values)).unwrap()
+        };
+        assert!(rows == fresh(&values));
+        // Remove the last match, swap positions and add a new match in a batch.
+        values.remove(1000);
+        values.insert(0, json!({"id":Uuid::from_u128(3000),"owner":3}));
+        values.swap(1, 2);
+        edit(json!({"target":null,"relation":"items","remove":[Uuid::from_u128(1000)],"put":[[0,&values[0]],[1,&values[1]],[2,&values[2]]]})).update(&mut rows).unwrap();
+        assert!(rows == fresh(&values));
+        assert_eq!(rows.count(Holder(2)), 0);
+        assert_eq!(rows.count(Holder(3)), 1);
+        assert!(edit(json!({"target":null,"relation":"items","remove":[Uuid::from_u128(3000)],"put":[[0,&values[0]]]})).update(&mut rows).is_none());
+        assert!(rows == fresh(&values));
     }
 }

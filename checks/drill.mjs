@@ -1,4 +1,11 @@
-import { resident, historyWitness, releaseDelta, droppedDelta, scopedReads } from "./resident.mjs";
+import {
+	resident,
+	historyWitness,
+	releaseDelta,
+	droppedDelta,
+	scopedReads,
+	replay,
+} from "./resident.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
@@ -355,6 +362,7 @@ await run("drill", [
 	releaseDelta,
 	droppedDelta,
 	scopedReads,
+	replay,
 	async function temporaryCoverage({ open, sql, together }) {
 		const alice = await open("Alice"),
 			bob = await open("Bob");

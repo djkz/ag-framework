@@ -56,14 +56,22 @@ pub struct Reservation {
     pub active: bool,
     pub reminded: bool,
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MyHold(InventoryId);
+impl c1::Membership<Reservation> for MyHold {
+    fn group(row: &Reservation) -> Option<Self> {
+        (row.mine && row.active).then_some(MyHold(row.inventory))
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Replicated)]
 pub struct Desk {
     pub title: String,
     pub actor: String,
     access: Permissions<Atom>,
     pub stock: Rows<Stock>,
     pub customers: Rows<Customer>,
-    pub reservations: Rows<Reservation>,
+    pub reservations: Rows<Reservation, MyHold>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
@@ -147,9 +155,7 @@ impl Desk {
         self.reservations.get(id)
     }
     fn already_reserved(&self, id: InventoryId) -> bool {
-        self.reservations
-            .iter()
-            .any(|r| r.mine && r.active && r.inventory == id)
+        self.reservations.count(MyHold(id)) > 0
     }
     fn reserve(&self, id: InventoryId) -> Result<Change, Refusal> {
         let stock = self.inventory(id).ok_or(Refusal::Unavailable)?;

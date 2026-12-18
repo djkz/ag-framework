@@ -89,7 +89,6 @@ impl<M: Screen> Resident<M> {
     }
 
     // Stage each touched model, then admit the whole transaction or none.
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn updated(&self, edits: Vec<crate::delta::Edit>) -> Option<Self> {
         let mut changes = crate::delta::by_target(edits);
         let next = match self {

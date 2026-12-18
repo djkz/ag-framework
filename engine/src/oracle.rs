@@ -50,7 +50,9 @@ fn rows<M: Screen>(model: &M, command: &M::Command) -> Vec<String> {
         .collect()
 }
 
+mod replay;
 mod witness;
+pub(crate) use replay::replay;
 pub(crate) fn inspect<M: Screen>(
     trace: bool,
     relations: &Value,

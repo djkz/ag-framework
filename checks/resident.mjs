@@ -363,3 +363,72 @@ export async function scopedReads({ open, sql, catalog }) {
 	await expect(desk("Downtown")).toContainText("31 available");
 	assert.equal(reads()[1], permitted[1], "a hidden location was read");
 }
+
+// Record the exact events Chromium received and independently read the
+// authorized projection once each transaction has settled.
+export async function replay({ open, sql }) {
+	const alice = await open("Alice");
+	const bob = await open("Bob");
+	const watch = await alice.context().newCDPSession(alice);
+	await watch.send("Network.enable");
+	const events = [];
+	watch.on("Network.eventSourceMessageReceived", (e) =>
+		events.push(JSON.parse(e.data)),
+	);
+	await alice.reload();
+	await expect(button(alice, "Reserve Circular saw")).toBeEnabled();
+	await expect.poll(() => events.length).toBeGreaterThan(0);
+	const trace = { initial: events.shift(), steps: [] };
+	assert(trace.initial.Snapshot);
+	const saw = (await read(alice)).stock.find((s) => s.name === "Circular saw");
+	let prior = await read(alice);
+	const record = async (change) => {
+		const result = await change();
+		await expect
+			.poll(() => events.some((e) => e.Delta?.edits.length))
+			.toBe(true);
+		const expected = await read(alice);
+		for (const event of events.splice(0)) {
+			if (event.Delta?.edits.length) prior = expected;
+			trace.steps.push({ event, expected: prior });
+		}
+		return result;
+	};
+	const reserve = (p) => send(p, request(p, { Reserve: saw.id }));
+	const mine = await record(() => reserve(alice));
+	await expect(button(alice, "Reserve Circular saw")).toBeDisabled();
+	await expect(
+		alice.getByText("You already reserved this item."),
+	).toBeVisible();
+	const theirs = await record(() => reserve(bob));
+	assert(!JSON.stringify(trace).includes(theirs.receipt));
+	await record(() => send(alice, request(alice, { Cancel: mine.receipt })));
+	await expect(button(alice, "Reserve Circular saw")).toBeEnabled();
+	// External change removes the final visible customer and reservation.
+	await record(() =>
+		sql("delete from reservations where id='" + mine.receipt + "'"),
+	);
+	await expect(alice.locator(".record")).toHaveCount(0);
+	await record(() => reserve(alice));
+	await expect(button(alice, "Reserve Circular saw")).toBeDisabled();
+	const run = () =>
+		spawnSync("target/debug/drill", ["--oracle", "--replay"], {
+			input: JSON.stringify(trace),
+			encoding: "utf8",
+		});
+	const good = run();
+	assert.equal(good.status, 0, good.stderr);
+	assert.equal(JSON.parse(good.stdout).steps.length, trace.steps.length);
+	const first = trace.steps[0].event.Delta;
+	const original = first.base;
+	first.base = first.revision;
+	const gap = run();
+	assert.equal(gap.status, 2);
+	assert.match(gap.stderr, /Step 1: revision gap/);
+	first.base = original;
+	const index = trace.steps.findIndex((s) => s.event.Delta.edits.length);
+	trace.steps[index].expected.reservations[0].active = false;
+	const bad = run();
+	assert.equal(bad.status, 2);
+	assert(bad.stderr.includes(`Step ${index + 1}: incremental`));
+}

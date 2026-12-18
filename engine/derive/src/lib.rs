@@ -71,3 +71,38 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
     }
     .into()
 }
+
+/// Bind only fields declared as Rows<T>. Scalar edits always replace the snapshot.
+#[proc_macro_derive(Replicated)]
+pub fn replicated(tokens: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(tokens as DeriveInput);
+    let name = input.ident;
+    let Data::Struct(data) = input.data else {
+        return syn::Error::new_spanned(name, "Expected a record struct")
+            .into_compile_error()
+            .into();
+    };
+    let fields: Vec<_> = data
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let Type::Path(ty) = &f.ty else { return None };
+            if ty.path.segments.last()?.ident != "Rows" {
+                return None;
+            }
+            f.ident.as_ref()
+        })
+        .collect();
+    quote! {
+        impl ::c1::Replicated for #name {
+            const ROWS:&'static [&'static str]=&[#(stringify!(#fields)),*];
+            fn apply_rows(&mut self,edit: ::c1::RowEdit)->Option<()> {
+                match edit.relation.as_str(){
+                    #(stringify!(#fields)=>edit.update(&mut self.#fields),)*
+                    _=>None
+                }
+            }
+        }
+    }
+    .into()
+}

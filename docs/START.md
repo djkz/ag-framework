@@ -52,6 +52,12 @@ Every projection view must supply `target_id` and `owner_id`. Detail and List ta
 
 For a list with stable keys, derive `c1::Keyed` on a row with an `id` field and use `c1::Rows<Item>` in the model. The key type must implement `Copy + Ord`. Use `items.get(id)` for lookups and `items.iter()` for query order. Deserialization rejects duplicate IDs. Use distinct ID types for different entities. A relationship needed by a selector must appear explicitly in the authorized SQL projection. The reader removes internal scope columns.
 
+Derive `c1::Replicated` on the root model. The derive binds direct fields spelled `Rows<T>` to their field names. Keep the wire name and the Rust field name identical. Other fields use snapshot replacement. Row deltas require unique string IDs that deserialize to the key type.
+
+For a repeated count by key, use `Rows<Item, Group>` and implement `c1::Membership<Item>` on a small ordered, copyable key. Return `Some(key)` when that row contributes and `None` otherwise. Read `items.count(key)`. The runtime builds counts on load and replaces contributions when rows change. Use only facts from that row. A clock, a policy lookup or another collection can change without a row edit.
+
+To compare a stream against fresh reads, pipe JSON into `./kit oracle starter --replay`. Supply `initial` (the snapshot event) and `steps` (each with the delta `event` and the independently fetched `expected` model for that revision). Start a new trace after a snapshot. Keep the same user and pause concurrent writes between each event and read.
+
 ## Render the page
 
 Keep the default `Screen::page` for a single workspace. When several views share one authorized set of workspaces, set `Screen::COLLECTION` to `Some(Collection { requires, validate, views, together })`. The picker links to the first view for a user with the required atom on at least one workspace. Reserve the field name `workspaces` for the combined snapshot.

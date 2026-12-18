@@ -244,7 +244,13 @@ where
         }
         Some(mode @ ("--observe" | "--oracle")) => {
             let witness = std::env::args().nth(2).as_deref() == Some("--witness");
-            match crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations, witness) {
+            let result =
+                if mode == "--oracle" && std::env::args().nth(2).as_deref() == Some("--replay") {
+                    crate::oracle::replay::<M>()
+                } else {
+                    crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations, witness)
+                };
+            match result {
                 Ok(report) => println!("{report}"),
                 Err(message) => {
                     eprintln!("{message}");

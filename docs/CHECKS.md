@@ -14,6 +14,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
 | [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
 | historyWitness | Compare desk membership, booking IDs and selected properties with base SQL. Omit a desk, drop a closed booking, change its holder or duplicate its ID. Also break the view itself. |
+| replay | Compare five browser deltas to fresh authorized reads, including counts rebuilt from scratch. Reject a repeated revision and a wrong active flag at the affected step. |
 | releaseDelta | Release one of 2,003 bookings. Only its reservation and stock travel. Remove North access and verify eviction. |
 | scopedReads | Compare Oracle’s mounted scopes with the actual collection. Count stock projections on a scoped write, change two locations together, rename shared equipment and withdraw one grant. |
 | droppedDelta | Lose a cancellation during review. The next update must cause a new snapshot and retire the old confirmation. |

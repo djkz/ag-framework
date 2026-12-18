@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, c1::Replicated)]
 pub struct Task {
     title: String,
     done: bool,

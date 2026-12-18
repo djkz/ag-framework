@@ -72,12 +72,15 @@ pub struct At<C> {
 mod delta;
 mod records;
 mod rows;
-pub use c1_derive::Keyed;
+pub use c1_derive::{Keyed, Replicated};
+#[doc(hidden)]
+pub use delta::Edit as RowEdit;
+pub use delta::Replicated;
 use records::Resident;
 pub use records::{BoundPage, Collection, Origin, Records, View};
-pub use rows::{Keyed, Rows};
+pub use rows::{Keyed, Membership, Rows};
 
-pub trait Screen: Resource + PartialEq {
+pub trait Screen: Resource + PartialEq + Replicated {
     fn page(&self) -> Page<Form<Self::Command>>;
     const COLLECTION: Option<Collection<Self>> = None;
     const SECTION: &'static str;

@@ -1,0 +1,73 @@
+-- Disposable experiment for Drill's direct, column-based views.
+-- From the repo root run psql "$KIT_DB" -Xqf checks/pg-dependencies.sql
+\set ON_ERROR_STOP on
+BEGIN;
+SELECT 'probe_' || pg_backend_pid() AS lab \gset
+CREATE SCHEMA :"lab";
+SET LOCAL search_path TO :"lab";
+\ir ../engine/schema.sql
+\ir ../drill/schema.sql
+\ir ../engine/watch.sql
+
+-- Materialize once, off the write path. Column zero covers table dependencies.
+CREATE TEMP TABLE links AS
+SELECT DISTINCT v.relname AS view_name, d.refobjid AS source, a.attname AS field
+FROM pg_rewrite r
+JOIN pg_class v ON v.oid=r.ev_class
+JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
+  AND d.refclassid='pg_class'::regclass AND d.refobjid<>v.oid
+LEFT JOIN pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid
+WHERE v.relnamespace=current_schema()::regnamespace AND r.rulename='_RETURN'
+  AND v.relname IN ('read_stock','read_customers','read_reservations');
+
+CREATE TEMP TABLE candidates (view_name name PRIMARY KEY);
+CREATE FUNCTION probe() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO candidates
+  SELECT view_name FROM links
+  WHERE source=TG_RELID AND (TG_OP <> 'UPDATE' OR
+    (to_jsonb(OLD)->field) IS DISTINCT FROM (to_jsonb(NEW)->field))
+  ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON inventory FOR EACH ROW EXECUTE FUNCTION probe();
+CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON reservations FOR EACH ROW EXECUTE FUNCTION probe();
+
+-- Compare the candidate set with independent, complete materializations.
+CREATE TEMP VIEW results AS
+  SELECT 'read_stock'::name AS view_name, jsonb_agg(s ORDER BY id) AS rows FROM read_stock s
+  UNION ALL SELECT 'read_customers',jsonb_agg(c ORDER BY id) FROM read_customers c
+  UNION ALL SELECT 'read_reservations',jsonb_agg(r ORDER BY id) FROM read_reservations r;
+CREATE TEMP TABLE prior AS TABLE results;
+CREATE FUNCTION check_views(label text, expected name[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE possible name[]; actual name[];
+BEGIN
+  SELECT ARRAY(SELECT view_name FROM candidates ORDER BY 1) INTO possible;
+  SELECT ARRAY(SELECT view_name FROM results r JOIN prior p USING(view_name)
+               WHERE p.rows IS DISTINCT FROM r.rows ORDER BY 1) INTO actual;
+  RAISE NOTICE '% candidates % changed %',label,possible,actual;
+  IF possible <> expected OR NOT actual <@ possible THEN RAISE EXCEPTION 'Unexpected candidates'; END IF;
+  TRUNCATE prior, candidates;
+  INSERT INTO prior TABLE results;
+END $$;
+
+DO $$
+DECLARE alice uuid := (SELECT id FROM actors WHERE name='Alice');
+        place uuid := (SELECT id FROM targets WHERE title='Downtown');
+BEGIN
+  UPDATE inventory SET units=units+1 WHERE desk=place;
+  PERFORM check_views('stock', ARRAY['read_stock']::name[]);
+  INSERT INTO reservations(desk,inventory,customer)
+    SELECT place,id,alice FROM read_stock WHERE target_id=place AND name='Drill';
+  PERFORM check_views('first', ARRAY['read_customers','read_reservations','read_stock']::name[]);
+  INSERT INTO reservations(desk,inventory,customer)
+    SELECT place,id,alice FROM read_stock WHERE target_id=place AND name='Circular saw';
+  PERFORM check_views('second', ARRAY['read_customers','read_reservations','read_stock']::name[]);
+  UPDATE reservations SET released_at=now() WHERE customer=alice;
+  PERFORM check_views('release', ARRAY['read_reservations','read_stock']::name[]);
+  UPDATE reservations SET cancelled=true WHERE customer=alice;
+  PERFORM check_views('cancel flag', ARRAY['read_reservations']::name[]);
+  DELETE FROM reservations;
+  PERFORM check_views('delete', ARRAY['read_customers','read_reservations','read_stock']::name[]);
+END $$;
+ROLLBACK;

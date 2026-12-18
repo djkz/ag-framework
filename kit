@@ -34,10 +34,10 @@ case "${1:-}" in
  plan|observe|oracle)
   mode="--$1"
   if [[ $# -gt 2 ]]; then
-    if [[ $1 == oracle && $# == 3 && $3 == --witness ]]; then
-      exec cargo run --quiet --locked -p "$app" -- "$mode" --witness
+    if [[ $1 == oracle && $# == 3 && ( $3 == --witness || $3 == --replay ) ]]; then
+      exec cargo run --quiet --locked -p "$app" -- "$mode" "$3"
     fi
-    [[ $1 == oracle && $# == 3 && $3 == --db ]] || { echo "Expected ./kit oracle <app> [--db|--witness]" >&2; exit 2; }
+    [[ $1 == oracle && $# == 3 && $3 == --db ]] || { echo "Expected ./kit oracle <app> [--db|--witness|--replay]" >&2; exit 2; }
     mode=--oracle-db
   fi
   exec cargo run --quiet --locked -p "$app" -- "$mode" ;;

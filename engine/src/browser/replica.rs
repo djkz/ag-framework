@@ -208,7 +208,7 @@ impl<M: Screen> Replica<M> {
                     revision,
                     edits,
                 } => {
-                    if cursor != Some(base) {
+                    if cursor != Some(base) || revision == base {
                         self.apply(None);
                         return None;
                     }

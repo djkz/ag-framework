@@ -42,6 +42,8 @@ The typed reads require the current [projection views](drill/schema.sql). To kee
 
 ## Inspect a change
 
+[Follow a reservation through the live model](docs/RESIDENT.md#what-belongs-in-the-engine) or [compare Postgres dependencies with actual changes](docs/RESIDENT.md#which-reads-can-postgres-skip).
+
 From a fresh checkout, `./kit plan drill` compiles the current resource and prints its actions and SQL. After initializing Postgres, run `./kit oracle drill --db` to see which tables feed each view and which changes wake the browser. For example, `read_stock` depends on both inventory and reservations. Both should wake a single desk. Equipment names are shared across desks.
 
 The [checks guide](docs/CHECKS.md#inspect-the-decision-that-actually-runs) shows how to explain one decision without a database. Run `./kit change drill` to challenge the compiler, Oracle and the browser with deliberate mistakes in a disposable copy.
