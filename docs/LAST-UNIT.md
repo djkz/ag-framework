@@ -314,6 +314,7 @@ CREATE TABLE reservations (
  FOREIGN KEY(desk,inventory) REFERENCES inventory(desk,id)
 );
 CREATE INDEX active_stock ON reservations(inventory) WHERE released_at IS NULL;
+CREATE INDEX reservation_history ON reservations(desk,number DESC);
 CREATE TABLE inbox (
  reservation uuid PRIMARY KEY REFERENCES reservations, recipient uuid NOT NULL REFERENCES actors,
  delivered_at timestamptz NOT NULL DEFAULT now()
@@ -731,7 +732,7 @@ These are source lines from the two implementations, including blank lines. The 
 | Client and page together | 253 | 120 |
 | **Comparable subtotal** | **456** | **388** |
 
-The Rust package also has seven lines of mounting, 35 lines of tables and fixtures (the 15 lines of views count toward reads), eight of reminder SQL and 17 of package configuration. That brings it to **455 lines** before tests and shared framework code. The TypeScript comparison excluded its server, fixture, reusable controls, delivery code and checks.
+The Rust package also has seven lines of mounting, 36 lines of tables and fixtures (the 15 lines of views count toward reads), eight of reminder SQL and 17 of package configuration. That brings it to **456 lines** before tests and shared framework code. The TypeScript comparison excluded its server, fixture, reusable controls, delivery code and checks.
 
 I would keep the Rust store boundary and the single review binding. The model also carries forward the named business steps from TypeScript. The remaining handoff to review is the SQL. A typed offer can still come from a query that returns too many rows.
 

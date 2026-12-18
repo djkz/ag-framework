@@ -13,6 +13,7 @@ CREATE TABLE reservations (
  FOREIGN KEY(desk,inventory) REFERENCES inventory(desk,id)
 );
 CREATE INDEX active_stock ON reservations(inventory) WHERE released_at IS NULL;
+CREATE INDEX reservation_history ON reservations(desk,number DESC);
 CREATE TABLE inbox (
  reservation uuid PRIMARY KEY REFERENCES reservations, recipient uuid NOT NULL REFERENCES actors,
  delivered_at timestamptz NOT NULL DEFAULT now()

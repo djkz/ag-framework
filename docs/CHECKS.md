@@ -98,6 +98,14 @@ Keep a confirmed base and mark local results as provisional until coverage is kn
 
 The current app streams whole authorized desk snapshots after a wake-up or deadline. A command also reopens its stream, which costs a fresh read after the response. Evaluating delta reads requires a measured comparison of network requests, bytes and time to the first local result and the confirmed page. Test a late reply, a newly eligible row, a revoked row and an unrelated window before claiming a synchronization improvement.
 
+### Check a multi-workspace read
+
+Run `./kit plan drill` and inspect `overview`. It composes the existing stock and history projections for each permitted target. The catalog checks that Postgres can prepare this query. It cannot tell how much work the query performs.
+
+In a disposable schema, give one viewer access to many desks and distribute closed bookings across them. Run `ANALYZE reservations`. Inspect the history lookup with `EXPLAIN (ANALYZE, BUFFERS)` and representative target IDs. Look for the number of loops on `reservations` and rows removed by filter. A sequential scan can be right for a small table. A full scan repeated for every desk is a warning. The `reservation_history` index covers closed bookings as well as active ones. The partial stock index cannot serve this read.
+
+Measure the serialized size of the overview separately. A faster lookup does not shrink the payload.
+
 ## Challenge an edit
 
 ```sh
