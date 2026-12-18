@@ -92,8 +92,8 @@ impl<M: Screen> Replica<M> {
         format!("c1:{}:{}", session, self.endpoint.get_value())
     }
 
-    fn apply(self, data: Projection<M>) -> bool {
-        let Ok(model) = Resident::load(data, self.target) else {
+    fn apply(self, candidate: Option<Resident<M>>) -> bool {
+        let Some(model) = candidate else {
             self.review.set(None);
             self.model.set(None);
             self.status.set(Status::Incomplete);
@@ -147,17 +147,15 @@ impl<M: Screen> Replica<M> {
                 self.flight.set_value(Flight::Uncertain(intent))
             }
         }
-        if !self.apply(snapshot.model) {
-            return;
-        }
-        self.status
-            .set(if matches!(self.flight.get_value(), Flight::Uncertain(_)) {
-                Status::Retry
-            } else {
-                Status::Ready
+        if self.apply(Resident::load(snapshot.model, self.target).ok()) {
+            self.status.set(match self.flight.get_value() {
+                Flight::Sending(_) => Status::Sending,
+                Flight::Uncertain(_) => Status::Retry,
+                Flight::Idle => Status::Ready,
             });
+        }
     }
-    // One subscription owns this replica. A command retires it before taking ownership.
+    // One subscription owns confirmed state. POST replies only settle the journal.
     pub fn follow(self) {
         let (handle, cancel) = AbortHandle::new_pair();
         self.stream.set_value(Some(handle));
@@ -174,7 +172,10 @@ impl<M: Screen> Replica<M> {
                             self.model.set(None);
                             self.review.set(None);
                         }
-                        if self.status.get_untracked() != Status::Retry {
+                        if !matches!(
+                            self.status.get_untracked(),
+                            Status::Retry | Status::Incomplete
+                        ) {
                             self.status.set(Status::Offline);
                         }
                         TimeoutFuture::new(1000).await;
@@ -189,6 +190,7 @@ impl<M: Screen> Replica<M> {
         let mut stream = EventSource::new(&self.endpoint.get_value()).ok()?;
         let mut events = stream.subscribe("message").ok()?;
         let mut deadline = 5000;
+        let mut cursor = None;
         loop {
             let Either::Left((Some(Ok((_, event))), _)) =
                 select(events.next(), TimeoutFuture::new(deadline)).await
@@ -197,7 +199,27 @@ impl<M: Screen> Replica<M> {
             };
             let update = serde_json::from_str(&event.data().as_string()?).ok()?;
             match update {
-                Refresh::Snapshot(snapshot) => self.receive(snapshot),
+                Refresh::Snapshot { revision, data } => {
+                    self.receive(data);
+                    cursor = Some(revision);
+                }
+                Refresh::Delta {
+                    base,
+                    revision,
+                    edits,
+                } => {
+                    if cursor != Some(base) {
+                        self.apply(None);
+                        return None;
+                    }
+                    if !edits.is_empty() {
+                        let next = self.model.with_untracked(|m| m.as_ref()?.updated(edits));
+                        if !self.apply(next) {
+                            return None;
+                        }
+                    }
+                    cursor = Some(revision);
+                }
                 Refresh::Revoked => {
                     self.revoked();
                     return None;
@@ -238,9 +260,6 @@ impl<M: Screen> Replica<M> {
         let Some(session) = self.session.get_value() else {
             return;
         };
-        if let Some(stream) = self.stream.get_value() {
-            stream.abort();
-        }
         // Give the gesture immediate feedback without predicting a scarce unit.
         let pending = self.model.with_untracked(|m| {
             m.as_ref()
@@ -258,6 +277,7 @@ impl<M: Screen> Replica<M> {
                 let base = path.rsplitn(3, '/').nth(2)?;
                 let intent = intent.unscoped();
                 let response = gloo_net::http::Request::post(&format!("{base}/{target}/state"))
+                    .header("Prefer", "return=minimal")
                     .abort_signal(Some(&web_sys::AbortSignal::timeout_with_u32(12000)))
                     .json(&serde_json::json!({"session":session,"target":target,"intent":intent}))
                     .ok()?
@@ -267,54 +287,52 @@ impl<M: Screen> Replica<M> {
                 if !response.ok() {
                     return None;
                 }
-                response.json::<Answer<M, M::Refusal>>().await.ok()
+                response.json::<Answer<(), M::Refusal>>().await.ok()
             }
             .await;
+            if self.session.get_value() != Some(session) {
+                return;
+            }
             self.message.set(String::new());
             let matching = self
                 .flight
                 .try_update_value(|f| f.resolve(intent.id, result.as_ref().map(|r| r.id)))
                 .unwrap_or(false);
+
             let Some(answer) = result.filter(|_| matching) else {
-                self.status.set(Status::Retry);
-                self.follow();
+                if self.status.get_untracked() != Status::Incomplete {
+                    self.status.set(Status::Retry);
+                }
                 return;
             };
             SessionStorage::delete(&slot);
-            let model = match answer.outcome {
-                Outcome::Committed { model, receipt } => {
+            match answer.outcome {
+                Outcome::Committed { receipt, .. } => {
                     self.review.set(None);
                     self.message.set(format!("Confirmed · Receipt {receipt}"));
-                    model
                 }
-                Outcome::Rejected { reason, model } => {
-                    self.message.set(M::refusal(&reason).into());
-                    model
-                }
-                Outcome::Conflict { model } => {
-                    self.message
-                        .set("This request has already been used.".into());
-                    model
-                }
+                Outcome::Rejected { reason, .. } => self.message.set(M::refusal(&reason).into()),
+                Outcome::Conflict { .. } => self
+                    .message
+                    .set("This request has already been used.".into()),
                 Outcome::Forbidden => {
+                    if let Some(stream) = self.stream.get_value() {
+                        stream.abort();
+                    }
                     if self.target.is_some() {
                         self.revoked();
                     } else {
+                        self.model.set(None);
                         self.status.set(Status::Loading);
                         self.follow();
                     }
                     return;
                 }
-            };
-            if self.target.is_some() {
-                if self.apply(Projection::One(model)) {
-                    self.status.set(Status::Ready);
-                }
-            } else {
-                // A single write response cannot speak for the other workspaces.
-                self.status.set(Status::Loading);
             }
-            self.follow();
+            // A late answer cannot restore a disconnected or invalid projection.
+            if self.status.get_untracked() == Status::Sending {
+                self.status.set(Status::Ready);
+            }
         })
     }
 }

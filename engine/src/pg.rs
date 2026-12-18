@@ -171,7 +171,8 @@ async fn commit<M: Store>(
     alias: String,
     target: Uuid,
     body: Submission<M::Command>,
-) -> Result<Outcome<M, M::Refusal>, Error> {
+    minimal: bool,
+) -> Result<Outcome<Option<M>, M::Refusal>, Error> {
     let mut db = connect().await?;
     let tx = db.transaction().await?;
     let Some(s) = authorize(&tx, &headers, &alias, target, true).await? else {
@@ -194,7 +195,11 @@ async fn commit<M: Store>(
         if old.get::<_, serde_json::Value>(0) != s.permissions {
             return Ok(Outcome::Forbidden);
         }
-        let model = read::<M>(plan, &tx, &s).await?;
+        let model = if minimal {
+            None
+        } else {
+            Some(read::<M>(plan, &tx, &s).await?)
+        };
         if old.get::<_, serde_json::Value>(1) != data {
             return Ok(Outcome::Conflict { model });
         }
@@ -210,11 +215,20 @@ async fn commit<M: Store>(
             scope: &s.scope,
             change,
         },
-        Err(reason) => return Ok(Outcome::Rejected { reason, model }),
+        Err(reason) => {
+            return Ok(Outcome::Rejected {
+                reason,
+                model: (!minimal).then_some(model),
+            });
+        }
     };
     let receipt = M::persist(change).await?;
     tx.execute("INSERT INTO receipts(actor,target,request,permissions,command,receipt) VALUES($1,$2,$3,$4,$5,$6)",&[&actor,&target,&id,&s.permissions,&data,&receipt]).await?;
-    let model = read::<M>(plan, &tx, &s).await?;
+    let model = if minimal {
+        None
+    } else {
+        Some(read::<M>(plan, &tx, &s).await?)
+    };
     tx.commit().await?;
     Ok(Outcome::Committed { receipt, model })
 }

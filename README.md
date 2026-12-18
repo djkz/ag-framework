@@ -38,7 +38,7 @@ Follow the [toolchain and database setup](docs/START.md#run-locally). In this ch
 
 Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Sign in as `Staff` with password `Staff`. Open **Customers** from the workspace picker to see current reservations and history across all permitted locations. Each booking keeps its own location’s permissions. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
 
-For a desk created with the earlier kit, run `./kit watch drill` once in its dedicated schema and restart the rebuilt host. This installs [change notifications](engine/watch.sql) without recreating the data. If the schema predates Customers, run `CREATE INDEX CONCURRENTLY IF NOT EXISTS reservation_history ON kit_drill.reservations(desk, number DESC)` in the demo database. Substitute your schema name if you set `KIT_SCHEMA`.
+The typed reads require the current [projection views](drill/schema.sql). To keep an older installation intact, use a fresh schema for this version. Run `KIT_SCHEMA=kit_delta ./kit init drill` once, then `KIT_SCHEMA=kit_delta PORT=5206 ./kit run drill`. After changing tables or foreign keys, run `KIT_SCHEMA=kit_delta ./kit watch drill` to refresh [change notifications](engine/watch.sql).
 
 ## Inspect a change
 
@@ -50,7 +50,7 @@ The [checks guide](docs/CHECKS.md#inspect-the-decision-that-actually-runs) shows
 
 The native host compiles one immutable [read plan](engine/src/pg/reader.rs) per application. Inspect it with `./kit plan drill`. The plan holds action names, relations and SQL. A request supplies a live session, scoped permissions and one transaction. The browser receives the authorized projection. The same [page composition](drill/src/view.rs) drives the browser and the inspector. Oracle can replay an offer for a snapshot without receiving a database connection or write authority.
 
-[Live updates](engine/src/pg/live.rs) use the same resource endpoint as commands. A Postgres notification wakes the host. It reads the authorized model again and streams it to the browser. The [starter guide](docs/START.md#live-updates) covers expiration, recovery and the limits of this approach.
+[Live updates](engine/src/pg/live.rs) use the same resource endpoint as commands. A Postgres notification wakes the host. It reads the authorized model again and sends changed keyed rows together when the scope is stable. A new connection starts with a snapshot. The [starter guide](docs/START.md#live-updates) covers expiration, recovery and the limits of this approach.
 
 This boundary assumes trusted application code. The native process and its database adapter can use their ambient system privileges. The kit provides no isolation for untrusted plugins.
 

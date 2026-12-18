@@ -69,9 +69,13 @@ pub struct At<C> {
     command: C,
 }
 
+mod delta;
 mod records;
+mod rows;
+pub use c1_derive::Keyed;
 use records::Resident;
 pub use records::{BoundPage, Collection, Origin, Records, View};
+pub use rows::{Keyed, Rows};
 
 pub trait Screen: Resource + PartialEq {
     fn page(&self) -> Page<Form<Self::Command>>;
@@ -101,7 +105,7 @@ pub struct Intent<C> {
     pub command: C,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot<M> {
     pub session: Uuid,
     pub model: M,
@@ -112,7 +116,16 @@ pub(crate) const MAX_SILENCE_SECS: u32 = 30;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Refresh<M> {
-    Snapshot(Snapshot<M>),
+    Snapshot {
+        revision: Uuid,
+        #[serde(flatten)]
+        data: Snapshot<M>,
+    },
+    Delta {
+        base: Uuid,
+        revision: Uuid,
+        edits: Vec<delta::Edit>,
+    },
     Revoked,
 }
 

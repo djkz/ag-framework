@@ -148,7 +148,7 @@ impl Subscription {
     }
 }
 
-pub(super) fn updates<M: Store>(
+pub(super) fn updates<M: Store + Screen>(
     plan: Arc<Plan>,
     feed: Feed,
     alias: String,
@@ -164,26 +164,42 @@ pub(super) fn updates<M: Store>(
         changes: feed.subscribe(),
         next: None,
     };
-    let events = stream::unfold(Some(sub), |sub| async move {
-        let mut sub = sub?;
-        sub.wait().await;
-        // A single new snapshot covers every commit already queued.
-        sub.changes = sub.changes.resubscribe();
-        let (update, next) =
-            match snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target).await {
-                Ok(Some((s, snap))) => {
-                    sub.next = Some(s);
-                    (Refresh::Snapshot(snap), Some(sub))
-                }
-                Ok(None) => (Refresh::Revoked, None),
-                Err(error) => {
-                    eprintln!("Refresh failed: {error}");
-                    return None;
-                }
-            };
-        let event = Event::default().json_data(update).ok()?;
-        Some((Ok::<_, Infallible>(event), next))
-    });
+    let events = stream::unfold(
+        Some((sub, None::<(Uuid, Snapshot<Projection<M>>)>)),
+        |state| async move {
+            let (mut sub, prev) = state?;
+            sub.wait().await;
+            // A single new snapshot covers every commit already queued.
+            sub.changes = sub.changes.resubscribe();
+            let (update, next) =
+                match snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target).await {
+                    Ok(Some((s, snap))) => {
+                        sub.next = Some(s);
+                        let revision = Uuid::new_v4();
+                        let update = prev
+                            .and_then(|(base, old)| {
+                                delta::between(&old, &snap).map(|edits| Refresh::Delta {
+                                    base,
+                                    revision,
+                                    edits,
+                                })
+                            })
+                            .unwrap_or_else(|| Refresh::Snapshot {
+                                revision,
+                                data: snap.clone(),
+                            });
+                        (update, Some((sub, Some((revision, snap)))))
+                    }
+                    Ok(None) => (Refresh::Revoked, None),
+                    Err(error) => {
+                        eprintln!("Refresh failed: {error}");
+                        return None;
+                    }
+                };
+            let event = Event::default().json_data(update).ok()?;
+            Some((Ok::<_, Infallible>(event), next))
+        },
+    );
     (
         [("x-accel-buffering", "no")],
         Sse::new(events).keep_alive(Default::default()),

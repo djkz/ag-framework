@@ -7,6 +7,12 @@ impl Desk {
             History::Personal => "Your reservations",
         }
     }
+    fn customer_name(&self, r: &Reservation) -> &str {
+        self.customers
+            .get(r.customer_id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("Unavailable customer")
+    }
     fn name(&self, id: InventoryId) -> &str {
         self.inventory(id)
             .map(|s| s.name.as_str())
@@ -32,7 +38,7 @@ impl Reservation {
 
 fn history_page(
     page: BoundPage<Command>,
-    groups: std::collections::BTreeMap<&str, BookingHistory<'_>>,
+    groups: Histories<'_>,
     caption: impl Fn(&Booking<'_>) -> String,
 ) -> BoundPage<Command> {
     let mut page = page.intro("Current reservations and history");
@@ -76,7 +82,7 @@ impl Screen for Desk {
             r.row(format!(
                 "{} · {} #{}",
                 self.name(r.inventory),
-                r.customer,
+                self.customer_name(r),
                 r.number
             ))
         });
@@ -93,9 +99,7 @@ impl Screen for Desk {
         views: &[
             View {
                 title: "Customers",
-                render: |data, page| {
-                    history_page(page, customers(data), |b| b.equipment.to_owned())
-                },
+                render: |data, page| history_page(page, customers(data), |b| b.stock.name.clone()),
             },
             View {
                 title: "Inventory",
@@ -104,9 +108,7 @@ impl Screen for Desk {
             View {
                 title: "Equipment history",
                 render: |data, page| {
-                    history_page(page, equipment_history(data), |b| {
-                        b.reservation.customer.clone()
-                    })
+                    history_page(page, equipment_history(data), |b| b.customer.name.clone())
                 },
             },
         ],
@@ -129,7 +131,7 @@ impl Screen for Desk {
                     format!(
                         "Release {} · {} #{}",
                         self.name(r.inventory),
-                        r.customer,
+                        self.customer_name(r),
                         r.number
                     )
                 })

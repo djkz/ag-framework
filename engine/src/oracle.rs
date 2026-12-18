@@ -50,13 +50,45 @@ fn rows<M: Screen>(model: &M, command: &M::Command) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn inspect<M: Screen>(trace: bool, relations: &Value) -> Result<Value, String> {
-    let input: Value = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+mod witness;
+pub(crate) fn inspect<M: Screen>(
+    trace: bool,
+    relations: &Value,
+    witness: bool,
+) -> Result<Value, String> {
+    let mut input: Value = serde_json::from_reader(std::io::stdin()).map_err(|e| e.to_string())?;
+    let expected = if witness {
+        let expected = input["expected"].take();
+        input = input["observed"].take();
+        if !input.is_object() {
+            return Err("Witness needs an observed collection".into());
+        }
+        Some(expected)
+    } else {
+        None
+    };
     if trace && input.is_object() {
-        let data: crate::Projection<M> =
-            serde_json::from_value(input).map_err(|e| e.to_string())?;
+        // Deserialize the selected shape directly so a row error survives serde's untagged fallback.
+        let data = if input.get("workspaces").is_some() {
+            let workspaces = input["workspaces"]
+                .as_array()
+                .ok_or("Expected workspaces")?
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    serde_json::from_value::<crate::Workspace<M>>(w.clone())
+                        .map_err(|e| format!("workspaces/{i}: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::Projection::Across { workspaces }
+        } else {
+            crate::Projection::One(serde_json::from_value::<M>(input).map_err(|e| e.to_string())?)
+        };
         let one = matches!(data, crate::Projection::One(_));
         let resident = crate::Resident::load(data, one.then_some(Uuid::nil()))?;
+        let checked = expected
+            .map(|facts| witness::compare(&resident, &facts))
+            .transpose()?;
         let mut views = Vec::new();
         for page in resident.pages() {
             let mut controls = Vec::new();
@@ -76,7 +108,7 @@ pub(crate) fn inspect<M: Screen>(trace: bool, relations: &Value) -> Result<Value
             views.push(json!({"title":page.title,"controls":controls}));
         }
         return Ok(
-            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","controls":views[0]["controls"],"views":views,"navigation":resident.titles().collect::<Vec<_>>(),"actions":<M::Command as crate::Actions>::NAMES}),
+            json!({"resource":M::NAME,"relations":relations,"coverage":"snapshot","witness":checked,"controls":views[0]["controls"],"views":views,"navigation":resident.titles().collect::<Vec<_>>(),"actions":<M::Command as crate::Actions>::NAMES}),
         );
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)

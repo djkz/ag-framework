@@ -13,6 +13,9 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | ownerCancellation | Verify the resting controls for owner, queue reader and staff. Only the owner can cancel. An open staff review retires and its stale command cannot release the cancelled reservation. Replay returns the original receipt and no reminder is sent. |
 | customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
 | [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
+| historyWitness | Compare desk membership, booking IDs and selected properties with base SQL. Omit a desk, drop a closed booking, change its holder or duplicate its ID. Also break the view itself. |
+| releaseDelta | Release one of 2,003 bookings. Only its reservation and stock travel. Remove North access and verify eviction. |
+| droppedDelta | Lose a cancellation during review. The next update must cause a new snapshot and retire the old confirmation. |
 | temporaryCoverage | Give Bob temporary queue and release rights at Downtown. Check North stays unchanged. End coverage while a write waits. Reject both the fresh command and the earlier receipt, retire review and hide the queue. |
 | dataDrivenCatalog | Add an unseen item to one desk using SQL. The native offer, button, live review after a rename, pending command, stored inventory ID, release and recovered receipt must agree. |
 | replacedInventory | Replace stock with the same label and a new ID. The old command refuses and creates no receipt. |
@@ -32,7 +35,7 @@ The contention checks hold the target row from a third connection, wait for each
 ```sh
 ./kit build drill
 ./kit plan drill
-echo '[{"title":"Downtown","actor":"Bob","access":{"reserve":true,"read_queue":false,"release":false},"stock":[{"id":"00000000-0000-4000-8000-000000000003","name":"Drill","units":1,"active":1}],"reservations":[]},{"Reserve":"00000000-0000-4000-8000-000000000003"}]' | ./kit observe drill
+echo '[{"title":"Downtown","actor":"Bob","access":{"reserve":true,"read_queue":false,"release":false},"customers":[],"stock":[{"id":"00000000-0000-4000-8000-000000000003","equipment_id":"00000000-0000-4000-8000-000000000004","name":"Drill","units":1,"active":1}],"reservations":[]},{"Reserve":"00000000-0000-4000-8000-000000000003"}]' | ./kit observe drill
 ```
 
 The result includes the label Reserve Drill and the refusal Unavailable. Change active to zero and the refusal becomes null. No database is needed for this calculation. The plan prints the resource, derived command names, relations and compiled SQL. This inspector can explain a supplied snapshot. It cannot verify whether the query selected the right rows.
@@ -40,6 +43,12 @@ The result includes the label Reserve Drill and the refusal Unavailable. Change 
 ### Inspect a whole screen
 
 Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It validates the collection, then lists each view with its controls, policy and source target under `views`. The top-level `controls` are for the first view. A single-model command probe only inspects the desk page. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
+
+### Check coverage
+
+Use `./kit oracle drill --witness < case.json` for a bounded collection. Supply `observed` as the full collection model and `expected` as a map from workspace ID to relation names and expected rows. Include empty workspaces. Each named relation must match the exact set of row IDs. Add only the properties you want checked to each expected row. For example, a row with `id` and `customer_id` checks attribution. A mismatch exits with the workspace, relation, row and failing property where available.
+
+Generate the expected facts independently. [historyWitness](../checks/resident.mjs) uses a fixed grant fixture and base tables while the browser reads SQL views. The comparison assumes a stable fixture. A competing write between the two reads can also produce a difference. The ordinary snapshot report makes no claim about omitted desks or history.
 
 ### Check which tables refresh a screen
 
@@ -50,6 +59,8 @@ Run `./kit oracle drill --db` against an initialized kit schema. This is the onl
 | `read_stock` | `inventory` and `reservations` | `desk` |
 | `read_stock` | `equipment` | `*` for a shared name |
 | `read_reservations` | `reservations` | `desk` |
+| `read_customers` | `reservations` | `desk` |
+| `read_customers` | `actors` | `*` |
 | `signed_in` | `sessions` | `actor` |
 
 A missing trigger should produce a `gap` and exit 1. A connection or query error exits 2. A broad wake can be valid, so check the reported scope against the intended behavior. The catalog cannot establish a function’s dynamic SQL dependencies, validate trigger bodies, prove every scope key correct or tell whether a projection returns the intended rows. Use the browser and an independent database read for those outcomes.
@@ -97,7 +108,7 @@ Keep a confirmed base and mark local results as provisional until coverage is kn
 3. Accept a reply only for its live query and scope. Ignore an old reply after a new search. Evict revoked data and refresh authorized coverage on a gap. A full window replacement is valid if a delta cannot be verified.
 4. For a command, show intent immediately and keep confirmed stock separate. Reconcile the receipt and any subscription update by operation ID. The transactional controller remains authoritative. Oracle runs outside the request path.
 
-The current app streams whole authorized desk snapshots after a wake-up or deadline. A command also reopens its stream, which costs a fresh read after the response. Evaluating delta reads requires a measured comparison of network requests, bytes and time to the first local result and the confirmed page. Test a late reply, a newly eligible row, a revoked row and an unrelated window before claiming a synchronization improvement.
+The host diffs authorized projections per subscription. Use `releaseDelta` to measure decoded bytes separately from database work. Compare reconnect costs, query work and time to confirmed paint before extending this to large collections.
 
 ### Check a multi-workspace read
 

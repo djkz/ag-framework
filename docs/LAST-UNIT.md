@@ -55,7 +55,7 @@ Create `drill/src/model.rs` with the following definitions. The folded block inc
 <summary>First half of model.rs · the complete data types and lookups</summary>
 
 ```rust
-use c1::{Permissions, Policy, Records, Resource};
+use c1::{Permissions, Policy, Records, Resource, Rows};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -65,6 +65,16 @@ pub struct InventoryId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReservationId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CustomerId(pub Uuid);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EquipmentId(pub Uuid);
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+pub struct Customer {
+    pub id: CustomerId,
+    pub name: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
     Reserve,
@@ -73,9 +83,10 @@ pub enum Atom {
     Cancel,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Stock {
     pub id: InventoryId,
+    pub equipment_id: EquipmentId,
     pub name: String,
     pub units: u32,
     pub active: u32,
@@ -91,12 +102,12 @@ impl Stock {
         Ok(AvailableUnit(self.id))
     }
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Reservation {
     pub id: ReservationId,
     pub number: i64,
     pub inventory: InventoryId,
-    pub customer: String,
+    pub customer_id: CustomerId,
     mine: bool,
     pub cancelled: bool,
     pub active: bool,
@@ -107,8 +118,9 @@ pub struct Desk {
     pub title: String,
     pub actor: String,
     access: Permissions<Atom>,
-    pub stock: Vec<Stock>,
-    pub reservations: Vec<Reservation>,
+    pub stock: Rows<Stock>,
+    pub customers: Rows<Customer>,
+    pub reservations: Rows<Reservation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
@@ -139,7 +151,8 @@ pub enum Change {
 
 pub struct Booking<'a> {
     pub source: c1::Origin<'a, Desk>,
-    pub equipment: &'a str,
+    pub stock: &'a Stock,
+    pub customer: &'a Customer,
     pub location: &'a str,
     pub reservation: &'a Reservation,
 }
@@ -194,10 +207,10 @@ impl Desk {
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {
-        self.stock.iter().find(|s| s.id == id)
+        self.stock.get(id)
     }
     pub fn reservation(&self, id: ReservationId) -> Option<&Reservation> {
-        self.reservations.iter().find(|r| r.id == id)
+        self.reservations.get(id)
     }
     fn already_reserved(&self, id: InventoryId) -> bool {
         self.reservations
@@ -265,53 +278,60 @@ impl ReadsBookings for Records<Desk> {
                 .map(move |reservation| Booking {
                     source: desk.origin(),
                     location: &desk.model.title,
-                    equipment: &desk
+                    stock: desk
                         .model
                         .inventory(reservation.inventory)
-                        .expect("checked inventory reference")
-                        .name,
+                        .expect("checked inventory reference"),
+                    customer: desk
+                        .model
+                        .customers
+                        .get(reservation.customer_id)
+                        .expect("checked customer reference"),
                     reservation,
                 })
         })
     }
 }
 
-// Both equipment names and account names are unique in this schema.
-// The key is a grouping label. Commands always bind the reservation ID.
-pub fn customers(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
-    grouped(data, |b| &b.reservation.customer)
+// Names are presentation. Two distinct keys must never collapse into one history.
+pub type Histories<'a> = Vec<(&'a str, BookingHistory<'a>)>;
+pub fn customers(data: &impl ReadsBookings) -> Histories<'_> {
+    grouped(data, |b| (b.customer.id, &b.customer.name))
 }
-
-pub fn equipment_history(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
-    grouped(data, |b| b.equipment)
+pub fn equipment_history(data: &impl ReadsBookings) -> Histories<'_> {
+    grouped(data, |b| (b.stock.equipment_id, &b.stock.name))
 }
-
-fn grouped<'a>(
+fn grouped<'a, K: Ord>(
     data: &'a impl ReadsBookings,
-    key: impl Fn(&Booking<'a>) -> &'a str,
-) -> BTreeMap<&'a str, BookingHistory<'a>> {
+    key: impl Fn(&Booking<'a>) -> (K, &'a str),
+) -> Histories<'a> {
     let mut groups = BTreeMap::new();
     for b in data.bookings() {
-        let history = groups
-            .entry(key(&b))
-            .or_insert_with(BookingHistory::default);
+        let (id, label) = key(&b);
+        let (_, history) = groups
+            .entry(id)
+            .or_insert_with(|| (label, BookingHistory::default()));
         match b.reservation.state() {
             ReservationState::Reserved => history.current.push(b),
             ReservationState::Released | ReservationState::Cancelled => history.past.push(b),
         }
     }
-    for history in groups.values_mut() {
+    for (_, history) in groups.values_mut() {
         for list in [&mut history.current, &mut history.past] {
             list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
         }
     }
-    groups
+    let mut result: Histories = groups.into_values().collect();
+    result.sort_by_key(|(name, _)| *name);
+    result
 }
 
 pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
     let mut ids = BTreeSet::new();
     let mut items = BTreeSet::new();
     let mut actor = None;
+    let mut customers = BTreeMap::new();
+    let mut equipment = BTreeMap::new();
     for desk in data.iter() {
         if actor
             .replace(&desk.model.actor)
@@ -319,16 +339,33 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
         {
             return Err("Mixed actors");
         }
+        for holder in &desk.model.customers {
+            if customers
+                .insert(holder.id, &holder.name)
+                .is_some_and(|old| old != &holder.name)
+            {
+                return Err("Inconsistent customer identity");
+            }
+        }
         let mut counts = BTreeMap::new();
         for item in &desk.model.stock {
             if !items.insert(item.id) {
                 return Err("Duplicate inventory");
+            }
+            if equipment
+                .insert(item.equipment_id, &item.name)
+                .is_some_and(|old| old != &item.name)
+            {
+                return Err("Inconsistent equipment identity");
             }
             counts.insert(item.id, 0u32);
         }
         for r in &desk.model.reservations {
             if !ids.insert(r.id) || (r.active && r.cancelled) {
                 return Err("Invalid reservation");
+            }
+            if desk.model.customers.get(r.customer_id).is_none() {
+                return Err("Incomplete customer reference");
             }
             let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
             *count += u32::from(r.active);
@@ -403,24 +440,30 @@ INSERT INTO inventory(desk,equipment,units)
 -- Counts include every holder. History has a separate owner scope.
 CREATE VIEW read_stock AS
  SELECT i.desk AS target_id, NULL::uuid AS owner_id, e.name AS sort_key,
-        i.id,e.name,i.units,
+        i.id,i.equipment AS equipment_id,e.name,i.units,
         (SELECT count(*) FROM reservations r
          WHERE r.inventory=i.id AND r.released_at IS NULL) AS active
  FROM inventory i JOIN equipment e ON e.id=i.equipment;
 
+-- Directory of holders within the caller's visible history only.
+CREATE VIEW read_customers AS
+ SELECT DISTINCT r.desk AS target_id, a.id AS owner_id, a.name AS sort_key,
+        a.id, a.name
+ FROM reservations r JOIN actors a ON a.id=r.customer;
+
 CREATE VIEW read_reservations AS
  SELECT r.desk AS target_id, r.customer AS owner_id, -r.number AS sort_key,
-        r.id,r.number,r.inventory,holder.name AS customer,r.cancelled,
+        r.id,r.number,r.inventory,r.customer AS customer_id,r.cancelled,
         r.released_at IS NULL AS active,i.reservation IS NOT NULL AS reminded
- FROM reservations r JOIN actors holder ON holder.id=r.customer
+ FROM reservations r
  LEFT JOIN inbox i ON i.reservation=r.id;
 ```
 
 </details>
 
-Look at the two views. Stock counts every active booking for an inventory row. It exposes an aggregate and has a null owner. History reports each reservation with its owner. Keep private columns out of the projection. Review calculations separately because a computed value can reveal private facts.
+Stock counts every holder, including holders the viewer cannot see. Reservations carry a typed customer ID. The customer view returns one name per holder at a desk, subject to the same history grant. A customer who has never booked anything stays outside this read. A customer directory would need its own access decision.
 
-The [reader](../engine/src/pg/reader.rs) compiles the relation list into one query at startup. Both relations always require the current target. `List` includes only rows without an owner. `Owned` includes only rows with an owner, and widens from personal history to the desk queue when the actor holds `ReadQueue`. The reader computes `mine` using the authenticated identity. Use `./kit plan drill` to see the exact SQL.
+The [reader](../engine/src/pg/reader.rs) compiles the relation list into one query at startup. All three relations require the current target. `List` includes only rows without an owner. `Owned` includes only rows with an owner, and widens from personal history to the desk queue when the actor holds `ReadQueue`. The reader computes `mine` using the authenticated identity. Use `./kit plan drill` to see the exact SQL.
 
 In v1, `store.ts` also prepared the offer, checked the request journal and ran the transaction. Here is the entire feature adapter in `drill/src/store.rs`.
 
@@ -432,6 +475,7 @@ use uuid::Uuid;
 impl Store for Desk {
     const READ: &'static [Relation<Atom>] = &[
         Relation::List("stock"),
+        Relation::Owned("customers", Atom::ReadQueue),
         Relation::Owned("reservations", Atom::ReadQueue),
     ];
     async fn persist(grant: Grant<'_, '_, Change>) -> Result<Uuid, Error> {
@@ -518,6 +562,12 @@ impl Desk {
             History::Personal => "Your reservations",
         }
     }
+    fn customer_name(&self, r: &Reservation) -> &str {
+        self.customers
+            .get(r.customer_id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("Unavailable customer")
+    }
     fn name(&self, id: InventoryId) -> &str {
         self.inventory(id)
             .map(|s| s.name.as_str())
@@ -543,7 +593,7 @@ impl Reservation {
 
 fn history_page(
     page: BoundPage<Command>,
-    groups: std::collections::BTreeMap<&str, BookingHistory<'_>>,
+    groups: Histories<'_>,
     caption: impl Fn(&Booking<'_>) -> String,
 ) -> BoundPage<Command> {
     let mut page = page.intro("Current reservations and history");
@@ -587,7 +637,7 @@ impl Screen for Desk {
             r.row(format!(
                 "{} · {} #{}",
                 self.name(r.inventory),
-                r.customer,
+                self.customer_name(r),
                 r.number
             ))
         });
@@ -604,9 +654,7 @@ impl Screen for Desk {
         views: &[
             View {
                 title: "Customers",
-                render: |data, page| {
-                    history_page(page, customers(data), |b| b.equipment.to_owned())
-                },
+                render: |data, page| history_page(page, customers(data), |b| b.stock.name.clone()),
             },
             View {
                 title: "Inventory",
@@ -615,9 +663,7 @@ impl Screen for Desk {
             View {
                 title: "Equipment history",
                 render: |data, page| {
-                    history_page(page, equipment_history(data), |b| {
-                        b.reservation.customer.clone()
-                    })
+                    history_page(page, equipment_history(data), |b| b.customer.name.clone())
                 },
             },
         ],
@@ -640,7 +686,7 @@ impl Screen for Desk {
                     format!(
                         "Release {} · {} #{}",
                         self.name(r.inventory),
-                        r.customer,
+                        self.customer_name(r),
                         r.number
                     )
                 })
@@ -681,11 +727,11 @@ Start with `Screen::COLLECTION`. Its `requires` atom selects which desks contrib
 
 The browser checks the snapshot before mounting a view. For example, a full queue must contain as many active bookings as the stock count reports. A mismatch clears the collection and closes any review. This check cannot detect a missing closed reservation or an omitted desk.
 
-The `customers` selector groups reservations by the account name, which is unique in this schema. `equipment_history` groups those same bookings by the equipment name. Both take `&impl ReadsBookings`. The selector sees a booking, the location and equipment labels, and an opaque origin. The origin lets `row.at(b.source)` route a command without granting the selector access to the parent desk. A view that explicitly asks for `&Records<Desk>` can read every authorized desk.
+The `customers` selector groups by `CustomerId`. The `equipment_history` selector uses `EquipmentId` across locations. Both use `ReadsBookings`. A booking borrows the matching stock, customer and reservation. Its `Origin` lets the row send a command to its source and lets selectors compare locations without depending on names. The framework indexes `Rows<T>` by the typed `id` field and rejects duplicate keys. The view chooses the caption.
 
 **Inventory** reuses each desk’s existing page sections. Choose **All views** to keep the three perspectives onscreen together. The [browser check](../checks/resident.mjs) counts requests while switching views. It then releases a booking from each perspective and verifies that the others agree. No local view owns a copy of the booking.
 
-Now the Downtown button can open the usual review, even from the global page. Confirm sends the original Release command to Downtown. A reply from that desk alone cannot refresh the whole overview, so the browser resumes the combined subscription. North’s booking stays visible without a Release button. Withdrawing queue access to North removes its records and closes an open North review.
+Confirm sends the original Release command to Downtown. The open stream carries the changed stock and reservation together. North’s booking stays visible without a Release button. Withdrawing queue access to North replaces the scope and closes an open North review.
 
 The [customers check](../checks/drill.mjs) exercises this case, including a lost reply and a grant that expires while the page is open. Feed the overview model to `./kit oracle drill` to see each candidate’s source target, policy and offer. This exercise still reads full authorized desk models. A large directory with many desks would need a narrower projection.
 
@@ -734,7 +780,7 @@ PORT=5204 ./kit run drill
 Open [the desk](http://localhost:5204/) in three tabs. Log in as **Alice**, **Bob** and **Staff**, one per tab. Each demo password is the exact username. Choose **Downtown** in the Alice and Bob tabs. Leave Staff at the workspace picker. The session cookie is scoped to that person's path. Signing Alice out leaves Bob and Staff signed in.
 
 1. Alice and Bob both choose **Reserve Drill**. The desk still has one available. Review holds nothing.
-2. Alice confirms. The server streams Bob a fresh snapshot that disables confirmation. If Bob beats the refresh, the server refuses his write. Either way he gets no reservation.
+2. Alice confirms. The server streams Bob a stock update that disables confirmation. If Bob beats the refresh, the server refuses his write. Either way he gets no reservation.
 3. From the workspace picker, Staff open **Customers**, choose Alice’s **Release Drill** and cancel the review. The drill stays reserved. Open it again and confirm. Alice’s current count drops to zero and her booking stays visible as **Released**. Bob can now take the drill.
 4. Return to Alice's tab. The history says **Released**. Alice sees no entry for Bob.
 
@@ -777,7 +823,7 @@ Those are two separate results. The verifier checked a rule about interrupted co
 The Rust starter still lacks the full ownership trace. Our inspector answers a narrower question. What does the mounted decision say about Bob's current view of the desk?
 
 ```sh
-echo '[{"title":"Downtown","actor":"Bob","access":{"reserve":true,"read_queue":false,"release":false},"stock":[{"id":"00000000-0000-4000-8000-000000000003","name":"Drill","units":1,"active":1}],"reservations":[]},{"Reserve":"00000000-0000-4000-8000-000000000003"}]' | ./kit observe drill
+echo '[{"title":"Downtown","actor":"Bob","access":{"reserve":true,"read_queue":false,"release":false},"customers":[],"stock":[{"id":"00000000-0000-4000-8000-000000000003","equipment_id":"00000000-0000-4000-8000-000000000004","name":"Drill","units":1,"active":1}],"reservations":[]},{"Reserve":"00000000-0000-4000-8000-000000000003"}]' | ./kit observe drill
 ```
 
 ```json
@@ -828,6 +874,6 @@ The decision about the saw is perfectly correct. The browser check catches the m
 
 A new way to group existing bookings needs a selector, a display label and a choice of what belongs on each row. The framework keeps the existing subscription and sends each command to its source. The same permission and review logic applies wherever the control appears.
 
-The author still defines when a collection is trustworthy. The engine cannot infer the relationship between an inventory count and a booking. The server still sends full desk models, and a confirmed write reopens the stream. Switching views is local only while the collection remains mounted. See [the experiment and its limits](RESIDENT.md).
+The author still defines when a collection is trustworthy. A stock count cannot establish that a closed booking was returned. Use [an independent witness](CHECKS.md#check-coverage) for claims about history. A write keeps the subscription open. The host still reads the full projection before it identifies changed rows. See [the experiment and its limits](RESIDENT.md).
 
 [Full benchmark schedules and limits](CHECKS.md) · [Start a clean project](START.md)

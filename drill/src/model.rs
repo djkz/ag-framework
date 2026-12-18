@@ -1,4 +1,4 @@
-use c1::{Permissions, Policy, Records, Resource};
+use c1::{Permissions, Policy, Records, Resource, Rows};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -8,6 +8,16 @@ pub struct InventoryId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReservationId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CustomerId(pub Uuid);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EquipmentId(pub Uuid);
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+pub struct Customer {
+    pub id: CustomerId,
+    pub name: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
     Reserve,
@@ -16,9 +26,10 @@ pub enum Atom {
     Cancel,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Stock {
     pub id: InventoryId,
+    pub equipment_id: EquipmentId,
     pub name: String,
     pub units: u32,
     pub active: u32,
@@ -34,12 +45,12 @@ impl Stock {
         Ok(AvailableUnit(self.id))
     }
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Reservation {
     pub id: ReservationId,
     pub number: i64,
     pub inventory: InventoryId,
-    pub customer: String,
+    pub customer_id: CustomerId,
     mine: bool,
     pub cancelled: bool,
     pub active: bool,
@@ -50,8 +61,9 @@ pub struct Desk {
     pub title: String,
     pub actor: String,
     access: Permissions<Atom>,
-    pub stock: Vec<Stock>,
-    pub reservations: Vec<Reservation>,
+    pub stock: Rows<Stock>,
+    pub customers: Rows<Customer>,
+    pub reservations: Rows<Reservation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
@@ -82,7 +94,8 @@ pub enum Change {
 
 pub struct Booking<'a> {
     pub source: c1::Origin<'a, Desk>,
-    pub equipment: &'a str,
+    pub stock: &'a Stock,
+    pub customer: &'a Customer,
     pub location: &'a str,
     pub reservation: &'a Reservation,
 }
@@ -128,10 +141,10 @@ impl Desk {
     }
 
     pub fn inventory(&self, id: InventoryId) -> Option<&Stock> {
-        self.stock.iter().find(|s| s.id == id)
+        self.stock.get(id)
     }
     pub fn reservation(&self, id: ReservationId) -> Option<&Reservation> {
-        self.reservations.iter().find(|r| r.id == id)
+        self.reservations.get(id)
     }
     fn already_reserved(&self, id: InventoryId) -> bool {
         self.reservations
@@ -199,53 +212,60 @@ impl ReadsBookings for Records<Desk> {
                 .map(move |reservation| Booking {
                     source: desk.origin(),
                     location: &desk.model.title,
-                    equipment: &desk
+                    stock: desk
                         .model
                         .inventory(reservation.inventory)
-                        .expect("checked inventory reference")
-                        .name,
+                        .expect("checked inventory reference"),
+                    customer: desk
+                        .model
+                        .customers
+                        .get(reservation.customer_id)
+                        .expect("checked customer reference"),
                     reservation,
                 })
         })
     }
 }
 
-// Both equipment names and account names are unique in this schema.
-// The key is a grouping label. Commands always bind the reservation ID.
-pub fn customers(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
-    grouped(data, |b| &b.reservation.customer)
+// Names are presentation. Two distinct keys must never collapse into one history.
+pub type Histories<'a> = Vec<(&'a str, BookingHistory<'a>)>;
+pub fn customers(data: &impl ReadsBookings) -> Histories<'_> {
+    grouped(data, |b| (b.customer.id, &b.customer.name))
 }
-
-pub fn equipment_history(data: &impl ReadsBookings) -> BTreeMap<&str, BookingHistory<'_>> {
-    grouped(data, |b| b.equipment)
+pub fn equipment_history(data: &impl ReadsBookings) -> Histories<'_> {
+    grouped(data, |b| (b.stock.equipment_id, &b.stock.name))
 }
-
-fn grouped<'a>(
+fn grouped<'a, K: Ord>(
     data: &'a impl ReadsBookings,
-    key: impl Fn(&Booking<'a>) -> &'a str,
-) -> BTreeMap<&'a str, BookingHistory<'a>> {
+    key: impl Fn(&Booking<'a>) -> (K, &'a str),
+) -> Histories<'a> {
     let mut groups = BTreeMap::new();
     for b in data.bookings() {
-        let history = groups
-            .entry(key(&b))
-            .or_insert_with(BookingHistory::default);
+        let (id, label) = key(&b);
+        let (_, history) = groups
+            .entry(id)
+            .or_insert_with(|| (label, BookingHistory::default()));
         match b.reservation.state() {
             ReservationState::Reserved => history.current.push(b),
             ReservationState::Released | ReservationState::Cancelled => history.past.push(b),
         }
     }
-    for history in groups.values_mut() {
+    for (_, history) in groups.values_mut() {
         for list in [&mut history.current, &mut history.past] {
             list.sort_by_key(|b| std::cmp::Reverse(b.reservation.number));
         }
     }
-    groups
+    let mut result: Histories = groups.into_values().collect();
+    result.sort_by_key(|(name, _)| *name);
+    result
 }
 
 pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
     let mut ids = BTreeSet::new();
     let mut items = BTreeSet::new();
     let mut actor = None;
+    let mut customers = BTreeMap::new();
+    let mut equipment = BTreeMap::new();
     for desk in data.iter() {
         if actor
             .replace(&desk.model.actor)
@@ -253,16 +273,33 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
         {
             return Err("Mixed actors");
         }
+        for holder in &desk.model.customers {
+            if customers
+                .insert(holder.id, &holder.name)
+                .is_some_and(|old| old != &holder.name)
+            {
+                return Err("Inconsistent customer identity");
+            }
+        }
         let mut counts = BTreeMap::new();
         for item in &desk.model.stock {
             if !items.insert(item.id) {
                 return Err("Duplicate inventory");
+            }
+            if equipment
+                .insert(item.equipment_id, &item.name)
+                .is_some_and(|old| old != &item.name)
+            {
+                return Err("Inconsistent equipment identity");
             }
             counts.insert(item.id, 0u32);
         }
         for r in &desk.model.reservations {
             if !ids.insert(r.id) || (r.active && r.cancelled) {
                 return Err("Invalid reservation");
+            }
+            if desk.model.customers.get(r.customer_id).is_none() {
+                return Err("Incomplete customer reference");
             }
             let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
             *count += u32::from(r.active);

@@ -50,16 +50,18 @@ An `access` row grants a person access to one target. Its `permissions` object c
 
 Every projection view must supply `target_id` and `owner_id`. Detail and List take only rows with a null owner. Owned requires an owner and limits rows to that person unless the declared widening atom is held. Lists also supply `sort_key` and `id`. Keep private fields out of the view. Joins and aggregate definitions are trusted application code.
 
+For a list with stable keys, derive `c1::Keyed` on a row with an `id` field and use `c1::Rows<Item>` in the model. The key type must implement `Copy + Ord`. Use `items.get(id)` for lookups and `items.iter()` for query order. Deserialization rejects duplicate IDs. Use distinct ID types for different entities. A relationship needed by a selector must appear explicitly in the authorized SQL projection. The reader removes internal scope columns.
+
 ## Render the page
 
 Keep the default `Screen::page` for a single workspace. When several views share one authorized set of workspaces, set `Screen::COLLECTION` to `Some(Collection { requires, validate, views, together })`. The picker links to the first view for a user with the required atom on at least one workspace. Reserve the field name `workspaces` for the combined snapshot.
 
-- `validate` receives `&Records<Self>` once per incoming snapshot. Check the consistency conditions that must hold before a view can use it. Return an error to clear invalid data and retire the review.
+- `validate` receives `&Records<Self>` for each new snapshot or changed batch. Check the consistency conditions that must hold before a view can use it. Return an error to clear invalid data and retire the review.
 - Each `View` supplies a unique title and a function that takes the records and an empty `BoundPage<Command>` carrying that title. Add sections and return the page. Set `together` to `None` or supply a label to display all views together.
 - Use `workspace.page()` to reuse bound sections. For regrouped records, carry `workspace.origin()` with each row and call `row.at(origin)`. Each command goes to its source workspace. Keep selectors narrow by passing only the facts they read.
 - Pass the snapshot model to Oracle to inspect controls for each view. An invalid collection fails inspection.
 
-This experiment supports one combined scope per resource. It reads full models for every qualifying workspace over a single stream. Switching views does not subscribe again. A write, reload or leaving the collection can require a fresh read. Use it only for bounded sets.
+This experiment supports one combined scope per resource. Switching views uses the same records. The server keeps the previous projection per subscription and reads the next authorized projection in full. Use it for bounded sets.
 
 Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
 
@@ -86,12 +88,14 @@ The host listens once per process. The installer follows foreign keys to `target
 | Event | Framework behavior |
 | --- | --- |
 | Open or reconnect | Subscribe before reading. Send a fresh authorized snapshot over server-sent events. |
-| Committed change | Recheck the session and grants for affected subscribers. Replace the snapshot or clear the view on revocation. |
+| Committed change | Send changed keyed rows together. A new scope, changed scalar or unsupported edit requires a snapshot. Loss of all access clears the view. |
 | Waiting | Release the database connection. Read again at the nearest timed grant boundary, session expiry or 30 seconds. |
-| Confirm | Retire the stream, send the command by POST and resume from a fresh snapshot. A lost reply retains the original request ID for retry. |
+| Confirm | Keep the stream open. The browser requests a minimal POST receipt. A lost reply retains the original request ID for retry. |
 | Listener error | Refresh subscribers and retry the database listener every four seconds. |
 
 The browser keeps the last model for local decisions. Every server read, command and receipt replay checks authority again. A disconnected client can retain data already received. Reconnection replaces it. The demo uses one event stream per open workspace tab. Test connection limits before deploying on HTTP/1.1.
+
+Each delta names its base and next revision. A gap discards the invalid state and reconnects for a snapshot. Revisions last for one connection. The browser can receive a receipt before or after the data update. A receipt acknowledges a write and never replaces local records.
 
 ## Inspect a resource
 

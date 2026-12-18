@@ -1,6 +1,7 @@
 //! One validated, read-only revision. Navigation never mutates or fetches records.
 use crate::{At, Form, Page, Projection, Screen, Uuid, Workspace};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub type BoundPage<C> = Page<Form<At<C>>>;
 
@@ -21,6 +22,14 @@ pub struct Collection<M: Screen> {
 /// Preserves the source of an action without exposing the parent model.
 pub struct Origin<'a, M>(pub(crate) &'a Workspace<M>);
 
+// Compare the source workspace independently of its label or current contents.
+impl<M> PartialEq for Origin<'_, M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.target == other.0.target
+    }
+}
+impl<M> Eq for Origin<'_, M> {}
+
 impl<M: Screen> Workspace<M> {
     pub fn origin(&self) -> Origin<'_, M> {
         Origin(self)
@@ -35,10 +44,10 @@ impl<M: Screen> Workspace<M> {
 // A single workspace has a different coverage contract even when the actor
 // currently has permission to read just one workspace.
 #[derive(PartialEq)]
-pub struct Records<M>(BTreeMap<Uuid, Workspace<M>>);
+pub struct Records<M>(BTreeMap<Uuid, Arc<Workspace<M>>>);
 impl<M> Records<M> {
     pub fn iter(&self) -> impl Iterator<Item = &Workspace<M>> {
-        self.0.values()
+        self.0.values().map(Arc::as_ref)
     }
 }
 #[derive(PartialEq)]
@@ -67,7 +76,7 @@ impl<M: Screen> Resident<M> {
                     if !source.model.permissions().holds(scope.requires) {
                         return Err("Workspace outside read scope");
                     }
-                    if by_id.insert(source.target, source).is_some() {
+                    if by_id.insert(source.target, Arc::new(source)).is_some() {
                         return Err("Duplicate workspace");
                     }
                 }
@@ -77,6 +86,36 @@ impl<M: Screen> Resident<M> {
             }
             _ => Err("Wrong scope for snapshot"),
         }
+    }
+
+    // Stage each touched model, then admit the whole transaction or none.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn updated(&self, edits: Vec<crate::delta::Edit>) -> Option<Self> {
+        let mut changes = crate::delta::by_target(edits);
+        let next = match self {
+            Self::One(current) => {
+                let model = crate::delta::apply(&current.model, changes.remove(&None)?)?;
+                Self::One(Workspace {
+                    target: current.target,
+                    model,
+                })
+            }
+            Self::Collection(records) => {
+                let mut next = Records(records.0.clone());
+                for (id, entry) in &mut next.0 {
+                    if let Some(edits) = changes.remove(&Some(*id)) {
+                        let model = crate::delta::apply(&entry.model, edits)?;
+                        if !model.permissions().holds(M::COLLECTION?.requires) {
+                            return None;
+                        }
+                        *entry = Arc::new(Workspace { target: *id, model });
+                    }
+                }
+                (M::COLLECTION?.validate)(&next).ok()?;
+                Self::Collection(next)
+            }
+        };
+        changes.is_empty().then_some(next)
     }
 
     pub fn resolve(&self, at: &At<M::Command>) -> Option<&M> {

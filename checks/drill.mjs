@@ -1,4 +1,4 @@
-import { resident } from "./resident.mjs";
+import { resident, historyWitness, releaseDelta, droppedDelta } from "./resident.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
@@ -70,6 +70,12 @@ async function race({ open, together, sql }, first, second, width) {
 		await click(p, "Confirm");
 		return (await response).json();
 	};
+	const watch = await b.context().newCDPSession(b);
+	await watch.send("Network.enable");
+	const updates = [];
+	watch.on("Network.eventSourceMessageReceived", (e) =>
+		updates.push(JSON.parse(e.data)),
+	);
 	const [win, lose] = await together(
 		a.target,
 		() => confirm(a),
@@ -79,9 +85,27 @@ async function race({ open, together, sql }, first, second, width) {
 	assert.equal(lose.reason, "Unavailable");
 	assert.equal(active(sql), first);
 	assert.equal(receipts(sql), 1);
-	assert.equal(available(lose.model), 0);
-	assert.deepEqual(lose.model.reservations, []);
+	assert.equal(lose.model, null);
 	assert(!JSON.stringify(lose).includes(first));
+	await expect
+		.poll(() => updates.some((e) => e.Delta?.edits.length))
+		.toBe(true);
+	const edits = updates.flatMap((e) => e.Delta?.edits ?? []);
+	assert.deepEqual(
+		edits.map((edit) => edit.relation),
+		["stock"],
+	);
+	const stock = edits[0].put[0][1];
+	assert.equal(stock.name, "Drill");
+	assert.equal(stock.units - stock.active, 0);
+	assert(!JSON.stringify(updates).includes(first));
+	assert(!JSON.stringify(updates).includes(win.receipt));
+	const visible = await read(b);
+	assert.equal(available(visible), 0);
+	assert.deepEqual(visible.reservations, []);
+	assert.deepEqual(visible.customers, []);
+	await expect(button(b, "Reserve Drill")).toBeDisabled();
+	await expect(b.locator(".record")).toHaveCount(0);
 	await expect(b.getByRole("status")).toContainText("Unavailable");
 	await a.reload();
 	await b.reload();
@@ -327,6 +351,9 @@ await run("drill", [
 		await expect(link(staff)).toHaveCount(0);
 	},
 	resident,
+	historyWitness,
+	releaseDelta,
+	droppedDelta,
 	async function temporaryCoverage({ open, sql, together }) {
 		const alice = await open("Alice"),
 			bob = await open("Bob");
@@ -652,7 +679,7 @@ await run("drill", [
 		);
 		assert.equal((await b.request.get(staff.api)).status(), 403);
 		await click(staff, "Release Drill · Alice #1");
-		// Revoke after the gesture retires the stream, before the host admits the write.
+		// Revoke between confirmation and admission while the stream remains active.
 		await staff.route(staff.api, (r) => {
 			if (r.request().method() === "POST") {
 				sql("delete from access where actor=(select id from actors where name='Staff')");

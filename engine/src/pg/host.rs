@@ -167,7 +167,7 @@ async fn page<M: Screen>(
     }
     Ok((PRIVATE, shell::<M>(Some(&name), loader.into())).into_response())
 }
-async fn snapshot<M: Store>(
+async fn snapshot<M: Store + Screen>(
     Extension(plan): Extension<Arc<Plan>>,
     Extension(feed): Extension<live::Feed>,
     Path((alias, target)): Path<(String, String)>,
@@ -205,7 +205,8 @@ where
 {
     same_origin(&headers)?;
     let id = body.intent.id;
-    let outcome = commit::<M>(&plan, headers, alias, target, body)
+    let minimal = headers.get("prefer").is_some_and(|h| h == "return=minimal");
+    let outcome = commit::<M>(&plan, headers, alias, target, body, minimal)
         .await
         .map_err(fail)?;
     Ok((PRIVATE, Json(Answer { id, outcome })))
@@ -242,7 +243,8 @@ where
             return;
         }
         Some(mode @ ("--observe" | "--oracle")) => {
-            match crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations) {
+            let witness = std::env::args().nth(2).as_deref() == Some("--witness");
+            match crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations, witness) {
                 Ok(report) => println!("{report}"),
                 Err(message) => {
                     eprintln!("{message}");

@@ -3,6 +3,31 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, Type, parse_macro_input};
 
+/// Opt in to a typed, ordered row index by the existing id field.
+#[proc_macro_derive(Keyed)]
+pub fn keyed(tokens: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(tokens as DeriveInput);
+    let name = input.ident;
+    if let Data::Struct(data) = input.data
+        && let Some(id) = data
+            .fields
+            .iter()
+            .find(|f| f.ident.as_ref().is_some_and(|i| i == "id"))
+    {
+        let ty = &id.ty;
+        return quote! {
+            impl ::c1::Keyed for #name {
+                type Key = #ty;
+                fn key(&self) -> Self::Key { self.id }
+            }
+        }
+        .into();
+    }
+    syn::Error::new_spanned(name, "Keyed requires a struct with an id field")
+        .into_compile_error()
+        .into()
+}
+
 #[proc_macro_derive(Actions)]
 pub fn actions(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);

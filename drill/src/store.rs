@@ -5,6 +5,7 @@ use uuid::Uuid;
 impl Store for Desk {
     const READ: &'static [Relation<Atom>] = &[
         Relation::List("stock"),
+        Relation::Owned("customers", Atom::ReadQueue),
         Relation::Owned("reservations", Atom::ReadQueue),
     ];
     async fn persist(grant: Grant<'_, '_, Change>) -> Result<Uuid, Error> {
