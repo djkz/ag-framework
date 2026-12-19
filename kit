@@ -27,25 +27,32 @@ export KIT_DB="postgres://c1:lab_only@127.0.0.1:$port/c1"
 schema=${KIT_SCHEMA:-kit_$app}
 [[ "$schema" =~ ^[a-z][a-z0-9_]{0,60}$ ]] || exit 2
 export C1_DATABASE="$KIT_DB?options=-csearch_path%3D$schema"
+native() {
+  cargo build --quiet --locked -p "$app"
+  env -u NODE_OPTIONS bun engine/ui/mounts.mjs "$src" "target/debug/$app.d"
+}
 case "${1:-}" in
  build)
-  cargo build --locked -p "$app"
+  native
+  "target/debug/$app" --plan >/dev/null
   cargo build --locked -p "$app" --lib --release --target wasm32-unknown-unknown
+  env -u NODE_OPTIONS bun engine/ui/mounts.mjs "$src" "target/wasm32-unknown-unknown/release/$app.d"
   mkdir -p "dist/$app"
   wasm-bindgen "target/wasm32-unknown-unknown/release/$app.wasm" --target web --out-dir "dist/$app" --out-name app --remove-name-section ;;
  init) psql "$KIT_DB" -X -v ON_ERROR_STOP=1 --single-transaction -c "CREATE SCHEMA $schema; SET search_path TO $schema" -f engine/schema.sql -f "$src/schema.sql" -f engine/watch.sql ;;
  watch) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 --single-transaction -f engine/watch.sql ;;
  run) exec "target/debug/$app" ;;
  plan|observe|oracle)
+  native
   mode="--$1"
   if [[ $# -gt 2 ]]; then
     if [[ $1 == oracle && $# == 3 && ( $3 == --witness || $3 == --replay || $3 == --tool ) ]]; then
-      exec cargo run --quiet --locked -p "$app" -- "$mode" "$3"
+      exec "target/debug/$app" "$mode" "$3"
     fi
     [[ $1 == oracle && $# == 3 && $3 == --db ]] || { echo "Expected ./kit oracle <app> [--db|--witness|--replay|--tool]" >&2; exit 2; }
     mode=--oracle-db
   fi
-  exec cargo run --quiet --locked -p "$app" -- "$mode" ;;
+  exec "target/debug/$app" "$mode" ;;
  test)
   [[ -f checks/$app.mjs ]] || { echo "Missing checks/$app.mjs" >&2; exit 2; }
   "$base/kit" build "$app"

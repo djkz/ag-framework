@@ -44,6 +44,8 @@ After changing code use `./kit build starter` and restart the server. Set `PORT=
 
 The package name, the Resource NAME and the folder agree. Keep one resource per application in this kit. The row in targets serializes all writes for that target. Other database writers must use the same boundary. The engine assumes a record belongs to one target.
 
+Keep small models in one file. When splitting one, declare each shared module with Rust `mod`. The kit compares `src/model.rs`, `src/model/*.rs` and `src/model/*/mod.rs` with Cargo's compiled inputs. `./kit oracle starter` checks the native build. `./kit build starter` checks both targets. Put platform-specific helpers below a shared module or outside these roots. Files never grant access.
+
 ## Scope
 
 The login form runs only in local demo mode. Passwords here are public fixtures. The host checks the Argon2id hash and issues an eight-hour session. Each login has a separate private cookie and a public session ID for matching replies. Signing out ends the current session.
@@ -54,7 +56,7 @@ Every projection view must supply `target_id` and `owner_id`. Detail and List ta
 
 For a list with stable keys, derive `c1::Keyed` on a row with an `id` field and use `c1::Rows<Item>` in the model. The key type must implement `Copy + Ord`. Use `items.get(id)` for lookups and `items.iter()` for query order. Deserialization rejects duplicate IDs. Use distinct ID types for different entities. A relationship needed by a selector must appear explicitly in the authorized SQL projection. The reader removes internal scope columns.
 
-Derive `c1::Replicated` on the root model. The derive binds direct fields spelled `Rows<T>` to their field names. Keep the wire name and the Rust field name identical. Other fields use snapshot replacement. Row deltas require unique string IDs that deserialize to the key type.
+Derive `c1::Replicated` on the root model. The derive binds direct fields spelled `Rows<T>` to their field names. Keep the wire name and the Rust field name identical. Other fields use snapshot replacement. Mount a collection of the same name in `Store::READ` for each replicated field. A detail read supplies scalar fields. Row deltas require unique string IDs that deserialize to the key type.
 
 For a repeated count by key, use `Rows<Item, Group>` and implement `c1::Membership<Item>` on a small ordered, copyable key. Return `Some(key)` when that row contributes and `None` otherwise. Read `items.count(key)`. The runtime builds counts on load and replaces contributions when rows change. Use only facts from that row. A clock, a policy lookup or another collection can change without a row edit.
 

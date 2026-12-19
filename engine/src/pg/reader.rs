@@ -93,6 +93,7 @@ impl TargetCount {
 impl Plan {
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut seen = BTreeSet::new();
+        let mut missing: BTreeSet<_> = M::ROWS.iter().copied().collect();
         let mut parts = Vec::new();
         let mut sources = std::collections::BTreeMap::new();
         let mut outputs = BTreeSet::new();
@@ -141,6 +142,11 @@ impl Plan {
             {
                 return Err(format!("Reserved or duplicate read {name}").into());
             }
+            // A detail merges scalar fields into the root. Only collection reads
+            // populate the named Rows fields used by the replica.
+            if !matches!(relation, Relation::Detail(_)) {
+                missing.remove(name);
+            }
             let counts = M::COUNTS
                 .iter()
                 .filter(|c| c.into == name)
@@ -159,6 +165,14 @@ impl Plan {
                 Relation::Detail(_) => format!("(SELECT {data} {source})"),
                 _ => format!("jsonb_build_object('{name}',(SELECT coalesce(jsonb_agg({data} ORDER BY r.sort_key,r.id),'[]') {source}))"),
             });
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "{}: missing collection read for replicated field(s) {} in Store::READ",
+                M::NAME,
+                missing.into_iter().collect::<Vec<_>>().join(", ")
+            )
+            .into());
         }
         parts.push(
             "jsonb_build_object('title',t.title,'actor',u.name,'access',g.permissions)".into(),

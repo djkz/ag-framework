@@ -216,7 +216,10 @@ pub fn serve<M: Store + Screen>()
 where
     M::Change: Send,
 {
-    let plan = Plan::compile::<M>().expect("invalid read plan");
+    let plan = Plan::compile::<M>().unwrap_or_else(|error| {
+        eprintln!("Invalid read plan: {error}");
+        std::process::exit(1);
+    });
     #[cfg(feature = "mcp")]
     let tools = mcp::Catalog::<M>::compile();
     match std::env::args().nth(1).as_deref() {

@@ -46,7 +46,7 @@ The result includes the label Reserve Drill and the refusal Unavailable. Change 
 
 ### Inspect a whole screen
 
-Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It validates the collection, then lists each view with its controls, policy and source target under `views`. The top-level `controls` are for the first view. A single-model command probe only inspects the desk page. It includes hidden candidates. The [browser harness](../checks/lab.mjs) checks the ordered labels and disabled states in the resting page against the visible candidates. The separate role expectations check the policy itself. Neither check covers every possible state.
+Pass a model object without a command to `./kit oracle drill`. The inspector walks `Screen::page` for a single model. For an overview, pass the `model` with its `workspaces` array from the overview snapshot. It validates the collection, then lists each view with its controls, policy and source target under `views`. The top-level `controls` are for the first view. A single-model command probe only inspects the desk page. It includes hidden candidates. Call [`verifyControls(page)`](../checks/lab.mjs) on a resting page to check the selected view’s ordered button labels and disabled states. All views checks each panel separately. Pass a previously observed model as the second argument to verify local navigation without another read. The separate role expectations check the policy itself. Neither check covers every possible state.
 
 ### Check coverage
 

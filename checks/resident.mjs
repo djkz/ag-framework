@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { assert, button, click, expect, read, request, send } from "./lab.mjs";
+import { assert, button, click, expect, read, request, send, verifyControls } from "./lab.mjs";
 
 // The fixture grants Staff both desks. Select base facts independently of
 // read_reservations, including empty desks. No live grant query is reimplemented.
@@ -99,10 +99,10 @@ export async function resident({ open, sql }) {
 	const requests = [];
 	const track = (r) => requests.push(r.method() + " " + r.url());
 	staff.on("request", track);
-	await select("Inventory");
-	await select("Equipment history");
-	await select("Customers");
-	await select("All views");
+	for (const title of ["Inventory", "Equipment history", "Customers", "All views"]) {
+		await select(title);
+		await verifyControls(staff, root);
+	}
 	staff.off("request", track);
 	assert.deepEqual(requests, []);
 	for (const name of ["Customers", "Inventory", "Equipment history"]) {

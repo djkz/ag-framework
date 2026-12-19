@@ -27,23 +27,45 @@ export async function read(page) {
 	assert.equal(r.status(), 200);
 	return (await r.json()).model;
 }
-export async function verifyControls(page) {
-	const model = await read(page);
-	const { coverage, controls } = JSON.parse(
+export async function verifyControls(page, model) {
+	model ??= await read(page);
+	const { coverage, views, navigation } = JSON.parse(
 		execFileSync("target/debug/" + page.app, ["--oracle"], {
 			input: JSON.stringify(model),
 		}),
 	);
 	assert.equal(coverage, "snapshot");
+	const main = page.getByRole("main");
+	if (views.length === 1) {
+		await verifyButtons(main, views[0].controls);
+		return views[0].controls;
+	}
+	const nav = page.getByRole("navigation", { name: "Views", exact: true });
+	const links = nav.getByRole("link");
+	await expect(links).toHaveText(navigation);
+	await expect(nav.locator('[aria-current="page"]')).toHaveCount(1);
+	const index = await links.evaluateAll((items) =>
+		items.findIndex((item) => item.getAttribute("aria-current") === "page"),
+	);
+	// The optional last link shows all panels in their original order.
+	const panels = index === views.length ? views : [views[index]];
+	await expect(main.getByRole("region")).toHaveCount(panels.length);
+	for (const panel of panels) {
+		const area = main.getByRole("region", { name: panel.title, exact: true });
+		await expect(area).toHaveCount(1);
+		await verifyButtons(area, panel.controls);
+	}
+	return panels.flatMap((panel) => panel.controls);
+}
+async function verifyButtons(area, controls) {
 	const visible = controls.filter((c) => c.offer.presentation !== "hidden");
-	const buttons = page.getByRole("main").getByRole("button");
+	const buttons = area.getByRole("button");
 	await expect(buttons).toHaveCount(visible.length);
 	for (const [index, { offer }] of visible.entries()) {
 		const control = buttons.nth(index);
 		await expect(control).toHaveAccessibleName(offer.label);
 		await expect(control).toBeEnabled({ enabled: offer.presentation === "enabled" });
 	}
-	return controls;
 }
 export async function run(app, checks, workspace) {
 	const source = existsSync(`examples/${app}/Cargo.toml`) ? `examples/${app}` : app;
