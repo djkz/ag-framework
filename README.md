@@ -8,6 +8,10 @@ Build a Rust web app with one domain model shared by a WebAssembly interface and
 
 [![Kanban for agents on a wide screen](examples/board/desktop.png)](examples/board/README.md)
 
+## Native MCP
+
+[Expose a typed command](docs/START.md#expose-commands-over-mcp) with `#[tool("Claim a queued task at its current version.")]`. The Rust host serves the tool and its generated schema at `/mcp`. The demo client uses an actor's current workspace grants. Inspect the contract with `./kit plan board` or explain a proposed write with `./kit oracle board --tool`.
+
 ## Try the last drill
 
 Sign in as Staff and choose **Customers** to switch [views over one authorized snapshot](docs/RESIDENT.md).
@@ -38,6 +42,7 @@ Oracle can explain which actions a user sees and why. The kit handles confirmati
 Follow the [toolchain and database setup](docs/START.md#run-locally). In this checkout, run the following commands.
 
 ```sh
+(cd examples/mcp && bun install --frozen-lockfile)   # MCP test client
 ./kit init drill     # once per fresh database
 ./kit test drill     # builds both targets and tests disposable schemas
 ./kit run drill

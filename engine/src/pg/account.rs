@@ -58,10 +58,10 @@ pub(super) struct Menu {
     pub overview: Option<&'static str>,
 }
 pub(super) async fn workspaces<M: Screen>(
-    headers: &HeaderMap,
+    token: Option<Uuid>,
     name: &str,
 ) -> Result<Option<Menu>, Error> {
-    let Some(token) = cookie(headers) else {
+    let Some(token) = token else {
         return Ok(None);
     };
     let db = connect().await?;

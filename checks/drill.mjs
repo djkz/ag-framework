@@ -123,7 +123,10 @@ async function race({ open, together, sql }, first, second, width) {
 	invariant(sql);
 }
 
+import { agentGrants } from "./agent.mjs";
+
 await run("drill", [
+	agentGrants,
 	async function loginAndScope({ browser, base, sql, open }) {
 		const context = await browser.newContext({
 			viewport: { width: 320, height: 740 },

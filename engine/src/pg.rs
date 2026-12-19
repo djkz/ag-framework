@@ -94,12 +94,12 @@ fn workspace_grants() -> String {
 
 async fn authorize(
     tx: &Db<'_>,
-    headers: &HeaderMap,
+    token: Option<Uuid>,
     alias: &str,
     target: Uuid,
     write: bool,
 ) -> Result<Option<Session>, Error> {
-    let Some(token) = cookie(headers) else {
+    let Some(token) = token else {
         return Ok(None);
     };
     let scope = "FROM signed_in s JOIN access a ON s.actor=a.actor
@@ -167,15 +167,15 @@ struct Submission<C> {
 }
 async fn commit<M: Store>(
     plan: &Plan,
-    headers: HeaderMap,
-    alias: String,
+    token: Option<Uuid>,
+    alias: &str,
     target: Uuid,
     body: Submission<M::Command>,
     minimal: bool,
 ) -> Result<Outcome<Option<M>, M::Refusal>, Error> {
     let mut db = connect().await?;
     let tx = db.transaction().await?;
-    let Some(s) = authorize(&tx, &headers, &alias, target, true).await? else {
+    let Some(s) = authorize(&tx, token, alias, target, true).await? else {
         return Ok(Outcome::Forbidden);
     };
     if body.session != s.id || body.target != target {
@@ -233,6 +233,10 @@ async fn commit<M: Store>(
     Ok(Outcome::Committed { receipt, model })
 }
 
+#[cfg(feature = "mcp")]
+pub(crate) mod mcp;
+#[cfg(feature = "mcp")]
+pub use mcp::Tool;
 mod account;
 mod host;
 mod live;

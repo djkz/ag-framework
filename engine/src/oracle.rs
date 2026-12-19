@@ -125,6 +125,14 @@ pub(crate) fn inspect<M: Screen>(
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)
         .map_err(|e| format!("{} expects [model, command] · {e}", M::NAME))?;
+    explain(model, command, trace)
+}
+
+pub(crate) fn explain<M: Screen>(
+    model: M,
+    command: M::Command,
+    trace: bool,
+) -> Result<Value, String> {
     let before = offer(&model, &command);
     if !trace {
         return Ok(json!({"label":before.label,"refusal":before.refusal}));

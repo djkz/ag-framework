@@ -1,5 +1,5 @@
 // Exercise a real policy edit in a private copy. Never modify the running project.
-import { cpSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { assert, expect, run, read, button, send, request } from "./lab.mjs";
 const root = process.cwd();
@@ -12,8 +12,9 @@ for (const path of [
 	"engine",
 	"starter",
 	"drill",
-	"examples/board/Cargo.toml",
-	"examples/board/src",
+	...(existsSync("examples/board/Cargo.toml")
+		? ["examples/board/Cargo.toml", "examples/board/src"]
+		: []),
 ]) {
 	cpSync(path, dir + "/" + path, { recursive: true });
 }

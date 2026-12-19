@@ -97,6 +97,57 @@ Set `Screen::CSS` to `include_str!("style.css")` to append app styles to the hos
 
 The public Wasm bundle contains the rules. Keep private fields and secrets on the server. This kit includes no production identity provider. Reload recovery uses session storage in the original tab.
 
+## Expose commands over MCP
+
+The [Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) runs in the app host. Opt in per command. The browser keeps its regular controls. A generated tool constructs the same command and submits it to the same transaction.
+
+In the app manifest enable the `mcp` feature on the existing engine dependency. No schema dependency is needed for a command with no input.
+
+```toml
+c1 = { path = "../engine", features = ["mcp"] }
+```
+
+For example, to let agents mark the starter task complete, add one attribute to the existing command enum.
+
+```rust
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, c1::Actions)]
+pub enum Action {
+    #[tool("Mark the task complete.")]
+    Complete,
+    Reopen,
+}
+```
+
+`complete` accepts a workspace UUID called `target` and a fresh operation UUID called `request`. `Reopen` stays outside the tool catalog. If a command has a payload, such as `Claim(Ticket)`, the tool also takes `input` with the payload's Serde shape. Derive `#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]` on custom payload types and add `schemars = { version = "1", features = ["uuid1"] }` under the native dependency table. Use `#[serde(deny_unknown_fields)]` on input structs. Run `cargo check -p starter` to refresh the lockfile, then rebuild with `./kit build starter` and restart the app.
+
+Run `./kit plan starter` to see the generated tool schemas. Each opted-in resource also exposes `workspaces` and `read`. The first returns the caller's visible workspaces. The second takes `target` and returns the same scoped model a browser gets for that workspace. Review what this projection contains before opting in.
+
+### Try the local transport
+
+Run `PORT=5203 ./kit run starter`. In another terminal, sign in using a local demo identity and pass the resulting session token to your MCP client. This shell example uses curl and jq.
+
+```sh
+export KIT_AGENT_TOKEN="$(curl -fsS http://127.0.0.1:5203/mcp/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"Editor","password":"Editor"}' | jq -er .token)"
+```
+
+For a [Codex MCP client](https://developers.openai.com/codex/mcp), start the client with that environment and use this configuration.
+
+```toml
+[mcp_servers.tasks]
+url = "http://127.0.0.1:5203/mcp"
+bearer_token_env_var = "KIT_AGENT_TOKEN"
+```
+
+The local kit uses [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). The kit mounts these routes only in demo mode with at least one exposed command. The token lasts up to eight hours. Request a fresh one after expiry. A session belongs to one actor. To give an agent different rights, use a separate actor with its own grants. Fixture passwords are public. Keep the demo on loopback.
+
+### Under the hood
+
+The server checks the bearer session on each request. `tools/list` describes the app's published commands. A listed command may still be refused. The server checks current grants after acquiring the workspace lock, evaluates policy and transition, and saves the change with a receipt. Reuse the same request UUID for an identical retry. The actor and grants come from the database for the requested workspace. Tool arguments cannot override the actor.
+
+To inspect a proposed write offline, pipe `[snapshot, {"name":"complete","arguments":{"target":"…","request":"…"}}]` with real UUIDs to `./kit oracle starter --tool`. Use the model returned by `read` for the snapshot. Oracle decodes the same tool call and explains the offer for that snapshot. Only a live commit checks current access and writes a receipt.
+
 ## Live updates
 
 Open the task as Editor and Viewer. Complete it as Editor. The viewer should see **Reopen task** without reloading, with the control still disabled.

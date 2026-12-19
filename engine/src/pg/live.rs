@@ -131,7 +131,7 @@ pub(super) async fn snapshot<M: Store>(
         .read_only(true)
         .start()
         .await?;
-    let Some(s) = authorize(&tx, headers, alias, target, false).await? else {
+    let Some(s) = authorize(&tx, cookie(headers), alias, target, false).await? else {
         return Ok(None);
     };
     let model = read::<M>(plan, &tx, &s).await?;

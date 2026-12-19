@@ -1,6 +1,6 @@
 # Test the last unit
 
-The [starter guide](START.md) covers prerequisites. Use `./kit test drill` for the benchmark. It builds the server and Wasm, runs the Rust checks and starts a separate local server for Chromium. The [harness](../checks/lab.mjs) creates a randomly named Postgres schema, recreates the fixture for each schedule, and removes the schema afterward. It expects a disposable loopback database at port 5560 or 5561 (`KIT_PG_PORT`). Interactive data lives in a separate schema.
+The [starter guide](START.md) covers prerequisites. Install the MCP test client with `(cd examples/mcp && bun install --frozen-lockfile)`. Use `./kit test drill` for the benchmark. It builds the server and Wasm, runs the Rust checks and starts a separate local server for Chromium. The [harness](../checks/lab.mjs) creates a randomly named Postgres schema, recreates the fixture for each schedule, and removes the schema afterward. It expects a disposable loopback database at port 5560 or 5561 (`KIT_PG_PORT`). Interactive data lives in a separate schema.
 
 Run `./kit test starter` for the shared transport. The viewer observes the editor’s change without a reload. In `grantClock`, a scheduled grant starts and ends without another database write. The open confirmation loses permission, a direct request saves nothing, and session expiry clears the page.
 
@@ -11,6 +11,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | loginAndScope | Start with a login form. A wrong password creates no session. Omit a denied desk from the list and refuse both its HTML and data. Sign Alice out and go Back. Bob keeps access until expiry. |
 | independentGrants | Give Bob queue visibility at Downtown only. Check the projected rows, Oracle's observed permission dependencies, the absent release control and the refused command. |
 | ownerCancellation | Verify the resting controls for owner, queue reader and staff. Only the owner can cancel. An open staff review retires and its stale command cannot release the cancelled reservation. Replay returns the original receipt and no reminder is sent. |
+| [agentGrants](../checks/agent.mjs) | Retry an agent reservation in the browser. Check ownership and staff permissions while granting and revoking access on an open connection. |
 | customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
 | [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
 | historyWitness | Compare desk membership, booking IDs and selected properties with base SQL. Omit a desk, drop a closed booking, change its holder or duplicate its ID. Also break the view itself. |

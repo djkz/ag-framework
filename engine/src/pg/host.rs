@@ -108,23 +108,12 @@ async fn home<M: Screen>(
     if !valid(&name) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let Some(menu) = account::workspaces::<M>(&headers, &name)
+    let Some(menu) = account::workspaces::<M>(cookie(&headers), &name)
         .await
         .map_err(fail)?
     else {
         return Ok(Redirect::to("/").into_response());
     };
-    if headers
-        .get("accept")
-        .is_some_and(|v| v == "application/json")
-    {
-        let projects = menu
-            .targets
-            .into_iter()
-            .map(|(id, title)| serde_json::json!({"id": id,"title": title}))
-            .collect::<Vec<_>>();
-        return Ok((PRIVATE, Json(projects)).into_response());
-    }
     let mut body = format!("<p>Signed in as {name}</p>");
     if let Some(title) = menu.overview {
         body.push_str(&format!(r#"<h1>{}</h1><a class="workspace" href="/p/{name}/overview">{}</a><h2>Workspaces</h2>"#,escape(M::SECTION),escape(title)));
@@ -152,7 +141,7 @@ async fn page<M: Screen>(
     let loader =
         r#"<p>Opening…</p><script type="module">import init from '/app.js';await init();</script>"#;
     let allowed = if target == "overview" && M::COLLECTION.is_some() {
-        account::workspaces::<M>(&headers, &name)
+        account::workspaces::<M>(cookie(&headers), &name)
             .await
             .map_err(fail)?
             .is_some_and(|menu| menu.overview.is_some())
@@ -160,7 +149,7 @@ async fn page<M: Screen>(
         let target = target.parse().map_err(|_| StatusCode::NOT_FOUND)?;
         let mut db = connect().await.map_err(fail)?;
         let tx = db.transaction().await.map_err(|e| fail(e.into()))?;
-        authorize(&tx, &headers, &name, target, false)
+        authorize(&tx, cookie(&headers), &name, target, false)
             .await
             .map_err(fail)?
             .is_some()
@@ -217,7 +206,7 @@ where
     same_origin(&headers)?;
     let id = body.intent.id;
     let minimal = headers.get("prefer").is_some_and(|h| h == "return=minimal");
-    let outcome = commit::<M>(&plan, headers, alias, target, body, minimal)
+    let outcome = commit::<M>(&plan, cookie(&headers), &alias, target, body, minimal)
         .await
         .map_err(fail)?;
     Ok((PRIVATE, Json(Answer { id, outcome })))
@@ -228,9 +217,14 @@ where
     M::Change: Send,
 {
     let plan = Plan::compile::<M>().expect("invalid read plan");
+    #[cfg(feature = "mcp")]
+    let tools = mcp::Catalog::<M>::compile();
     match std::env::args().nth(1).as_deref() {
         Some("--plan") => {
-            println!("{}", serde_json::to_string(&plan).unwrap());
+            let output = serde_json::to_value(&plan).unwrap();
+            #[cfg(feature = "mcp")]
+            let output = tools.describe(output);
+            println!("{output}");
             return;
         }
         Some("--oracle-db") => {
@@ -254,13 +248,18 @@ where
             return;
         }
         Some(mode @ ("--observe" | "--oracle")) => {
-            let witness = std::env::args().nth(2).as_deref() == Some("--witness");
-            let result =
-                if mode == "--oracle" && std::env::args().nth(2).as_deref() == Some("--replay") {
-                    crate::oracle::replay::<M>()
-                } else {
-                    crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations, witness)
-                };
+            let result = match (mode, std::env::args().nth(2).as_deref()) {
+                ("--oracle", Some("--replay")) => crate::oracle::replay::<M>(),
+                #[cfg(feature = "mcp")]
+                ("--oracle", Some("--tool")) => tools.inspect(),
+                ("--oracle", Some("--witness")) => {
+                    crate::oracle::inspect::<M>(true, &plan.relations, true)
+                }
+                (_, None) => {
+                    crate::oracle::inspect::<M>(mode == "--oracle", &plan.relations, false)
+                }
+                _ => Err("Unsupported inspection mode for this build".into()),
+            };
             match result {
                 Ok(report) => println!("{report}"),
                 Err(message) => {
@@ -301,6 +300,10 @@ where
         );
     }
     if std::env::var("C1_DEMO").as_deref() == Ok("1") {
+        #[cfg(feature = "mcp")]
+        {
+            app = tools.mount(app);
+        }
         app = app
             .route("/", get(|| async { (PRIVATE, login_page::<M>(false)) }))
             .route(

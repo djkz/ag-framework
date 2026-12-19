@@ -32,7 +32,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo install wasm-bindgen-cli --version 0.2.130 --locked --root .lab/wasm
           bun install --frozen-lockfile
-          (cd examples/board/mcp && bun install --frozen-lockfile)
+          (cd examples/mcp && bun install --frozen-lockfile)
           bunx playwright install --with-deps chromium
       - name: Check both compilation targets
         run: |

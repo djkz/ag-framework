@@ -51,6 +51,7 @@ pub struct Card {
 // resolve a different question, even if both put the card in the same lane.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct Ticket {
     id: Uuid,
     version: i32,
@@ -61,6 +62,7 @@ pub struct Question(Ticket);
 pub struct Review(Ticket);
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 enum Update {
     Progress,
     Ask,
@@ -69,6 +71,7 @@ enum Update {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct Report {
     ticket: Ticket,
     kind: Update,
@@ -77,8 +80,11 @@ pub struct Report {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    #[tool("Add a task to the queue. Supply a title.")]
     Create(String),
+    #[tool("Claim a queued task at its current version.")]
     Claim(Ticket),
+    #[tool("Post progress, ask a yes/no question, hand off or submit work for review.")]
     Report(Report),
     Yes(Question),
     No(Question),

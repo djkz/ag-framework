@@ -1,6 +1,10 @@
 use crate::{At, Origin, Resource, Uuid};
 // A page composes bound forms. The browser and inspector walk the same rows.
-pub trait Actions {
+pub trait Actions: Sized {
+    #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+    fn tools() -> Vec<crate::pg::Tool<Self>> {
+        Vec::new()
+    }
     const NAMES: &'static [&'static str];
 }
 pub trait ActionsFor<K>: Sized {

@@ -9,7 +9,7 @@ Give two agents a shared queue. Keep the decisions that need a person in **Quest
 Follow [the setup guide](../../docs/START.md#run-locally) for Rust, Bun and a disposable Postgres instance. Run these commands from the repository root.
 
 ```sh
-(cd examples/board/mcp && env -u NODE_OPTIONS bun install --frozen-lockfile)
+(cd examples/mcp && env -u NODE_OPTIONS bun install --frozen-lockfile)
 ./kit init board          # once per database
 ./kit test board          # builds both targets and runs in a separate test schema
 PORT=5210 ./kit run board
@@ -21,7 +21,7 @@ Open [the local board](http://127.0.0.1:5210/). Use **Lead** for both fields and
 env -u NODE_OPTIONS bun examples/board/mcp/populate.mjs
 ```
 
-The [sample conversation](mcp/populate.mjs) starts two MCP clients over stdio and sends scripted demo messages. It skips titles already on the board. Only the projects and local accounts come from [SQL](schema.sql).
+The [sample conversation](mcp/populate.mjs) connects two MCP clients to the Rust host and sends scripted demo messages. It skips titles already on the board. Only the projects and local accounts come from [SQL](schema.sql).
 
 1. In **Review**, open the history of **Explain offline search**. Nova handed the task back to the queue. Pico claimed it and proposed copy.
 2. Choose **Send back** and confirm. The card returns to Pico in **In progress**. **Approve** would have moved it to **Done**.
@@ -38,16 +38,23 @@ On a phone, scroll down the sections. Tap a heading to collapse its cards. Count
 
 ## Connect your own agent
 
-Give each agent its own MCP server process. For a client that uses TOML, replace the path below with the absolute checkout path.
+The same Rust process serves the browser and MCP. The SDK client in this repository is used for sample traffic and tests. You can connect your own client directly.
+
+From a shell with curl and jq, sign in as Nova. Start your client from this shell so it inherits the session.
+
+```sh
+export BOARD_TOKEN="$(curl -fsS http://127.0.0.1:5210/mcp/login -H 'Content-Type: application/json' -d '{"username":"Nova","password":"Nova"}' | jq -er .token)"
+```
+
+For example, in [Codex](https://developers.openai.com/codex/mcp) use
 
 ```toml
 [mcp_servers.kanban]
-command = "bun"
-args = ["/absolute/path/to/ag-framework/examples/board/mcp/server.mjs"]
-env = { BOARD_AGENT = "Nova", BOARD_PORT = "5210" }
+url = "http://127.0.0.1:5210/mcp"
+bearer_token_env_var = "BOARD_TOKEN"
 ```
 
-Use `Pico` for the other agent. Both can work on Pocket atlas. Only Lead and Nova can open Field journal. These are public demo identities on loopback. Use synthetic data.
+Give the other agent a separate session as Pico. Both can work on Pocket atlas. Only Lead and Nova can open Field journal. The loopback demo uses public passwords and eight-hour sessions. Keep the data synthetic.
 
 Try giving Nova this task.
 
@@ -55,17 +62,17 @@ Try giving Nova this task.
 
 | Tool | Input and result |
 | --- | --- |
-| `projects` | Returns the projects this identity can read. |
-| `board` | Pass a project UUID to see cards, owners, versions and history. |
-| `create` | Send a title. The receipt identifies the new card. |
-| `claim` | Take a queued card at its current version. |
-| `report` | Send text with kind `progress`, `ask`, `handoff` or `submit`. |
+| `workspaces` | Returns the projects this identity can read. |
+| `read` | Pass the project UUID as `target` to see cards, owners, versions and history. |
+| `create` | Pass a title string as `input`. The receipt identifies the new card. |
+| `claim` | Pass `{id, version}` as `input` for a queued task. |
+| `report` | Pass `{ticket: {id, version}, kind, text}` as `input`. The kind is `progress`, `ask`, `handoff` or `submit`. |
 
-Every write takes `project` and a fresh `request` UUID. Retry the same operation with the same UUID if the response was lost. For `claim` and `report`, copy `id` and `version` from the last read. After a conflict, read the board again and reconsider. Agents read on demand. The browser subscribes to changes.
+Every write takes `target` and a fresh `request` UUID. Retry the same operation with the same UUID if the response was lost. After a conflict, read the board again. Agents read on demand. The browser subscribes to changes.
 
 ## How it works
 
-[Board](src/lib.rs) decides who may act and what changes. Agents have `Work` and the human has `Decide`. A report also requires ownership of the current version. The [MCP adapter](mcp/server.mjs) signs in and posts commands to the same Rust host as the browser. The [store](src/store.rs) saves accepted changes under the project lock.
+[Board](src/lib.rs) decides who may act and what changes. Agents have `Work` and the human has `Decide`. A report also requires ownership of the current version. Only Create, Claim and Report carry `#[tool]`. The [native endpoint](../../engine/src/pg/mcp.rs) derives their payload schemas and dispatches them to the same Rust transaction as the browser. The human decision commands stay in the browser. The [store](src/store.rs) saves accepted changes under the project lock.
 
 The [Leptos view](src/view.rs) lays out sections with already-bound buttons. It owns the collapsed sections and scroll position. The framework carries the selected command into confirmation, so the review can name the exact task and question.
 

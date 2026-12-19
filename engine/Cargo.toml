@@ -4,6 +4,8 @@ name = "c1"
 version = "0.1.0"
 edition = "2024"
 publish = false
+[features]
+mcp = ["dep:rmcp", "dep:schemars"]
 [dependencies]
 c1-derive={path="derive"}
 serde.workspace=true
@@ -15,6 +17,8 @@ tokio-postgres.workspace=true
 tokio={version="1", features=["rt-multi-thread","macros","net","sync","time"]}
 axum="0.8"
 argon2 = "0.5"
+rmcp = { version = "3.16", default-features = false, features = ["transport-streamable-http-server"], optional = true }
+schemars = { version = "1", features = ["uuid1"], optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.130"
 leptos = { version="0.8", features=["csr"] }

@@ -8,12 +8,12 @@ import {
 	verifyControls,
 } from "./lab.mjs";
 import { populate } from "../examples/board/mcp/populate.mjs";
-import { attach } from "../examples/board/mcp/client.mjs";
+import { attach } from "../examples/mcp/client.mjs";
 import { execFileSync } from "node:child_process";
 
-function inspect(model, command) {
+function inspect(model, command, ...flags) {
 	return JSON.parse(
-		execFileSync("target/debug/board", ["--oracle"], {
+		execFileSync("target/debug/board", ["--oracle", ...flags], {
 			input: JSON.stringify([model, command]),
 		}),
 	);
@@ -27,19 +27,26 @@ await run(
 			assert.equal(new URL(login.url).pathname, "/");
 			assert.equal(login.status, 200);
 			const lead = await open("Lead", "Pocket atlas", 1280);
+			const noAgent = await lead.request.post(base + "/mcp", { data: {} });
+			assert.equal(noAgent.status(), 401);
 			const nova = await attach("Nova", base);
 			const pico = await attach("Pico", base);
 			try {
 				const project = lead.target;
-				const projects = await pico.call("projects");
+				const { workspaces: projects } = await pico.call("workspaces");
+				const tools = await pico.tools();
+				assert.deepEqual(
+					tools.map((t) => t.name),
+					["workspaces", "read", "create", "claim", "report"],
+				);
+				const plan = JSON.parse(execFileSync("target/debug/board", ["--plan"]));
+				assert.deepEqual(tools, plan.mcp);
 				assert.deepEqual(projects, [{ id: project, title: "Pocket atlas" }]);
-				const privateProject = (await nova.call("projects")).find(
+				const privateProject = (await nova.call("workspaces")).workspaces.find(
 					(p) => p.title === "Field journal",
 				);
-				await assert.rejects(
-					pico.call("board", { project: privateProject.id }),
-				);
-				const read = (agent) => agent.call("board", { project });
+				await assert.rejects(pico.call("read", { target: privateProject.id }));
+				const read = (agent) => agent.call("read", { target: project });
 				const initial = await populate(nova, pico);
 				assert.equal(initial.length, 8);
 				assert.deepEqual(await populate(nova, pico), initial);
@@ -73,7 +80,11 @@ await run(
 				await queue.locator(":scope > summary").click();
 				await expect(queue).not.toHaveAttribute("open");
 				const title = "Check offline labels";
-				const input = { project, title, request: crypto.randomUUID() };
+				const input = {
+					target: project,
+					input: title,
+					request: crypto.randomUUID(),
+				};
 				const created = await nova.call("create", input);
 				assert.equal(created.status, "committed");
 				assert.deepEqual(await nova.call("create", input), created);
@@ -83,8 +94,8 @@ await run(
 				const ticket = { id, version: 1 };
 				const claim = (agent) =>
 					agent.call("claim", {
-						project,
-						...ticket,
+						target: project,
+						input: ticket,
 						request: crypto.randomUUID(),
 					});
 				const [first, second] = await together(
@@ -102,13 +113,22 @@ await run(
 				};
 				const report = (agent, change) =>
 					agent.call("report", {
-						project,
-						...change.ticket,
-						text: change.text,
-						kind: change.kind,
+						target: project,
+						input: change,
 						request: crypto.randomUUID(),
 					});
-				const probe = inspect(await read(nova), { report: message });
+				const args = {
+					target: project,
+					input: message,
+					request: crypto.randomUUID(),
+				};
+				const probe = inspect(
+					await read(nova),
+					{ name: "report", arguments: args },
+					"--tool",
+				);
+				assert.deepEqual(probe.command, { report: message });
+				assert.equal(probe.tool.request, args.request);
 				assert.equal(probe.offer.presentation, "enabled");
 				assert.deepEqual(probe.rows, []);
 				assert.equal(
@@ -116,7 +136,7 @@ await run(
 					"not_owner",
 				);
 				assert.equal((await report(pico, message)).reason, "not_owner");
-				assert.equal((await report(nova, message)).status, "committed");
+				assert.equal((await nova.call("report", args)).status, "committed");
 				const card = lead.getByRole("article").filter({ hasText: title });
 				await expect(card).toContainText(message.text);
 				await expect(queue).not.toHaveAttribute("open");
@@ -144,9 +164,8 @@ await run(
 					"Handoff · " + handoff.text,
 				);
 				await pico.call("claim", {
-					project,
-					id,
-					version: 5,
+					target: project,
+					input: { id, version: 5 },
 					request: crypto.randomUUID(),
 				});
 				const submit = {
@@ -161,6 +180,13 @@ await run(
 					inspect(await read(pico), { approve: { id, version: 7 } }).offer
 						.presentation,
 					"hidden",
+				);
+				await assert.rejects(
+					pico.call("approve", {
+						target: project,
+						request: crypto.randomUUID(),
+						input: { id, version: 7 },
+					}),
 				);
 				await expect(queue).not.toHaveAttribute("open");
 				await queue.locator(":scope > summary").click();

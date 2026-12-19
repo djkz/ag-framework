@@ -24,16 +24,20 @@ Follow the [toolchain and database setup](START.md#run-locally) in the framework
 ```sh
 export PATH="$PWD/.lab/wasm/bin:$PATH"
 ./kit new ../my-desk
-cp checks/drill.mjs checks/drill-change.mjs checks/resident.mjs ../my-desk/checks/
+cp checks/drill.mjs checks/drill-change.mjs checks/resident.mjs checks/agent.mjs ../my-desk/checks/
+mkdir -p ../my-desk/examples/mcp
+cp examples/mcp/{client.mjs,package.json,bun.lock} ../my-desk/examples/mcp/
+mkdir -p ../my-desk/drill/src
+cp drill/Cargo.toml ../my-desk/drill/
 cd ../my-desk
 env -u NODE_OPTIONS bun install --frozen-lockfile
-mkdir -p drill/src
-sed 's/name="starter"/name="drill"/' starter/Cargo.toml > drill/Cargo.toml
 sed 's/^members = .*/members = ["engine","starter","drill"]/' Cargo.toml > Cargo.next
 mv Cargo.next Cargo.toml
 ```
 
 You can also read along in the [finished package](../drill). The links point to that copy. File paths in the instructions are relative to your new project.
+
+The manifest enables the native MCP transport. The `#[tool]` descriptions below expose each command. The Rust payload supplies the input schema. [Agent access](START.md#expose-commands-over-mcp) still depends on what the caller may do at that desk.
 
 ## 1. Define the business in [model.rs](../drill/src/model.rs)
 
@@ -61,8 +65,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct InventoryId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct ReservationId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CustomerId(pub Uuid);
@@ -135,8 +141,11 @@ pub struct Desk {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
 pub enum Command {
+    #[tool("Reserve one unit by inventory ID.")]
     Reserve(InventoryId),
+    #[tool("Release a reservation as staff.")]
     Release(ReservationId),
+    #[tool("Cancel your own reservation.")]
     Cancel(ReservationId),
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -844,6 +853,7 @@ Which tables feed that count? Run `KIT_SCHEMA=desk_tutorial ./kit oracle drill -
 The catalog cannot tell us whether the count includes the correct rows. Stop the server and run the two checks you copied into **my-desk**. They build your application and create separate Postgres fixtures. Your interactive reservations stay intact.
 
 ```sh
+(cd examples/mcp && bun install --frozen-lockfile)
 ./kit test drill
 ./kit change drill
 ```

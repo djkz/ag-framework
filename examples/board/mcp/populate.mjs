@@ -1,17 +1,18 @@
 // Run against a local demo. Every motion uses a real stdio tool call.
 // Existing tasks are left alone, including any decisions made in the browser.
-import { attach } from "./client.mjs";
+import { attach } from "../../mcp/client.mjs";
 
 export async function populate(nova, pico) {
-	const projects = await nova.call("projects");
+	const { workspaces: projects } = await nova.call("workspaces");
 	const { id: project } = projects.find((p) => p.title === "Pocket atlas");
-	const read = async (agent) => (await agent.call("board", { project })).cards;
+	const read = async (agent) =>
+		(await agent.call("read", { target: project })).cards;
 	const existing = new Set((await read(nova)).map((c) => c.title));
 	async function move(agent, tool, args) {
 		const result = await agent.call(tool, {
-			project,
+			target: project,
 			request: crypto.randomUUID(),
-			...args,
+			input: args,
 		});
 		if (result.status !== "committed") throw Error(tool + ": " + result.reason);
 		return result.receipt;
@@ -19,11 +20,11 @@ export async function populate(nova, pico) {
 
 	async function task(creator, title, ...steps) {
 		if (existing.has(title)) return;
-		const id = await move(creator, "create", { title });
+		const id = await move(creator, "create", title);
 		for (const [agent, kind, text] of steps) {
 			const { version } = (await read(agent)).find((c) => c.id === id);
 			if (kind === "claim") await move(agent, "claim", { id, version });
-			else await move(agent, "report", { id, version, kind, text });
+			else await move(agent, "report", { ticket: { id, version }, kind, text });
 		}
 	}
 

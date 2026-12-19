@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct InventoryId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct ReservationId(pub Uuid);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CustomerId(pub Uuid);
@@ -78,8 +80,11 @@ pub struct Desk {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
 pub enum Command {
+    #[tool("Reserve one unit by inventory ID.")]
     Reserve(InventoryId),
+    #[tool("Release a reservation as staff.")]
     Release(ReservationId),
+    #[tool("Cancel your own reservation.")]
     Cancel(ReservationId),
 }
 #[derive(Clone, Serialize, Deserialize)]

@@ -1,9 +1,0 @@
-{
-	"name": "board-mcp",
-	"private": true,
-	"type": "module",
-	"dependencies": {
-		"@modelcontextprotocol/sdk": "1.32.2",
-		"zod": "4.3.6"
-	}
-}

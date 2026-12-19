@@ -65,7 +65,7 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Actions)]
+#[proc_macro_derive(Actions, attributes(tool))]
 pub fn actions(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
     let name = input.ident;
@@ -76,7 +76,21 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
     };
     let mut groups: Vec<(Type, Vec<syn::Ident>)> = vec![];
     let mut names = Vec::new();
+    let mut tools = Vec::new();
     for v in data.variants {
+        for attr in v.attrs.iter().filter(|a| a.path().is_ident("tool")) {
+            let description = match attr.parse_args::<syn::LitStr>() {
+                Ok(d) => d,
+                Err(e) => return e.into_compile_error().into(),
+            };
+            let variant = &v.ident;
+            let tool = heck::AsSnakeCase(variant.to_string()).to_string();
+            tools.push(if matches!(v.fields, Fields::Unit) {
+                quote! { ::c1::pg::Tool::unit(#tool, #description, Self::#variant) }
+            } else {
+                quote! { ::c1::pg::Tool::new(#tool, #description, Self::#variant) }
+            });
+        }
         names.push(v.ident.clone());
         let ty = match v.fields {
             Fields::Unit => continue,
@@ -93,6 +107,14 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
             groups.push((ty, vec![v.ident]))
         }
     }
+    let exposed = (!tools.is_empty()).then(|| {
+        quote! {
+            #[cfg(not(target_arch="wasm32"))]
+            fn tools() -> Vec<::c1::pg::Tool<Self>> {
+                vec![#(#tools),*]
+            }
+        }
+    });
     let bindings = groups.into_iter().map(|(ty, commands)| {
         quote! {
             impl ::c1::ActionsFor<#ty> for #name {
@@ -102,6 +124,7 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
     });
     quote! {
         impl ::c1::Actions for #name {
+            #exposed
             const NAMES: &'static [&'static str]=&[#(stringify!(#names)),*];
         }
         #(#bindings)*
