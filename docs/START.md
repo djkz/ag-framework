@@ -61,6 +61,40 @@ The package name, the Resource NAME and the folder agree. Keep one resource per 
 
 Keep small models in one file. When splitting one, declare each shared module with Rust `mod`. The kit compares `src/model.rs`, `src/model/*.rs` and `src/model/*/mod.rs` with Cargo's compiled inputs. `./kit oracle starter` checks the native build. `./kit build starter` checks both targets. Put platform-specific helpers below a shared module or outside these roots. Files never grant access.
 
+## Optional inputs
+
+The starter has no dependency on `lib/fields`. From the project root, choose `date`, `usd` or both.
+
+```sh
+cargo add -p starter --path lib/fields --features date,usd
+```
+
+Use the controls in a Leptos view. Keep the draft signals outside a live redraw if edits should survive it.
+
+```rust
+use c1_fields::{CalendarDay, DateField, Usd, UsdField};
+use leptos::prelude::*;
+
+let day = RwSignal::new(String::new());
+let price = RwSignal::new(String::new());
+view! {
+    <label for="day">"Date"</label>
+    <DateField id="day" draft=day/>
+    <label for="price">"Price (USD)"</label>
+    <UsdField id="price" draft=price/>
+    <output>{move || day.get().parse::<CalendarDay>().ok()
+        .map(|v| v.date().to_string())}</output>
+    <output>{move || price.get().parse::<Usd>().ok().map(|v| v.cents())}</output>
+}
+```
+
+| Feature | Browser | Shared Rust value |
+| --- | --- | --- |
+| `date` | `DateField` groups digits as `MM/DD/YYYY` | `CalendarDay` parses a real calendar day without a time zone |
+| `usd` | `UsdField` groups thousands and fills cents on blur | `Usd` parses nonnegative amounts into exact `i64` cents |
+
+Both fields refuse extra digits in a full segment and reject an oversized paste as a whole. An impossible date or ambiguous amount like `1,23` stays editable. Parse the draft again when admitting a command. The app owns its labels, validation messages and business rules. The controls never submit a command.
+
 ## Scope
 
 The login form runs only in local demo mode. Passwords here are public fixtures. The host checks the Argon2id hash and issues an eight-hour session. Each login has a separate private cookie and a public session ID for matching replies. Signing out ends the current session.

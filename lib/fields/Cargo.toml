@@ -1,0 +1,18 @@
+[package]
+name = "c1-fields"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+date = ["dep:chrono", "dep:leptos", "dep:wasm-bindgen", "dep:web-sys"]
+usd = ["dep:leptos", "dep:wasm-bindgen", "dep:web-sys"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+leptos = { version = "0.8", features = ["csr"], optional = true }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+web-sys = { version = "0.3", features = ["HtmlInputElement", "InputEvent"], optional = true }

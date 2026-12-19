@@ -54,7 +54,7 @@ view! { <article><h1>{page.title}</h1>{page.form}</article> }
 cd ../my-app
 ```
 
-Follow the generated README for the toolchain and database setup. The export contains the engine, starter and its checks. The included host runs on loopback with public demo credentials. Use synthetic data.
+Follow the generated README for the toolchain and database setup. The export includes the engine, starter, checks and [optional date and USD inputs](docs/START.md#optional-inputs). The included host runs on loopback with public demo credentials. Use synthetic data.
 
 ## Examples
 

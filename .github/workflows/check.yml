@@ -39,6 +39,12 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Optional inputs
+        run: |
+          cargo test --locked -p c1-fields --all-features
+          for field in date usd date,usd; do
+            cargo clippy --locked -p c1-fields --target wasm32-unknown-unknown --features "$field" -- -D warnings
+          done
       - name: Starter, reservation and Kanban journeys
         run: |
           ./kit test starter
@@ -51,6 +57,8 @@ jobs:
           ./kit new "$RUNNER_TEMP/my-app"
           cd "$RUNNER_TEMP/my-app"
           test -s LICENSE
+          test -s lib/fields/Cargo.toml
+          mv lib "$RUNNER_TEMP/optional-lib"
           test ! -e examples
           cargo check --locked --workspace
           cargo check --locked --workspace --lib --target wasm32-unknown-unknown
