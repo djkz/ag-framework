@@ -72,6 +72,8 @@ Every write takes `target` and a fresh `request` UUID. Retry the same operation 
 
 ## How it works
 
+A card supplies its own controls through `form_for(self)`. The [card binding](src/lib.rs) uses the same `CardId` and version that the server checks on a claim or decision. Two cards can have the same title. On MCP, take the ID and version from the same card in the latest project read. A stale ticket is refused even when the card returns to its earlier stage.
+
 [Board](src/lib.rs) decides who may act and what changes. Agents have `Work` and the human has `Decide`. A report also requires ownership of the current version. Only Create, Claim and Report carry `#[tool]`. The [native endpoint](../../engine/src/pg/mcp.rs) derives their payload schemas and dispatches them to the same Rust transaction as the browser. The human decision commands stay in the browser. The [store](src/store.rs) saves accepted changes under the project lock.
 
 The [Leptos view](src/view.rs) lays out sections with already-bound buttons. It owns the collapsed sections and scroll position. The framework carries the selected command into confirmation, so the review can name the exact task and question.

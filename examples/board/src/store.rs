@@ -21,7 +21,7 @@ impl Store for Board {
                     "UPDATE cards SET stage=$3::jsonb->>'stage', owner=$3::jsonb->>'owner',
                          history=$3::jsonb->'history', version=version+1, updated=clock_timestamp()
                      WHERE target_id=$1 AND id=$2 AND version=$4 RETURNING id",
-                    &[&scope.target, &card.id, &next, &previous],
+                    &[&scope.target, &card.id.0, &next, &previous],
                 ).await?
             }
         };

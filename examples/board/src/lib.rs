@@ -1,5 +1,5 @@
 //! Each target is one project. The same transition runs for browser and MCP.
-use c1::{Permissions, Policy, Resource, Rows, Screen};
+use c1::{ActionsFor, Permissions, Policy, Resource, Rows, Screen};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -37,9 +37,14 @@ struct Entry {
     text: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct CardId(Uuid);
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Card {
-    id: Uuid,
+    id: CardId,
     version: i32,
     title: String,
     stage: Stage,
@@ -53,7 +58,7 @@ pub struct Card {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct Ticket {
-    id: Uuid,
+    id: CardId,
     version: i32,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,15 +116,47 @@ fn text(input: &str, limit: usize) -> Result<String, Refusal> {
     }
     Ok(value.to_owned())
 }
-impl Board {
-    fn current(&self, ticket: Ticket, stage: Stage) -> Result<Card, Refusal> {
-        self.cards
-            .get(ticket.id)
-            .filter(|c| c.stage == stage && c.version == ticket.version)
-            .cloned()
-            .ok_or(Refusal::Changed)
+
+// These decisions are fully specified by a card and its current revision.
+// Report is separate because the caller supplies the update and its text.
+impl ActionsFor<&Card> for Action {
+    fn bind(card: &Card) -> Vec<Self> {
+        let ticket = Ticket {
+            id: card.id,
+            version: card.version,
+        };
+        match card.stage {
+            Stage::Queue => Self::bind(ticket),
+            Stage::Question => Self::bind(Question(ticket)),
+            Stage::Review => Self::bind(Review(ticket)),
+            Stage::Working | Stage::Done => vec![],
+        }
     }
 }
+
+impl Board {
+    fn current(&self, action: &Action) -> Result<&Card, Refusal> {
+        use Action::*;
+        let ticket = match action {
+            Create(_) => return Err(Refusal::Changed),
+            Claim(t) => *t,
+            Report(r) => r.ticket,
+            Yes(q) | No(q) => q.0,
+            Approve(r) | Return(r) => r.0,
+        };
+        let card = self
+            .cards
+            .get(ticket.id)
+            .filter(|card| card.version == ticket.version)
+            .ok_or(Refusal::Changed)?;
+        let applicable = match action {
+            Report(_) => card.stage == Stage::Working,
+            _ => Action::bind(card).contains(action),
+        };
+        applicable.then_some(card).ok_or(Refusal::Changed)
+    }
+}
+
 impl Resource for Board {
     const NAME: &'static str = "board";
     type Atom = Atom;
@@ -140,15 +177,16 @@ impl Resource for Board {
     fn transition(&self, action: &Action) -> Result<Change, Refusal> {
         use Action::*;
         use Stage::*;
+        let current = || self.current(action).cloned();
         let (mut card, next, note) = match action {
             Create(title) => return Ok(Change::New(text(title, 120)?)),
-            Claim(t) => {
-                let mut card = self.current(*t, Queue)?;
+            Claim(_) => {
+                let mut card = current()?;
                 card.owner = Some(self.actor.clone());
                 (card, Working, "Claimed".to_owned())
             }
             Report(update) => {
-                let mut card = self.current(update.ticket, Working)?;
+                let mut card = current()?;
                 if card.owner.as_ref() != Some(&self.actor) {
                     return Err(Refusal::NotOwner);
                 }
@@ -163,14 +201,10 @@ impl Resource for Board {
                     Update::Submit => (card, Review, note),
                 }
             }
-            Yes(q) => (self.current(q.0, Question)?, Working, "Yes".into()),
-            No(q) => (self.current(q.0, Question)?, Working, "No".into()),
-            Approve(r) => (self.current(r.0, Review)?, Done, "Approved".into()),
-            Return(r) => (
-                self.current(r.0, Review)?,
-                Working,
-                "Changes requested".into(),
-            ),
+            Yes(_) => (current()?, Working, "Yes".into()),
+            No(_) => (current()?, Working, "No".into()),
+            Approve(_) => (current()?, Done, "Approved".into()),
+            Return(_) => (current()?, Working, "Changes requested".into()),
         };
         card.stage = next;
         card.version = card.version.checked_add(1).ok_or(Refusal::Changed)?;
@@ -179,6 +213,22 @@ impl Resource for Board {
             text: note,
         });
         Ok(Change::Replace(card))
+    }
+}
+
+impl Card {
+    fn row(&self) -> c1::Row<c1::Form<Action>> {
+        let mut row = c1::Row::record(&self.title, c1::form_for(self));
+        row.intro = self.owner.clone();
+        for (index, entry) in self.history.iter().rev().enumerate() {
+            let note = if index == 0 && self.owner.as_ref() == Some(&entry.author) {
+                entry.text.clone()
+            } else {
+                format!("{} · {}", entry.author, entry.text)
+            };
+            row = row.detail(note);
+        }
+        row
     }
 }
 
@@ -194,43 +244,18 @@ impl Screen for Board {
             (Stage::Review, "Review"),
             (Stage::Done, "Done"),
         ] {
-            let rows = self.cards.iter().filter(|c| c.stage == stage).map(|card| {
-                let t = Ticket {
-                    id: card.id,
-                    version: card.version,
-                };
-                let controls = match stage {
-                    Stage::Queue => c1::Form::single(Action::Claim(t)),
-                    Stage::Question => c1::form_for(Question(t)),
-                    Stage::Review => c1::form_for(Review(t)),
-                    Stage::Working | Stage::Done => c1::Form::empty(),
-                };
-                let mut row = c1::Row::record(&card.title, controls);
-                row.intro = card.owner.clone();
-                for (index, entry) in card.history.iter().rev().enumerate() {
-                    let note = if index == 0 && card.owner.as_ref() == Some(&entry.author) {
-                        entry.text.clone()
-                    } else {
-                        format!("{} · {}", entry.author, entry.text)
-                    };
-                    row = row.detail(note);
-                }
-                row
-            });
+            let rows = self
+                .cards
+                .iter()
+                .filter(|c| c.stage == stage)
+                .map(Card::row);
             page = page.section(c1::Section::new(name, rows));
         }
         page
     }
     fn context(&self, action: &Action) -> String {
-        use Action::*;
-        let ticket = match action {
-            Yes(q) | No(q) => q.0,
-            Approve(r) | Return(r) => r.0,
-            Claim(t) => *t,
-            _ => return self.title.clone(),
-        };
-        self.cards
-            .get(ticket.id)
+        self.current(action)
+            .ok()
             .map(|c| {
                 let last = c.history.last().map_or("", |e| e.text.as_str());
                 format!("{} · {} · {}", self.title, c.title, last)

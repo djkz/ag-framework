@@ -22,6 +22,48 @@ function inspect(model, command, ...flags) {
 await run(
 	"board",
 	[
+		async function sameTitle({ open, base }) {
+			const page = await open("Nova", "Pocket atlas");
+			const agent = await attach("Nova", base);
+			try {
+				const target = page.target;
+				for (let i = 0; i < 2; i++) {
+					await agent.call("create", { target, request: crypto.randomUUID(), input: "Twin" });
+				}
+				const cards = async () => (await agent.call("read", { target })).cards;
+				const rows = page.getByRole("article").filter({ hasText: "Twin" });
+				await expect(rows).toHaveCount(2);
+				const [first, second] = await cards();
+				const ticket = { id: second.id, version: second.version };
+				const controls = await verifyControls(page);
+				assert.deepEqual(controls[1].command, { claim: ticket });
+				const claim = { target, request: crypto.randomUUID(), input: ticket };
+				const tool = inspect(await agent.call("read", { target }), {
+					name: "claim", arguments: claim,
+				}, "--tool");
+				assert.deepEqual(tool.command, controls[1].command);
+				await click(rows.nth(1), "Claim");
+				await click(page, "Confirm");
+				await expect
+					.poll(async () => (await cards()).find((c) => c.id === second.id)?.version)
+					.toBe(ticket.version + 1);
+				assert.deepEqual((await cards()).find((c) => c.id === first.id), first);
+				const handoff = await agent.call("report", {
+					target,
+					request: crypto.randomUUID(),
+					input: {
+						ticket: { id: ticket.id, version: ticket.version + 1 },
+						kind: "handoff",
+						text: "Back in the queue",
+					},
+				});
+				assert.equal(handoff.status, "committed");
+				// Same card, same stage, different revision.
+				assert.equal((await agent.call("claim", claim)).reason, "changed");
+			} finally {
+				await agent.close();
+			}
+		},
 		async function kanban({ open, base, sql, together }) {
 			const login = await fetch(base + "/login");
 			assert.equal(new URL(login.url).pathname, "/");
