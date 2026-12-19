@@ -7,10 +7,12 @@ if [[ ${1:-} == new ]]; then
   mkdir "$out"
   cp -R "$base"/{.gitignore,.gitattributes,LICENSE,Cargo.lock,engine,starter,kit,bun.lock,package.json} "$out/"
   mkdir "$out/checks" "$out/docs"
-  if [[ -d "$base/lib/fields" ]]; then
-    mkdir -p "$out/lib/fields"
-    cp -R "$base"/lib/fields/{Cargo.toml,src} "$out/lib/fields/"
-  fi
+  for lib in fields connect; do
+    if [[ -d "$base/lib/$lib" ]]; then
+      mkdir -p "$out/lib/$lib"
+      cp -R "$base/lib/$lib"/{Cargo.toml,src} "$out/lib/$lib/"
+    fi
+  done
   cp "$base"/checks/{lab,starter}.mjs "$out/checks/"
   cp "$base/docs/START.md" "$out/docs/"
   cp "$base/docs/START.md" "$out/README.md"

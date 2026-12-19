@@ -296,3 +296,31 @@ impl Parse for Count {
         })
     }
 }
+
+#[proc_macro_derive(Finite)]
+pub fn finite(tokens: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(tokens as DeriveInput);
+    let name = input.ident;
+    let Data::Enum(data) = input.data else {
+        return syn::Error::new_spanned(name, "Finite expects an enum")
+            .to_compile_error()
+            .into();
+    };
+    let (params, args, bounds) = input.generics.split_for_impl();
+    let mut variants = vec![];
+    for v in data.variants {
+        if !matches!(v.fields, Fields::Unit) {
+            return syn::Error::new_spanned(v, "Keep payloads outside the finite phase")
+                .to_compile_error()
+                .into();
+        }
+        variants.push(v.ident);
+    }
+    quote! {
+        impl #params ::c1::fsm::Finite for #name #args #bounds {
+            const ALL: &'static [Self]=&[#(Self::#variants),*];
+            fn name(self)->&'static str {match self{#(Self::#variants=>stringify!(#variants)),*}}
+        }
+    }
+    .into()
+}

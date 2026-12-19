@@ -45,6 +45,10 @@ jobs:
           for field in date usd date,usd; do
             cargo clippy --locked -p c1-fields --target wasm32-unknown-unknown --features "$field" -- -D warnings
           done
+      - name: Weather providers and read lifecycle
+        run: |
+          ./kit test weather
+          ./kit oracle weather
       - name: Starter, reservation and Kanban journeys
         run: |
           ./kit test starter
@@ -58,6 +62,7 @@ jobs:
           cd "$RUNNER_TEMP/my-app"
           test -s LICENSE
           test -s lib/fields/Cargo.toml
+          test -s lib/connect/Cargo.toml
           mv lib "$RUNNER_TEMP/optional-lib"
           test ! -e examples
           cargo check --locked --workspace

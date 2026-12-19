@@ -65,3 +65,4 @@ Start with the smallest example that has your command’s inputs.
 | The next step on one task | [Starter](starter/src/lib.rs) chooses Complete or Reopen in `Task::next`. |
 | A row ID | [The Last Unit](examples/drill/README.md#change-a-reservation-rule) binds Reserve to inventory and Cancel to a reservation. |
 | A particular version of a record | [Kanban for agents](examples/board/README.md#change-a-review-decision) binds decisions to the card under review. |
+| A replaceable external read | [Weather](examples/weather/README.md) switches between Rust and TypeScript providers under one WebGL sky. No database required. |

@@ -238,3 +238,22 @@ Pass only the model object to inspect all candidate controls. An editor sees an 
 After `./kit init starter`, run `./kit oracle starter --db`. Look for `read_task` → `tasks` → `id`. This read-only check follows Postgres view dependencies, checks enabled change and truncate triggers and prepares the compiled projection. A `wake` of `*` means every workspace in the schema. A `gap` identifies missing coverage and exits with status 1. Inspect the named table and rerun `./kit watch starter` after schema changes. Connection or query errors exit with status 2.
 
 `./kit test starter` checks the catalog in a disposable schema. It also compares the visible controls’ accessible names and availability against the mounted page. Keep independent expectations about who may act and what gets saved. A missing business rule can fool both the page and the inspector.
+
+## Optional external reads
+
+Add `c1-connect = { path = "../lib/connect" }` to the starter's dependencies. Run `cargo check -p starter` to refresh the lockfile. You can remove the unused library directory in projects without external reads.
+
+Use one `Read` per independent display. Include every input that changes whose answer belongs there in the key. Clear the read when its owner leaves.
+
+```rust
+use c1_connect::{Phase, Read};
+
+let mut read = Read::default();
+let first = read.begin("Seattle");
+let second = read.begin("London");
+read.finish(second, Some(12));
+read.finish(first, Some(22));
+assert_eq!((read.phase(), read.value()), (Phase::Current, Some(&12)));
+```
+
+A same-key refresh retains the previous value. Finish with `None` on failure to mark it stale. A new key starts empty. Use `c1_connect::oracle()` in a native check to verify the phase laws. On the server, `c1_connect::bun` can call a trusted TypeScript script with a JSON input, typed result and deadline. It requires Bun at runtime. Keep state-changing operations on the command and receipt path.

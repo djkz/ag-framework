@@ -1,20 +1,20 @@
 // Exercise a real policy edit in a private copy. Never modify the running project.
-import { cpSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { assert, expect, run, read, button, send, request } from "./lab.mjs";
 const root = process.cwd();
 const dir = root + "/.lab/change";
 mkdirSync(dir, { recursive: true });
+// Keep the lockfile's workspace intact as optional libraries and examples grow.
+const { workspace } = Bun.TOML.parse(readFileSync("Cargo.toml", "utf8"));
+const packages = workspace.members.filter((path) => path !== "engine" && path !== "examples/drill");
 for (const path of [
 	"Cargo.toml",
 	"Cargo.lock",
 	"kit",
 	"engine",
-	"starter",
 	"examples/drill",
-	...(existsSync("examples/board/Cargo.toml")
-		? ["examples/board/Cargo.toml", "examples/board/src"]
-		: []),
+	...packages.flatMap((path) => [path + "/Cargo.toml", path + "/src"]),
 ]) {
 	cpSync(path, dir + "/" + path, { recursive: true });
 }

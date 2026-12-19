@@ -1,5 +1,7 @@
 //! A command has one admission function. The browser gets an offer, only
 //! the controller can turn that offer into permission to touch the store.
+extern crate self as c1;
+pub mod fsm;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 

@@ -1,0 +1,25 @@
+[package]
+name = "weather"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib","rlib"]
+
+[dependencies]
+c1-connect = { path = "../../lib/connect" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread","macros","net"] }
+axum = "0.8"
+ureq = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+gloo-net = "0.6"
+web-sys = {version="0.3",features=["HtmlCanvasElement","WebGl2RenderingContext","WebGlProgram","WebGlShader","WebGlUniformLocation","Window","MediaQueryList","Performance","Document","HtmlSelectElement","RequestCache"]}
