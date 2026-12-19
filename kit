@@ -53,6 +53,6 @@ case "${1:-}" in
   env -u NODE_OPTIONS bun "checks/$app.mjs" ;;
  change) test -f "checks/$app-change.mjs" || { echo "No change exercise for $app"; exit 2; }
   env -u NODE_OPTIONS bun "checks/$app-change.mjs" ;;
- reminders) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 -f "$app/reminders.sql" ;;
+ reminders) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 -f "$src/reminders.sql" ;;
  *) echo 'Use ./kit new <folder> or ./kit build|init|watch|run|test|plan|observe|oracle|change|reminders [app]'; exit 2 ;;
 esac

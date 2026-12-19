@@ -1,6 +1,8 @@
 # A Rust app with a shared decision
 
-The starter is a task. Editor can complete and reopen it. Viewer can read it. Both see the same task. The browser receives a projection and runs the same decision the server will recheck inside a Postgres transaction.
+Build one Rust crate for the browser and the server. The browser keeps an authorized model in memory and evaluates actions locally. The server checks the current grants and model again inside a Postgres transaction. A live stream updates the open views.
+
+Start with a single task. Editor can complete and reopen it. Viewer can read it. The two sessions show how the same resource yields different controls.
 
 ## Run locally
 

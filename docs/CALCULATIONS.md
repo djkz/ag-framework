@@ -6,7 +6,7 @@
 
 Alice takes the only drill downtown. Bob sees zero available and an empty history. Staff see the same stock total and one booking. Counting Bob’s visible rows would put the last drill back on sale.
 
-The [model](../drill/src/model.rs) publishes a desk-wide fact on `Desk`.
+The [model](../examples/drill/src/model.rs) publishes a desk-wide fact on `Desk`.
 
 ```rust
 #[target_count(stock.active = reservations.inventory if active, scope = desk)]
@@ -25,7 +25,7 @@ FROM read_stock p
 
 The outer query selects the authorized target. The count reads the physical table independently of `read_reservations`. If a faulty history view drops a current booking, a complete queue can detect that discrepancy. Computing both answers from the same partial history would hide the error.
 
-The [schema](../drill/schema.sql) defines `reservations.active` as a stored boolean derived from `released_at IS NULL`. The partial index, history view, closing writes and reminder job use that same fact. The SQL adapter still owns physical names, joins and persistence.
+The [schema](../examples/drill/schema.sql) defines `reservations.active` as a stored boolean derived from `released_at IS NULL`. The partial index, history view, closing writes and reminder job use that same fact. The SQL adapter still owns physical names, joins and persistence.
 
 ## What the compiler checks
 

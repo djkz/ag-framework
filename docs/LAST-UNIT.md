@@ -15,7 +15,7 @@ The harder part was in `client.tsx`. It chose a desk, managed confirmation, matc
 
 Let's build the same pickup desk in Rust. Alice and Bob can both see the last Downtown drill. Either can review it. Only one gets it. Staff can release that exact reservation. We'll also lose Alice's confirmation, give the drill to Bob, and see what Alice gets when she retries.
 
-The shortest route through the code is [the decision](../drill/src/model.rs), [the database adapter](../drill/src/store.rs), then [the page](../drill/src/view.rs). If you've built the TypeScript version, skip ahead to [the evidence](#7-ask-the-inspector-then-break-the-app) or [the design tradeoffs](#what-did-we-actually-subtract).
+The shortest route through the code is [the decision](../examples/drill/src/model.rs), [the database adapter](../examples/drill/src/store.rs), then [the page](../examples/drill/src/view.rs). If you've built the TypeScript version, skip ahead to [the evidence](#7-ask-the-inspector-then-break-the-app) or [the design tradeoffs](#what-did-we-actually-subtract).
 
 ## Start with the kit
 
@@ -27,19 +27,19 @@ export PATH="$PWD/.lab/wasm/bin:$PATH"
 cp checks/drill.mjs checks/drill-change.mjs checks/resident.mjs checks/agent.mjs ../my-desk/checks/
 mkdir -p ../my-desk/examples/mcp
 cp examples/mcp/{client.mjs,package.json,bun.lock} ../my-desk/examples/mcp/
-mkdir -p ../my-desk/drill/src
-cp drill/Cargo.toml ../my-desk/drill/
+mkdir -p ../my-desk/examples/drill/src
+cp examples/drill/Cargo.toml ../my-desk/examples/drill/
 cd ../my-desk
 env -u NODE_OPTIONS bun install --frozen-lockfile
-sed 's/^members = .*/members = ["engine","starter","drill"]/' Cargo.toml > Cargo.next
+sed 's/^members = .*/members = ["engine","starter","examples\/drill"]/' Cargo.toml > Cargo.next
 mv Cargo.next Cargo.toml
 ```
 
-You can also read along in the [finished package](../drill). The links point to that copy. File paths in the instructions are relative to your new project.
+You can also read along in the [finished package](../examples/drill). The links point to that copy. File paths in the instructions are relative to your new project.
 
 The manifest enables the native MCP transport. The `#[tool]` descriptions below expose each command. The Rust payload supplies the input schema. [Agent access](START.md#expose-commands-over-mcp) still depends on what the caller may do at that desk.
 
-## 1. Define the business in [model.rs](../drill/src/model.rs)
+## 1. Define the business in [model.rs](../examples/drill/src/model.rs)
 
 Start with the question Bob asks after Alice gets the drill. How many units are left?
 
@@ -53,7 +53,7 @@ There is one unit and one active reservation. Bob sees zero available even thoug
 
 One more question affects Reserve. Does this person already hold the item? Let each active reservation marked `mine` contribute its inventory ID to `MyHold`. The desk can then look up a count for each item. The model derives `c1::Replicated` so a live change replaces the old contribution automatically. The desk-wide stock count still comes from SQL because this person cannot see everyone’s reservations. On `Desk`, the declaration `#[target_count(stock.active = reservations.inventory if active, scope = desk)]` publishes one number per stock row. It explicitly allows every reader of that stock to see the total at their desk. The queue grant still controls who can see the underlying bookings.
 
-Create `drill/src/model.rs` with the following definitions. The folded block includes the calculation above. Append the decision immediately below it.
+Create `examples/drill/src/model.rs` with the following definitions. The folded block includes the calculation above. Append the decision immediately below it.
 
 <details>
 <summary>First half of model.rs · the complete data types and lookups</summary>
@@ -396,7 +396,7 @@ Try following the paths with the wrong grant. Alice can know a reservation ID an
 
 The TypeScript version used a branded value to carry the result of `availableEquipment`. In Rust the private constructor of `AvailableUnit` gives us the same constraint. The store receives a grant containing the transaction, actor and target scope, and admitted change. A raw inventory ID cannot stand in for an available unit. The server runs the decision again because a value observed in the browser can expire.
 
-## 2. Connect Postgres in [schema.sql](../drill/schema.sql) and [store.rs](../drill/src/store.rs)
+## 2. Connect Postgres in [schema.sql](../examples/drill/schema.sql) and [store.rs](../examples/drill/src/store.rs)
 
 Start at login. The [host](../engine/src/pg/account.rs) checks the password and creates a session. That answers who is asking. To answer where they may work, the kit lists only targets with an `access` row for that person. Each row carries the rights for that desk. Alice can reserve at one desk and have no access at another.
 
@@ -405,7 +405,7 @@ The desk defines four permission atoms. `read_queue` widens history to everyone 
 Now give the desk real stock. The starter already has actors, sessions, targets, access grants and a receipt journal. A target in this app is a pickup desk. The fixture adds two desks and three people. A separate inbox will let us test reminders later.
 
 <details>
-<summary>Create drill/schema.sql · tables and starting data</summary>
+<summary>Create examples/drill/schema.sql · tables and starting data</summary>
 
 ```sql
 CREATE TABLE equipment (
@@ -473,7 +473,7 @@ The database defines `reservations.active` once from `released_at`. The count, t
 
 The [reader](../engine/src/pg/reader.rs) compiles the relation list into one query at startup. All three relations require the current target. `List` includes only rows without an owner. `Owned` includes only rows with an owner, and widens from personal history to the desk queue when the actor holds `ReadQueue`. The reader computes `mine` using the authenticated identity. Use `./kit plan drill` to see the exact SQL.
 
-In v1, `store.ts` also prepared the offer, checked the request journal and ran the transaction. Here is the entire feature adapter in `drill/src/store.rs`.
+In v1, `store.ts` also prepared the offer, checked the request journal and ran the transaction. Here is the entire feature adapter in `examples/drill/src/store.rs`.
 
 ```rust
 use crate::model::*;
@@ -535,7 +535,7 @@ In Rust, Serde decodes the Postgres result into the same `Desk` type that the br
 
 A mismatched Rust relationship key fails compilation. Physical column names still require a database check. The server prepares the generated query at startup for a model with target counts. It also checks the source trigger against the declared scope. A missing field in an ordinary view can still fail during decoding.
 
-## 4. Bind the interaction and draw the page in [view.rs](../drill/src/view.rs)
+## 4. Bind the interaction and draw the page in [view.rs](../examples/drill/src/view.rs)
 
 In TypeScript, the interesting part of the client was this binding.
 
@@ -558,7 +558,7 @@ The [Actions derive](../engine/derive/src/lib.rs) groups command constructors by
 
 The [browser](../engine/src/browser.rs) and Oracle use the same `page()`. A denied action is hidden when the screen maps the refusal to hidden. A sold-out item still has a disabled Reserve button. Only the native host can admit a write.
 
-Start `drill/src/view.rs` with the words the customer and staff will see.
+Start `examples/drill/src/view.rs` with the words the customer and staff will see.
 
 ```rust
 use super::model::*;
@@ -758,7 +758,7 @@ That last row is easy to miss. Passing the saw’s inventory ID beside the drill
 
 ## 5. Mount and try it
 
-Create [drill/src/lib.rs](../drill/src/lib.rs). Only the server compiles the database adapter.
+Create [examples/drill/src/lib.rs](../examples/drill/src/lib.rs). Only the server compiles the database adapter.
 
 ```rust
 pub mod model;
@@ -767,7 +767,7 @@ mod store;
 mod view;
 ```
 
-Create [drill/src/main.rs](../drill/src/main.rs).
+Create [examples/drill/src/main.rs](../examples/drill/src/main.rs).
 
 ```rust
 fn main() {
@@ -800,7 +800,7 @@ The first change request was a confirmation step for staff. We got that by using
 
 > Send one pickup reminder per reservation. Skip reservations released before delivery.
 
-Save this as [drill/reminders.sql](../drill/reminders.sql).
+Save this as [examples/drill/reminders.sql](../examples/drill/reminders.sql).
 
 ```sql
 -- The active reservation is the durable work item. A local inbox stands in for delivery.

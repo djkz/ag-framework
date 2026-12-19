@@ -4,7 +4,7 @@
 
 ## Try it
 
-Run `./kit test drill`. For an interactive run follow the [setup](../README.md#play). Reserve a drill as Alice. In another tab sign in as Staff and choose Customers. Switch to Inventory, Equipment history and All views. Cancel one review, then confirm a release. The desk that supplied the booking receives the command. The next authorized change updates the views.
+Run `./kit test drill`. For an interactive run follow the [setup](../examples/drill/README.md#run-locally). Reserve a drill as Alice. In another tab sign in as Staff and choose Customers. Switch to Inventory, Equipment history and All views. Cancel one review, then confirm a release. The desk that supplied the booking receives the command. The next authorized change updates the views.
 
 ## Under the hood
 
@@ -13,7 +13,7 @@ The store and selector pattern is familiar from [Redux](https://redux.js.org/usa
 | Decision | Owner | Failure to watch for |
 | --- | --- | --- |
 | Which desks can contribute? | Existing grant query and `Atom::ReadQueue` | Combining permissions from different desks |
-| Is this a usable queue? | [Snapshot admission](../engine/src/records.rs) and [queue checks](../drill/src/model.rs) | Treating absent data as zero |
+| Is this a usable queue? | [Snapshot admission](../engine/src/records.rs) and [queue checks](../examples/drill/src/model.rs) | Treating absent data as zero |
 | Which bookings belong together? | `customers` and `equipment_history` over `ReadsBookings` | Counting history as outstanding stock |
 | Where can I release? | The original booking policy, command and source workspace | Routing a valid ID to the wrong target |
 | Which grouping is open? | [Local navigation](../engine/src/browser.rs) | A navigation that silently reloads data or reopens a review |
@@ -47,7 +47,7 @@ With 2,001 bookings, nine local switches in Chromium took a median 24 ms from cl
 
 [Unreal abilities](https://dev.epicgames.com/documentation/en-us/unreal-engine/gameplay-ability-system-for-unreal-engine) separate the conditions for activating an action from its effects. Keep the existing policy and transition for Reserve. Its inputs include available stock and one named calculation, `already_reserved`. The calculation should read just as clearly as an [Ash calculation](https://ash.hexdocs.pm/calculations.html).
 
-[Flecs caches which tables match a query](https://www.flecs.dev/flecs/Queries.html). For Drill the useful piece is maintaining membership as data changes. [MyHold](../drill/src/model.rs) expresses the one row-local rule.
+[Flecs caches which tables match a query](https://www.flecs.dev/flecs/Queries.html). For Drill the useful piece is maintaining membership as data changes. [MyHold](../examples/drill/src/model.rs) expresses the one row-local rule.
 
 ```rust
 impl c1::Membership<Reservation> for MyHold {

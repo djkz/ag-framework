@@ -51,6 +51,6 @@ jobs:
           ./kit new "$RUNNER_TEMP/my-app"
           cd "$RUNNER_TEMP/my-app"
           test -s LICENSE
-          test ! -e drill
+          test ! -e examples
           cargo check --locked --workspace
           cargo check --locked --workspace --lib --target wasm32-unknown-unknown

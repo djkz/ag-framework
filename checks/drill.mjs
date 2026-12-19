@@ -57,7 +57,7 @@ const active = (sql) =>
 	sql(
 		"select name from reservations join actors on actors.id=customer where released_at is null order by number",
 	);
-const runReminders = (sql) => sql(readFileSync("drill/reminders.sql", "utf8"));
+const runReminders = (sql) => sql(readFileSync("examples/drill/reminders.sql", "utf8"));
 
 async function race({ open, together, sql }, first, second, width) {
 	const a = await open(first, "Downtown", width),

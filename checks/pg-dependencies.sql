@@ -6,7 +6,7 @@ SELECT 'probe_' || pg_backend_pid() AS lab \gset
 CREATE SCHEMA :"lab";
 SET LOCAL search_path TO :"lab";
 \ir ../engine/schema.sql
-\ir ../drill/schema.sql
+\ir ../examples/drill/schema.sql
 \ir ../engine/watch.sql
 
 -- Exercise the planner's actual subquery alongside the underlying stock view.

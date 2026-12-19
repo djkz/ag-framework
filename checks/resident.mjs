@@ -461,7 +461,7 @@ export async function calculationParity({ open, sql, catalog }) {
 	const staff = await open("Staff");
 	assert.equal(evaluate("held_by_me", (await read(staff)).reservations[0]), false);
 	assert.equal(evaluate("pickup_reminded", mine), false);
-	sql(readFileSync("drill/reminders.sql", "utf8"));
+	sql(readFileSync("examples/drill/reminders.sql", "utf8"));
 	assert.equal(evaluate("pickup_reminded", (await read(alice)).reservations[0]), true);
 	await expect(alice.getByText("Pickup reminder sent", { exact: true })).toBeVisible();
 	await send(alice, request(alice, { Cancel: saved.receipt }));

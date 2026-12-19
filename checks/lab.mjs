@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chromium } from "playwright";
 import { expect } from "@playwright/test";
 export { assert, expect };
@@ -45,7 +45,8 @@ export async function verifyControls(page) {
 	}
 	return controls;
 }
-export async function run(app, checks, workspace, source = app) {
+export async function run(app, checks, workspace) {
+	const source = existsSync(`examples/${app}/Cargo.toml`) ? `examples/${app}` : app;
 	assert(checks.length, "No browser checks registered for " + app);
 	const db = process.env.KIT_DB;
 	assert.match(new URL(db).host, /^127\.0\.0\.1:556[01]$/);

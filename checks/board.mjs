@@ -218,5 +218,4 @@ await run(
 		},
 	],
 	"Pocket atlas",
-	"examples/board",
 );

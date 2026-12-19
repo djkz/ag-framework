@@ -11,7 +11,7 @@ for (const path of [
 	"kit",
 	"engine",
 	"starter",
-	"drill",
+	"examples/drill",
 	...(existsSync("examples/board/Cargo.toml")
 		? ["examples/board/Cargo.toml", "examples/board/src"]
 		: []),
@@ -19,8 +19,8 @@ for (const path of [
 	cpSync(path, dir + "/" + path, { recursive: true });
 }
 process.chdir(dir);
-const model = "drill/src/model.rs",
-	view = "drill/src/view.rs";
+const model = "examples/drill/src/model.rs",
+	view = "examples/drill/src/view.rs";
 const original = readFileSync(model, "utf8"),
 	layout = readFileSync(view, "utf8");
 function replace(src, from, to) {

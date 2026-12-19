@@ -1,86 +1,61 @@
 # AG Framework
 
-Build a Rust web app with one domain model shared by a WebAssembly interface and a native Postgres server. The browser can answer “can I do this?” immediately. The server checks again under a lock when you confirm.
+**Keep an authorized working set in the browser. Run the same Rust decision when the user clicks and again inside the Postgres transaction.**
 
-## Kanban for agents
+An app crate builds twice. In WebAssembly, Leptos renders a typed model and asks it what the user can do. On the server, Axum runs the same policy and transition against current data inside a Postgres transaction. An MCP client can submit the same command.
 
-[Run the example](examples/board/README.md) to watch two MCP clients claim tasks, hand work to each other and ask a person to decide. Open **Pocket atlas** as **Lead** with password **Lead**. The board updates while you work. On a phone each lane becomes a collapsible section.
+[Start a project](docs/START.md) · [How it works](docs/ARCHITECTURE.md) · [Expose MCP tools](docs/START.md#expose-commands-over-mcp) · [MIT](LICENSE)
 
-[![Kanban for agents on a wide screen](examples/board/desktop.png)](examples/board/README.md)
+## What happens on a click?
 
-## Native MCP
+Imagine two people looking at the last available item. Both browsers can offer **Reserve**. One person confirms while the other is still reading.
 
-[Expose a typed command](docs/START.md#expose-commands-over-mcp) with `#[tool("Claim a queued task at its current version.")]`. The Rust host serves the tool and its generated schema at `/mcp`. The demo client uses an actor's current workspace grants. Inspect the contract with `./kit plan board` or explain a proposed write with `./kit oracle board --tool`.
+```text
+Browser · Rust / Wasm                             Server · Rust / Axum
+┌─────────────────────────┐                       ┌──────────────────────────┐
+│ Authorized model        │   confirm intent      │ Authenticate and lock    │
+│   → policy + transition │ ────────────────────▶ │   → policy + transition  │ ◀── MCP
+│   → controls and views  │ ◀──── receipt ─────── │   → persist in Postgres  │
+└─────────────────────────┘                       └──────────────────────────┘
+             ▲                                                 │
+             └──────── scoped snapshot or delta over SSE ───────┘
+```
 
-## Try the last drill
+The first commit changes availability. The second browser receives the update and recalculates its controls. If the second person confirms before seeing the update, the server still checks availability under the lock. If the winning reply went missing, retrying the same intent recovers its receipt.
 
-Sign in as Staff and choose **Customers** to switch [views over one authorized snapshot](docs/RESIDENT.md).
+## What stays local?
 
-Two people see one drill. Both click Confirm. One loses the response. Can you still tell who owns the reservation?
+A search over loaded rows, a different sort order and a detail view can all use the same in-memory model. Switching between them needs no HTTP request. The browser uses Rust collections and the DOM, with no embedded database or separate JavaScript UI framework.
 
-[Build the pickup desk](docs/LAST-UNIT.md) · [Start your own app](docs/START.md) · [Run the benchmark](docs/CHECKS.md)
+The tradeoff is the initial transfer and the memory needed to hold the authorized set. A small network delta can still require a substantial database read. [Follow a change through the engine](docs/ARCHITECTURE.md) for the current boundaries and the design for larger working sets.
 
-Define the permission and transition on the resource. Bind its actions to a row in the view.
+## What do I write?
+
+Define a [resource](starter/src/lib.rs) with typed commands, policies and transitions. Bind commands to the page. Declare the [read and persistence adapter](starter/src/store.rs) and its [SQL projection](starter/schema.sql). The framework handles confirmation, retries and reconciliation.
 
 ```rust
-Row::new(&s.name, form_for(s.id))
-    .detail(format!("{} available", s.available()))
+// In Screen::page, the model selects the next command.
+c1::Page::new(&self.title)
+    .form(c1::Form::single(self.next()))
 ```
 
-Oracle can explain which actions a user sees and why. The kit handles confirmation, retries and live updates. Your database queries and writes stay on the server.
+A custom Leptos layout receives controls with their decisions already bound.
 
-| Folder | Purpose |
-| --- | --- |
-| [engine](engine/src/lib.rs) | Rust contracts, Leptos controls, scoped Postgres transactions and an inspector |
-| [starter](starter/src/lib.rs) | A small task with an editor and a viewer |
-| [drill](drill/src/model.rs) | The Last Unit benchmark, with customers and staff at two pickup desks |
-| [examples/board](examples/board/README.md) | One Rust resource shared by a human reviewer and two agents over MCP |
-| [checks](checks/drill.mjs) | Browser journeys, interleavings and independent database assertions |
-
-## Play
-
-Follow the [toolchain and database setup](docs/START.md#run-locally). In this checkout, run the following commands.
-
-```sh
-(cd examples/mcp && bun install --frozen-lockfile)   # MCP test client
-./kit init drill     # once per fresh database
-./kit test drill     # builds both targets and tests disposable schemas
-./kit run drill
+```rust
+view! { <article><h1>{page.title}</h1>{page.form}</article> }
 ```
 
-Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Sign in as `Staff` with password `Staff`. Open **Customers** from the workspace picker to see current reservations and history across all permitted locations. Each booking keeps its own location’s permissions. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
-
-The typed reads require the current [projection views](drill/schema.sql). To keep an older installation intact, use a fresh schema for this version. Run `KIT_SCHEMA=kit_delta ./kit init drill` once, then `KIT_SCHEMA=kit_delta PORT=5206 ./kit run drill`. When upgrading a typed demo to scoped refreshes or changing tables or foreign keys, run `KIT_SCHEMA=kit_delta ./kit watch drill` to refresh [change notifications](engine/watch.sql).
-
-## Inspect a change
-
-[Which calculations can the framework own?](docs/CALCULATIONS.md) follows a shared stock total from a Rust declaration to SQL and a browser consistency check.
-
-[Follow a reservation through the live model](docs/RESIDENT.md#what-belongs-in-the-engine) or [compare Postgres dependencies with actual changes](docs/RESIDENT.md#which-reads-can-postgres-skip).
-
-From a fresh checkout, `./kit plan drill` compiles the current resource and prints its actions and SQL. After initializing Postgres, run `./kit oracle drill --db` to see which tables feed each view and which changes wake the browser. For example, `read_stock` depends on both inventory and reservations. Both should wake a single desk. Equipment names are shared across desks.
-
-The [checks guide](docs/CHECKS.md#inspect-the-decision-that-actually-runs) shows how to explain one decision without a database. Run `./kit change drill` to challenge the compiler, Oracle and the browser with deliberate mistakes in a disposable copy.
-
-## Under the hood
-
-The native host compiles one immutable [read plan](engine/src/pg/reader.rs) per application. Inspect it with `./kit plan drill`. The plan holds action names, relations and SQL. A request supplies a live session, scoped permissions and one transaction. The browser receives the authorized projection. The same [page composition](drill/src/view.rs) drives the browser and the inspector. Oracle can replay an offer for a snapshot without receiving a database connection or write authority.
-
-[Live updates](engine/src/pg/live.rs) use the same resource endpoint as commands. A Postgres notification wakes the host. It rechecks grants, reuses unchanged workspaces during scoped refreshes and sends changed keyed rows together. A new connection starts with a snapshot. The [starter guide](docs/START.md#live-updates) covers expiration, recovery and the limits of this approach.
-
-This boundary assumes trusted application code. The native process and its database adapter can use their ambient system privileges. The kit provides no isolation for untrusted plugins.
+[Oracle](docs/START.md#inspect-a-resource) inspects the compiled application. It can explain a refused action, replay a stream against expected state and check whether the live Postgres schema can wake the right readers.
 
 ## Start clean
 
 ```sh
-./kit new ../my-project
-cd ../my-project
+./kit new ../my-app
+cd ../my-app
 ```
 
-The generated directory contains the engine, task example, setup guide and task checks. It excludes Drill, Kanban and their example-specific dependencies. Follow its README. Choose a distinct KIT_SCHEMA if you run multiple copies against one database.
+Follow the generated README for the toolchain and database setup. The export contains the engine, starter and its checks. The included host runs on loopback with public demo credentials. Use synthetic data.
 
-**Local demonstration only.** The loopback server offers synthetic sign-ins. These passwords are public fixtures. Sign out ends the current person's session without signing the other person out. No real account data or messages belong here. The Wasm module is public. All test data is disposable. No deployment or external identity provider is configured.
+## Examples
 
-## License
-
-[MIT](LICENSE). The starter includes a copy of the license.
+[The Last Unit](examples/drill/README.md) exercises concurrent reservations and scoped reads. [Kanban for agents](examples/board/README.md) connects MCP workers to a human reviewer.
