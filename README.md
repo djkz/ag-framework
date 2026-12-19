@@ -58,4 +58,10 @@ Follow the generated README for the toolchain and database setup. The export con
 
 ## Examples
 
-[The Last Unit](examples/drill/README.md) exercises concurrent reservations and scoped reads. [Kanban for agents](examples/board/README.md) connects MCP workers to a human reviewer.
+Start with the smallest example that has your command’s inputs.
+
+| What does the action need? | Where to start |
+| --- | --- |
+| The next step on one task | [Starter](starter/src/lib.rs) chooses Complete or Reopen in `Task::next`. |
+| A row ID | [The Last Unit](examples/drill/README.md#change-a-reservation-rule) binds Reserve to inventory and Cancel to a reservation. |
+| A particular version of a record | [Kanban for agents](examples/board/README.md#change-a-review-decision) binds decisions to the card under review. |

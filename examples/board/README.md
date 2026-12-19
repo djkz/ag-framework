@@ -70,6 +70,12 @@ Try giving Nova this task.
 
 Every write takes `target` and a fresh `request` UUID. Retry the same operation with the same UUID if the response was lost. After a conflict, read the board again. Agents read on demand. The browser subscribes to changes.
 
+## Change a review decision
+
+Start with `Approve(Review)` in [the model](src/lib.rs). A new decision for the same stage takes the same `Review` payload. Run `cargo check -p board`. The matches in `current`, `policy`, `transition` and `label` need the new case. `ActionsFor<&Card>` already binds every `Review` variant. Leave human decisions unmarked so they stay out of the tool list.
+
+Keep the layout and store when the same row and `Change::Replace` still fit. Run `./kit plan board` to inspect exposed tools. Exercise the decision in [the walkthrough](../../checks/board.mjs) with `./kit test board`. Check which card changed and that a stale answer fails.
+
 ## How it works
 
 A card supplies its own controls through `form_for(self)`. The [card binding](src/lib.rs) uses the same `CardId` and version that the server checks on a claim or decision. Two cards can have the same title. On MCP, take the ID and version from the same card in the latest project read. A stale ticket is refused even when the card returns to its earlier stage.

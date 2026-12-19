@@ -117,7 +117,8 @@ fn text(input: &str, limit: usize) -> Result<String, Refusal> {
     Ok(value.to_owned())
 }
 
-// These decisions are fully specified by a card and its current revision.
+// Self::bind below selects the derived commands for each payload type.
+// A Review, for example, supplies both Approve and Return.
 // Report is separate because the caller supplies the update and its text.
 impl ActionsFor<&Card> for Action {
     fn bind(card: &Card) -> Vec<Self> {

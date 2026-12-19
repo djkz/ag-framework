@@ -7,10 +7,18 @@ pub trait Actions: Sized {
     }
     const NAMES: &'static [&'static str];
 }
+/// Candidate commands for one input. The resource checks each candidate.
+/// Deriving `Actions` groups variants by payload type. Implement this on the
+/// command enum for a borrowed record when its state selects the payload.
+#[diagnostic::on_unimplemented(
+    message = "cannot bind `{Self}` commands from `{K}`",
+    note = "form_for takes a command payload. If the available commands depend on state or version, look for an ActionsFor implementation on a borrowed record"
+)]
 pub trait ActionsFor<K>: Sized {
     fn bind(key: K) -> Vec<Self>;
 }
 pub struct Form<C>(pub(crate) Vec<C>);
+/// Bind all candidates for this input. Use [`Form::single`] for one chosen command.
 pub fn form_for<K, C: ActionsFor<K>>(key: K) -> Form<C> {
     Form(C::bind(key))
 }

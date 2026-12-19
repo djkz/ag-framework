@@ -23,6 +23,10 @@ docker run --rm -d --name c1-native-pg --tmpfs /var/lib/postgresql \
   -p 127.0.0.1:5560:5432 postgres:19-alpine
 ```
 
+### Run the starter
+
+For a different example, continue with its README here.
+
 Once Postgres accepts connections, initialize the schema once. Checks use separate temporary schemas. Open [the task](http://localhost:5203/) after starting the server.
 
 ```sh
@@ -37,10 +41,21 @@ After changing code use `./kit build starter` and restart the server. Set `PORT=
 
 ## Build a feature
 
-1. Define commands and permission atoms in `starter/src/lib.rs`. Derive `c1::Actions` on the command enum. Match each command explicitly in `policy` and `transition`. Both Complete and Reopen require Edit.
-2. In `starter/schema.sql` expose a view named `read_task`. Mount it with `Relation::Detail("task")` in `starter/src/store.rs`. Use `grant.into_parts()` for the transaction, scope and admitted change. Return a stable receipt UUID.
-3. Compose `Screen::page` with `Page`, `Section` and `Row`. Use `Form::single(self.next())` for a single transition or `form_for(item.id)` to bind every single-key command variant for that Rust ID type. Distinct resources should have distinct key types. Policy and transition determine eligibility. The design system handles the confirmation form for an already constructed command.
-4. Change `checks/starter.mjs` to describe the customer outcome. Check the saved rows separately. Run `./kit test starter`. Inspect the mounted query with `./kit plan starter`.
+Start in `starter/src/lib.rs`. Follow **Complete task** from `Task::next` to the `Action` enum. `policy` requires Edit, `transition` rejects an outdated choice and returns the new value, and `label` supplies the button text. When adding a command, match it explicitly and run `cargo check -p starter` to find missing cases.
+
+### Choose the input to the form
+
+| What the model knows | What to pass in `Screen::page` or a row |
+| --- | --- |
+| One specific command | `c1::Form::single(self.next())` |
+| A typed ID shared by all commands for this row | `c1::form_for(item.id)` |
+| The record’s state selects the commands or supplies a version | `c1::form_for(item)` where `item` is a reference. Implement `c1::ActionsFor<&Item>` on the command enum. |
+
+`#[derive(c1::Actions)]` groups variants by payload type. For example, `Approve(Review)` and `Return(Review)` both become candidates wherever you bind a `Review`. Give unrelated IDs distinct types. Use a `Copy` payload when several variants take it. Inside `bind(item: &Item)`, build a `Review` from its ID and version. With `use c1::ActionsFor;` in scope, `Self::bind(review)` returns both commands. Check that version again in the transition. A candidate still has to pass policy and transition. Only commands marked `#[tool]` become MCP write tools.
+
+Keep the existing store when the admitted change and data stay the same. For new data, follow `read_task` in `starter/schema.sql` and `Relation::Detail("task")` in `starter/src/store.rs`. The store takes the transaction, scope and admitted change from `grant.into_parts()` and returns a receipt UUID.
+
+Use `./kit plan starter` to inspect reads and tools. [Inspect the decision](#inspect-a-resource) on a sample model. Give `checks/starter.mjs` an independent expectation about who can act and what gets saved. Run `./kit test starter`.
 
 The package name, the Resource NAME and the folder agree. Keep one resource per application in this kit. The row in targets serializes all writes for that target. Other database writers must use the same boundary. The engine assumes a record belongs to one target.
 
@@ -76,16 +91,7 @@ Run `./kit plan starter` for the generated SQL and `./kit oracle starter --db` a
 
 ## Render the page
 
-Keep the default `Screen::page` for a single workspace. When several views share one authorized set of workspaces, set `Screen::COLLECTION` to `Some(Collection { requires, validate, views, together })`. The picker links to the first view for a user with the required atom on at least one workspace. Reserve the field name `workspaces` for the combined snapshot.
-
-- `validate` receives `&Records<Self>` for each new snapshot or changed batch. Check the consistency conditions that must hold before a view can use it. Return an error to clear invalid data and retire the review.
-- Each `View` supplies a unique title and a function that takes the records and an empty `BoundPage<Command>` carrying that title. Add sections and return the page. Set `together` to `None` or supply a label to display all views together.
-- Use `workspace.page()` to reuse bound sections. For regrouped records, carry `workspace.origin()` with each row and call `row.at(origin)`. Each command goes to its source workspace. Keep selectors narrow by passing only the facts they read.
-- Pass the snapshot model to Oracle to inspect controls for each view. An invalid collection fails inspection.
-
-This experiment supports one combined scope per resource. Switching views uses the same records. The server keeps the previous projection per subscription. A scoped change refreshes affected workspaces. Access is rechecked for every workspace before reuse. Use it for bounded sets.
-
-Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Change the layout here and choose commands in `Screen::page`.
+Call `c1::browser::screen::<Task>()` for the standard layout. For a custom layout, `screen_with` passes a page with the controls already bound. Place `page.form` or each `row.form` directly. Keep command selection in the model.
 
 ```rust
 c1::browser::screen_with::<Task, _>(|page| view! {
@@ -100,6 +106,17 @@ c1::browser::screen_with::<Task, _>(|page| view! {
 Set `Screen::CSS` to `include_str!("style.css")` to append app styles to the host stylesheet. Use `row.intro` for a short caption above a record. In `Screen::context(&self, command: &Self::Command)`, use the selected command to identify what the user is confirming.
 
 The public Wasm bundle contains the rules. Keep private fields and secrets on the server. This kit includes no production identity provider. Reload recovery uses session storage in the original tab.
+
+### Combine workspaces
+
+Keep the default `Screen::page` for a single workspace. When several views share one authorized set of workspaces, set `Screen::COLLECTION` to `Some(Collection { requires, validate, views, together })`. The picker links to the first view for a user with the required atom on at least one workspace. Reserve the field name `workspaces` for the combined snapshot.
+
+- `validate` receives `&Records<Self>` for each new snapshot or changed batch. Check the consistency conditions that must hold before a view can use it. Return an error to clear invalid data and retire the review.
+- Each `View` supplies a unique title and a function that takes the records and an empty `BoundPage<Command>` carrying that title. Add sections and return the page. Set `together` to `None` or supply a label to display all views together.
+- Use `workspace.page()` to reuse bound sections. For regrouped records, carry `workspace.origin()` with each row and call `row.at(origin)`. Each command goes to its source workspace. Keep selectors narrow by passing only the facts they read.
+- Pass the snapshot model to Oracle to inspect controls for each view. An invalid collection fails inspection.
+
+This experiment supports one combined scope per resource. Switching views uses the same records. The server keeps the previous projection per subscription. A scoped change refreshes affected workspaces. Access is rechecked for every workspace before reuse. Use it for bounded sets.
 
 ## Expose commands over MCP
 

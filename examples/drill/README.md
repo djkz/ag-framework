@@ -9,7 +9,7 @@ Two people see one drill. Both confirm. One loses the reply. Which reservation s
 Follow the [toolchain and database setup](../../docs/START.md#run-locally). Run these commands from the repository root.
 
 ```sh
-(cd examples/mcp && bun install --frozen-lockfile)   # MCP test client
+(cd examples/mcp && env -u NODE_OPTIONS bun install --frozen-lockfile)   # MCP test client
 ./kit init drill     # once per fresh database
 ./kit test drill     # builds both targets and tests disposable schemas
 ./kit run drill
@@ -19,8 +19,12 @@ Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` wit
 
 The typed reads require the current [projection views](schema.sql). To keep an older installation intact, use a fresh schema for this version. Run `KIT_SCHEMA=kit_delta ./kit init drill` once, then `KIT_SCHEMA=kit_delta PORT=5206 ./kit run drill`. When upgrading a typed demo to scoped refreshes or changing tables or foreign keys, run `KIT_SCHEMA=kit_delta ./kit watch drill` to refresh [change notifications](../../engine/watch.sql).
 
+## Change a reservation rule
+
+To hold back one unit, start in [`Stock::available_unit`](src/model.rs). Keep `available()` as the actual stock count. The [row](src/view.rs) already binds `Reserve(InventoryId)` through `form_for(s.id)`. The same rule drives its button and the server decision. Try `./kit change drill` on the unchanged checkout to exercise that edit in a copy.
+
 ## Inspect a change
 
-Run `./kit plan drill` to inspect the scoped relations, SQL and MCP tools. Use `./kit oracle drill --db` to check which tables wake the projection. Run `./kit change drill` to try deliberate mistakes in a disposable copy.
+Run `./kit plan drill` to inspect the scoped relations, SQL and MCP tools. Use `./kit oracle drill --db` to check which tables wake the projection.
 
 [Shared calculations](../../docs/CALCULATIONS.md) follows one stock total from its Rust declaration to SQL and a browser consistency check.

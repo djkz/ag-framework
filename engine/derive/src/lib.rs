@@ -96,7 +96,10 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
             Fields::Unit => continue,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => fields.unnamed[0].ty.clone(),
             _ => {
-                return syn::Error::new_spanned(v.ident, "Use one typed key for a bound action")
+                return syn::Error::new_spanned(
+                    v.ident,
+                    "Use a unit variant or one payload like Claim(Ticket). Group multiple inputs in a struct",
+                )
                     .into_compile_error()
                     .into();
             }
@@ -132,7 +135,7 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Bind only fields declared as Rows<T>. Scalar edits always replace the snapshot.
+/// Bind only fields declared as `Rows<T>`. Scalar edits always replace the snapshot.
 #[proc_macro_derive(Replicated, attributes(target_count))]
 pub fn replicated(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);

@@ -1,4 +1,4 @@
-// Run against a local demo. Every motion uses a real stdio tool call.
+// Run against a local demo. Every motion uses an MCP call over HTTP.
 // Existing tasks are left alone, including any decisions made in the browser.
 import { attach } from "../../mcp/client.mjs";
 
