@@ -114,6 +114,17 @@ async fn home<M: Screen>(
     else {
         return Ok(Redirect::to("/").into_response());
     };
+    if headers
+        .get("accept")
+        .is_some_and(|v| v == "application/json")
+    {
+        let projects = menu
+            .targets
+            .into_iter()
+            .map(|(id, title)| serde_json::json!({"id": id,"title": title}))
+            .collect::<Vec<_>>();
+        return Ok((PRIVATE, Json(projects)).into_response());
+    }
     let mut body = format!("<p>Signed in as {name}</p>");
     if let Some(title) = menu.overview {
         body.push_str(&format!(r#"<h1>{}</h1><a class="workspace" href="/p/{name}/overview">{}</a><h2>Workspaces</h2>"#,escape(M::SECTION),escape(title)));
@@ -268,7 +279,7 @@ where
             get(|| async {
                 (
                     [("content-type", "text/css")],
-                    include_str!("../../ui/kit.css"),
+                    [include_str!("../../ui/kit.css"), M::CSS].join("\n"),
                 )
             }),
         )
@@ -292,7 +303,10 @@ where
     if std::env::var("C1_DEMO").as_deref() == Ok("1") {
         app = app
             .route("/", get(|| async { (PRIVATE, login_page::<M>(false)) }))
-            .route("/login", post(login::<M>))
+            .route(
+                "/login",
+                get(|| async { Redirect::to("/") }).post(login::<M>),
+            )
             .route("/p/{alias}/", get(home::<M>))
             .route("/p/{alias}/logout", post(logout));
     }

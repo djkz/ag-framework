@@ -213,6 +213,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "board"
+version = "0.1.0"
+dependencies = [
+ "c1",
+ "leptos",
+ "serde",
+ "serde_json",
+ "tokio-postgres",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

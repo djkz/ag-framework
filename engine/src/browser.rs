@@ -56,7 +56,7 @@ fn review<M: Screen>(
             event.prevent_default();
             if reason.is_none() && app.retire(id) {app.act(command.clone())}
         }>
-            <p>{model.context()}</p><h1 id="review-title">{title}</h1>
+            <p>{model.context(&command.command)}</p><h1 id="review-title">{title}</h1>
             {reason.map(|text|view!{<p>{text}</p>})}
             <div class="actions">
                 <button type="submit" disabled=move||reason.is_some()||app.status.get()!=Status::Ready>"Confirm"</button>
@@ -84,7 +84,10 @@ pub fn screen<M: Screen>() {
                             .map(|detail| view! {<small>{detail}</small>})
                             .collect_view();
                         view! {<div class="row" class:record=row.record>
-                            <div><strong>{row.title}</strong>{details}</div>
+                            <div>
+                                {row.intro.map(|text| view! { <small>{text}</small> })}
+                                <strong>{row.title}</strong>{details}
+                            </div>
                             <div>{row.form}</div>
                         </div>}
                     })

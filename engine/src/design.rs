@@ -19,6 +19,9 @@ impl<C> Form<C> {
                 .collect(),
         )
     }
+    pub fn empty() -> Self {
+        Self(vec![])
+    }
     pub fn single(command: C) -> Self {
         Self(vec![command])
     }
@@ -26,6 +29,7 @@ impl<C> Form<C> {
 
 pub struct Row<F> {
     pub record: bool,
+    pub intro: Option<String>,
     pub title: String,
     pub details: Vec<String>,
     pub form: F,
@@ -34,6 +38,7 @@ impl<C> Row<Form<C>> {
     pub fn new(title: impl Into<String>, form: Form<C>) -> Self {
         Self {
             record: false,
+            intro: None,
             title: title.into(),
             details: vec![],
             form,
@@ -117,6 +122,7 @@ impl<F> Row<F> {
     fn map_form<G>(self, f: impl FnOnce(F) -> G) -> Row<G> {
         Row {
             record: self.record,
+            intro: self.intro,
             title: self.title,
             details: self.details,
             form: f(self.form),

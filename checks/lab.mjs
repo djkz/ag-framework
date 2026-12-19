@@ -45,7 +45,7 @@ export async function verifyControls(page) {
 	}
 	return controls;
 }
-export async function run(app, checks, workspace) {
+export async function run(app, checks, workspace, source = app) {
 	assert(checks.length, "No browser checks registered for " + app);
 	const db = process.env.KIT_DB;
 	assert.match(new URL(db).host, /^127\.0\.0\.1:556[01]$/);
@@ -74,7 +74,7 @@ export async function run(app, checks, workspace) {
 				schema +
 				";" +
 				readFileSync("engine/schema.sql", "utf8") +
-				readFileSync(app + "/schema.sql", "utf8") +
+				readFileSync(source + "/schema.sql", "utf8") +
 				readFileSync("engine/watch.sql", "utf8"),
 		);
 	// Hold the shared row until the two independent command connections queue, in a known order.

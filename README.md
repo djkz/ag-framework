@@ -2,9 +2,15 @@
 
 Build a Rust web app with one domain model shared by a WebAssembly interface and a native Postgres server. The browser can answer “can I do this?” immediately. The server checks again under a lock when you confirm.
 
-This branch tests [several views over one authorized snapshot](docs/RESIDENT.md). Sign in as Staff and choose **Customers** to switch between the views.
+## Kanban for agents
+
+[Run the example](examples/board/README.md) to watch two MCP clients claim tasks, hand work to each other and ask a person to decide. Open **Pocket atlas** as **Lead** with password **Lead**. The board updates while you work. On a phone each lane becomes a collapsible section.
+
+[![Kanban for agents on a wide screen](examples/board/desktop.png)](examples/board/README.md)
 
 ## Try the last drill
+
+Sign in as Staff and choose **Customers** to switch [views over one authorized snapshot](docs/RESIDENT.md).
 
 Two people see one drill. Both click Confirm. One loses the response. Can you still tell who owns the reservation?
 
@@ -24,6 +30,7 @@ Oracle can explain which actions a user sees and why. The kit handles confirmati
 | [engine](engine/src/lib.rs) | Rust contracts, Leptos controls, scoped Postgres transactions and an inspector |
 | [starter](starter/src/lib.rs) | A small task with an editor and a viewer |
 | [drill](drill/src/model.rs) | The Last Unit benchmark, with customers and staff at two pickup desks |
+| [examples/board](examples/board/README.md) | One Rust resource shared by a human reviewer and two agents over MCP |
 | [checks](checks/drill.mjs) | Browser journeys, interleavings and independent database assertions |
 
 ## Play
@@ -65,7 +72,7 @@ This boundary assumes trusted application code. The native process and its datab
 cd ../my-project
 ```
 
-The generated directory contains the engine, task example, setup guide and task checks. It excludes Drill and its grading scripts. Follow its README. Choose a distinct KIT_SCHEMA if you run multiple copies against one database.
+The generated directory contains the engine, task example, setup guide and task checks. It excludes Drill, Kanban and their example-specific dependencies. Follow its README. Choose a distinct KIT_SCHEMA if you run multiple copies against one database.
 
 **Local demonstration only.** The loopback server offers synthetic sign-ins. These passwords are public fixtures. Sign out ends the current person's session without signing the other person out. No real account data or messages belong here. The Wasm module is public. All test data is disposable. No deployment or external identity provider is configured.
 

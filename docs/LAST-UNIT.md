@@ -669,7 +669,7 @@ impl Screen for Desk {
     });
 
     const SECTION: &'static str = "Tool desk";
-    fn context(&self) -> String {
+    fn context(&self, _command: &Command) -> String {
         format!("{} · {}", self.actor, self.title)
     }
     fn label(&self, c: &Command) -> String {

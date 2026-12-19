@@ -87,7 +87,8 @@ pub trait Screen: Resource + PartialEq + Replicated {
     fn page(&self) -> Page<Form<Self::Command>>;
     const COLLECTION: Option<Collection<Self>> = None;
     const SECTION: &'static str;
-    fn context(&self) -> String {
+    const CSS: &'static str = "";
+    fn context(&self, _command: &Self::Command) -> String {
         Self::SECTION.to_owned()
     }
     fn label(&self, command: &Self::Command) -> String;

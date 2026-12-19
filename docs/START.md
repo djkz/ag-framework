@@ -93,6 +93,8 @@ c1::browser::screen_with::<Task, _>(|page| view! {
 })
 ```
 
+Set `Screen::CSS` to `include_str!("style.css")` to append app styles to the host stylesheet. Use `row.intro` for a short caption above a record. In `Screen::context(&self, command: &Self::Command)`, use the selected command to identify what the user is confirming.
+
 The public Wasm bundle contains the rules. Keep private fields and secrets on the server. This kit includes no production identity provider. Reload recovery uses session storage in the original tab.
 
 ## Live updates

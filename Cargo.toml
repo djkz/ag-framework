@@ -1,5 +1,5 @@
 [workspace]
-members = ["engine","starter","drill"]
+members = ["engine","starter","drill","examples/board"]
 resolver = "2"
 [workspace.dependencies]
 serde = {version="1", features=["derive"]}

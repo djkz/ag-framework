@@ -16,7 +16,10 @@ if [[ ${1:-} == new ]]; then
 fi
 cd "$base"
 app=${2:-starter}
-[[ "$app" =~ ^[a-z][a-z0-9_]*$ && -f "$app/Cargo.toml" ]] || exit 2
+[[ "$app" =~ ^[a-z][a-z0-9_]*$ ]] || exit 2
+src=$app
+if [[ -f "examples/$app/Cargo.toml" ]]; then src=examples/$app; fi
+[[ -f "$src/Cargo.toml" ]] || exit 2
 export C1_DEMO=1
 port=${KIT_PG_PORT:-5560}
 [[ "$port" =~ ^(5560|5561)$ ]] || { echo 'Use a disposable kit port (5560 or 5561)' >&2; exit 2; }
@@ -30,7 +33,7 @@ case "${1:-}" in
   cargo build --locked -p "$app" --lib --release --target wasm32-unknown-unknown
   mkdir -p "dist/$app"
   wasm-bindgen "target/wasm32-unknown-unknown/release/$app.wasm" --target web --out-dir "dist/$app" --out-name app --remove-name-section ;;
- init) psql "$KIT_DB" -X -v ON_ERROR_STOP=1 --single-transaction -c "CREATE SCHEMA $schema; SET search_path TO $schema" -f engine/schema.sql -f "$app/schema.sql" -f engine/watch.sql ;;
+ init) psql "$KIT_DB" -X -v ON_ERROR_STOP=1 --single-transaction -c "CREATE SCHEMA $schema; SET search_path TO $schema" -f engine/schema.sql -f "$src/schema.sql" -f engine/watch.sql ;;
  watch) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 --single-transaction -f engine/watch.sql ;;
  run) exec "target/debug/$app" ;;
  plan|observe|oracle)

@@ -12,6 +12,8 @@ for (const path of [
 	"engine",
 	"starter",
 	"drill",
+	"examples/board/Cargo.toml",
+	"examples/board/src",
 ]) {
 	cpSync(path, dir + "/" + path, { recursive: true });
 }
