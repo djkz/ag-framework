@@ -296,10 +296,23 @@ where
             .route("/p/{alias}/", get(home::<M>))
             .route("/p/{alias}/logout", post(logout));
     }
-    let app = app.layer(Extension(Arc::new(plan)));
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(async move {
+            if !plan.counts.is_empty() {
+                match plan.catalog().await {
+                    Ok((_, true)) => {}
+                    Ok((report, false)) => {
+                        eprintln!("Cannot start with an uncovered count source: {report}");
+                        std::process::exit(1);
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot prepare projection: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let app = app.layer(Extension(Arc::new(plan)));
             let port = std::env::var("PORT")
                 .unwrap_or_else(|_| "5203".into())
                 .parse::<u16>()

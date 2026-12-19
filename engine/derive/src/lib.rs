@@ -4,7 +4,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields, Type, parse_macro_input};
 
 /// Opt in to a typed, ordered row index by the existing id field.
-#[proc_macro_derive(Keyed)]
+#[proc_macro_derive(Keyed, attributes(calculation))]
 pub fn keyed(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
     let name = input.ident;
@@ -15,11 +15,48 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
             .find(|f| f.ident.as_ref().is_some_and(|i| i == "id"))
     {
         let ty = &id.ty;
+        let mut methods = vec![];
+        let mut rules = vec![];
+        for attribute in input
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("calculation"))
+        {
+            let rule = match attribute.parse_args::<Scalar>() {
+                Ok(rule) => rule,
+                Err(e) => return e.into_compile_error().into(),
+            };
+            let Scalar {
+                method,
+                left,
+                right,
+                remaining,
+            } = rule;
+            let args = quote!(name: stringify!(#method));
+            if remaining {
+                methods.push(quote! {
+                    pub fn #method(&self) -> u32 {
+                        let (total, used): (u32, u32) = (self.#left, self.#right);
+                        total.saturating_sub(used)
+                    }
+                });
+                rules.push(quote!(::c1::Calculation::Remaining {
+                    #args, units: stringify!(#left), used: stringify!(#right)
+                }));
+            } else {
+                methods.push(quote!(pub fn #method(&self) -> bool { self.#left && self.#right }));
+                rules.push(quote!(::c1::Calculation::Both {
+                    #args, left: stringify!(#left), right: stringify!(#right)
+                }));
+            }
+        }
         return quote! {
             impl ::c1::Keyed for #name {
+                const CALCULATIONS: &'static [::c1::Calculation] = &[#(#rules),*];
                 type Key = #ty;
                 fn key(&self) -> Self::Key { self.id }
             }
+            impl #name { #(#methods)* }
         }
         .into();
     }
@@ -73,7 +110,7 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
 }
 
 /// Bind only fields declared as Rows<T>. Scalar edits always replace the snapshot.
-#[proc_macro_derive(Replicated)]
+#[proc_macro_derive(Replicated, attributes(target_count))]
 pub fn replicated(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
     let name = input.ident;
@@ -82,20 +119,66 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
             .into_compile_error()
             .into();
     };
-    let fields: Vec<_> = data
-        .fields
+    let mut fields = vec![];
+    let mut types = vec![];
+    for field in &data.fields {
+        let Some(id) = &field.ident else { continue };
+        let Type::Path(path) = &field.ty else {
+            continue;
+        };
+        let Some(last) = path.path.segments.last() else {
+            continue;
+        };
+        if last.ident != "Rows" {
+            continue;
+        }
+        if let syn::PathArguments::AngleBracketed(args) = &last.arguments
+            && let Some(syn::GenericArgument::Type(row)) = args.args.first()
+        {
+            fields.push(id);
+            types.push(row);
+        }
+    }
+    let mut counts = vec![];
+    let mut checks = vec![];
+    for attr in input
+        .attrs
         .iter()
-        .filter_map(|f| {
-            let Type::Path(ty) = &f.ty else { return None };
-            if ty.path.segments.last()?.ident != "Rows" {
-                return None;
+        .filter(|a| a.path().is_ident("target_count"))
+    {
+        let Count {
+            into,
+            field,
+            source,
+            key,
+            filter,
+            scope,
+        } = match attr.parse_args() {
+            Ok(count) => count,
+            Err(e) => return e.into_compile_error().into(),
+        };
+        checks.push(quote! {
+            self.#into.check_count(&self.#source, |row| row.#key, |row| row.#filter, |parent| parent.#field)?;
+        });
+        counts.push(quote! {
+            ::c1::TargetCount {
+                into: stringify!(#into), field: stringify!(#field),
+                source: stringify!(#source), key: stringify!(#key),
+                filter: stringify!(#filter), scope: stringify!(#scope)
             }
-            f.ident.as_ref()
-        })
-        .collect();
+        });
+    }
+
     quote! {
         impl ::c1::Replicated for #name {
+            const CALCULATIONS: &'static [(&'static str,&'static [::c1::Calculation])] =
+                &[#((stringify!(#fields), <#types as ::c1::Keyed>::CALCULATIONS)),*];
+            const COUNTS: &'static [::c1::TargetCount] = &[#(#counts),*];
             const ROWS:&'static [&'static str]=&[#(stringify!(#fields)),*];
+            fn check_counts(&self) -> Result<(), &'static str> {
+                #(#checks)*
+                Ok(())
+            }
             fn apply_rows(&mut self,edit: ::c1::RowEdit)->Option<()> {
                 match edit.relation.as_str(){
                     #(stringify!(#fields)=>edit.update(&mut self.#fields),)*
@@ -105,4 +188,85 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+use syn::{
+    Ident, Token,
+    parse::{Parse, ParseStream},
+};
+
+struct Scalar {
+    method: Ident,
+    left: Ident,
+    right: Ident,
+    remaining: bool,
+}
+impl Parse for Scalar {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let method = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let left = input.parse()?;
+        let remaining = !input.peek(Token![&&]);
+        let right = if remaining {
+            input.parse::<Token![.]>()?;
+            let op: Ident = input.parse()?;
+            if op != "saturating_sub" {
+                return Err(syn::Error::new_spanned(
+                    op,
+                    "use a.saturating_sub(b), a && b, or an ordinary Rust method",
+                ));
+            }
+            let args;
+            syn::parenthesized!(args in input);
+            let rhs = args.parse()?;
+            if !args.is_empty() {
+                return Err(args.error("expected one field"));
+            }
+            rhs
+        } else {
+            input.parse::<Token![&&]>()?;
+            input.parse()?
+        };
+        Ok(Self {
+            method,
+            left,
+            right,
+            remaining,
+        })
+    }
+}
+struct Count {
+    into: Ident,
+    field: Ident,
+    source: Ident,
+    key: Ident,
+    filter: Ident,
+    scope: Ident,
+}
+impl Parse for Count {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let into = input.parse()?;
+        input.parse::<Token![.]>()?;
+        let field = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let source = input.parse()?;
+        input.parse::<Token![.]>()?;
+        let key = input.parse()?;
+        input.parse::<Token![if]>()?;
+        let filter = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let scope: Ident = input.parse()?;
+        if scope != "scope" {
+            return Err(syn::Error::new_spanned(scope, "expected scope = column"));
+        }
+        input.parse::<Token![=]>()?;
+        Ok(Self {
+            into,
+            field,
+            source,
+            key,
+            filter,
+            scope: input.parse()?,
+        })
+    }
 }

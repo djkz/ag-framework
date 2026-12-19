@@ -48,7 +48,7 @@ export async function verifyControls(page) {
 export async function run(app, checks, workspace) {
 	assert(checks.length, "No browser checks registered for " + app);
 	const db = process.env.KIT_DB;
-	assert.equal(new URL(db).host, "127.0.0.1:5560");
+	assert.match(new URL(db).host, /^127\.0\.0\.1:556[01]$/);
 	const schema = "verify_" + crypto.randomUUID().replaceAll("-", "");
 	const args = [db, "-XqAt", "-v", "ON_ERROR_STOP=1"];
 	const sql = (text) =>

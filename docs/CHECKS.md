@@ -1,6 +1,6 @@
 # Test the last unit
 
-The [starter guide](START.md) covers prerequisites. Use `./kit test drill` for the benchmark. It builds the server and Wasm, runs the Rust checks and starts a separate local server for Chromium. The [harness](../checks/lab.mjs) creates a randomly named Postgres schema, recreates the fixture for each schedule, and removes the schema afterward. It expects a disposable loopback database at port 5560. Interactive data lives in a separate schema.
+The [starter guide](START.md) covers prerequisites. Use `./kit test drill` for the benchmark. It builds the server and Wasm, runs the Rust checks and starts a separate local server for Chromium. The [harness](../checks/lab.mjs) creates a randomly named Postgres schema, recreates the fixture for each schedule, and removes the schema afterward. It expects a disposable loopback database at port 5560 or 5561 (`KIT_PG_PORT`). Interactive data lives in a separate schema.
 
 Run `./kit test starter` for the shared transport. The viewer observes the editor’s change without a reload. In `grantClock`, a scheduled grant starts and ends without another database write. The open confirmation loses permission, a direct request saves nothing, and session expiry clears the page.
 
@@ -14,6 +14,7 @@ Run `./kit test starter` for the shared transport. The viewer observes the edito
 | customers | Show Alice’s reservations at both desks in one section. Allow release at Downtown only. Compare the source target and command with the queue, then lose the reply and retry after reload. Withdraw North during review. Restore it temporarily and check automatic expiry. Check personal access to both page and data, then withdraw the last queue grant. |
 | [resident](../checks/resident.mjs) | Switch views without fetching. Compare each Release target with Oracle, then exercise it from each view. Break the queue read while a review is open, restore the data and withdraw access to one location. |
 | historyWitness | Compare desk membership, booking IDs and selected properties with base SQL. Omit a desk, drop a closed booking, change its holder or duplicate its ID. Also break the view itself. |
+| calculationParity | Evaluate generated SQL against authorized JSON rows. Compare with the real controls for two customers and staff through reservation, reminder and cancellation. |
 | replay | Compare five browser deltas to fresh authorized reads, including counts rebuilt from scratch. Reject a repeated revision and a wrong active flag at the affected step. |
 | releaseDelta | Release one of 2,003 bookings. Only its reservation and stock travel. Remove North access and verify eviction. |
 | scopedReads | Compare Oracle’s mounted scopes with the actual collection. Count stock projections on a scoped write, change two locations together, rename shared equipment and withdraw one grant. |
@@ -132,11 +133,11 @@ Measure the serialized size of the overview separately. A faster lookup does not
 ./kit change drill
 ```
 
-[The exercise](../checks/drill-change.mjs) copies the code to an ignored build directory. It checks a one-line holdback policy across the inspector, page and real transaction. It also expects Rust error E0004 when the Release policy case is removed. It disables an inventory trigger in the temporary schema and expects a catalog failure. It removes the guard and changes a button target in separate builds. Both deliberately incorrect variants must be detected. The two runtime mutations must build successfully. The exercise matches exact source text, so refactoring a patch site can require updating this script.
+[The exercise](../checks/drill-change.mjs) copies the code to an ignored build directory. It checks a one-line holdback policy across the inspector, page and real transaction. It challenges the relationship key type, the calculation operator and a conflicting SQL producer of the count. It also expects Rust error E0004 when the Release policy case is removed. It disables an inventory trigger in the temporary schema and expects a catalog failure. It removes the guard and changes a button target in separate builds. Both deliberately incorrect variants must be detected. The two runtime mutations must build successfully. The exercise matches exact source text, so refactoring a patch site can require updating this script.
 
 ## Where the evidence stops
 
 - **Product.** The schedules cover local demo identities, real Postgres effects and Chromium. The inbox is local. The calendar transfer remains a separate held-out benchmark.
 - **Ownership.** The same model evaluates proposals and fresh writes. Rust requires an admitted change in the mounted store. The SQL projection, independent writers, and the choice of row passed to a control still require review.
-- **Detection.** The four mutations are executable examples. There is no whole-program verifier, automatic witness selection or proof for arbitrary future changes. The suite runs in full. The separate desk check counts event messages during one schedule. It does not measure general invalidation cost.
+- **Detection.** The mutations are executable examples. There is no whole-program verifier, automatic witness selection or proof for arbitrary future changes. The suite runs in full. The separate desk check counts event messages during one schedule. It does not measure general invalidation cost.
 - **Cost.** The policy edit changes one comparison. Starting another application still involves SQL, a model, a view, package configuration and checks. These runs do not measure agent velocity or establish a win over another implementation.

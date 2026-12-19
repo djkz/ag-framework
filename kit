@@ -18,7 +18,9 @@ cd "$base"
 app=${2:-starter}
 [[ "$app" =~ ^[a-z][a-z0-9_]*$ && -f "$app/Cargo.toml" ]] || exit 2
 export C1_DEMO=1
-export KIT_DB="postgres://c1:lab_only@127.0.0.1:5560/c1"
+port=${KIT_PG_PORT:-5560}
+[[ "$port" =~ ^(5560|5561)$ ]] || { echo 'Use a disposable kit port (5560 or 5561)' >&2; exit 2; }
+export KIT_DB="postgres://c1:lab_only@127.0.0.1:$port/c1"
 schema=${KIT_SCHEMA:-kit_$app}
 [[ "$schema" =~ ^[a-z][a-z0-9_]{0,60}$ ]] || exit 2
 export C1_DATABASE="$KIT_DB?options=-csearch_path%3D$schema"

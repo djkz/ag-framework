@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 35
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: c1
           POSTGRES_PASSWORD: lab_only
@@ -43,6 +43,7 @@ jobs:
           ./kit test starter
           ./kit test drill
           ./kit change drill
+          psql postgres://c1:lab_only@127.0.0.1:5560/c1 -Xqf checks/pg-dependencies.sql
       - name: Check standalone export
         run: |
           ./kit new "$RUNNER_TEMP/my-app"

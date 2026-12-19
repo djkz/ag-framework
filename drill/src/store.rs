@@ -22,7 +22,7 @@ impl Store for Desk {
             Change::Cancel(id) => {
                 tx.query_one(
                     "UPDATE reservations SET released_at=now(),cancelled=true
-                     WHERE desk=$1 AND id=$2 AND customer=$3 AND released_at IS NULL RETURNING id",
+                     WHERE desk=$1 AND id=$2 AND customer=$3 AND active RETURNING id",
                     &[&scope.target, &id.0, &scope.actor],
                 )
                 .await?
@@ -30,7 +30,7 @@ impl Store for Desk {
             Change::Release(id) => {
                 tx.query_one(
                     "UPDATE reservations SET released_at = now()
-                 WHERE desk = $1 AND id = $2 AND released_at IS NULL RETURNING id",
+                 WHERE desk = $1 AND id = $2 AND active RETURNING id",
                     &[&scope.target, &id.0],
                 )
                 .await?

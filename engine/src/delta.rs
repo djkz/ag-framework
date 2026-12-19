@@ -9,6 +9,12 @@ pub trait Replicated {
     fn apply_rows(&mut self, edit: Edit) -> Option<()>;
     #[doc(hidden)]
     const ROWS: &'static [&'static str];
+    #[doc(hidden)]
+    const CALCULATIONS: &'static [(&'static str, &'static [crate::Calculation])] = &[];
+    #[doc(hidden)]
+    const COUNTS: &'static [crate::TargetCount] = &[];
+    #[doc(hidden)]
+    fn check_counts(&self) -> Result<(), &'static str>;
 }
 
 #[derive(Serialize, Deserialize)]

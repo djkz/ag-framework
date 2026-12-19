@@ -69,10 +69,13 @@ pub struct At<C> {
     command: C,
 }
 
+mod calculation;
 mod delta;
 mod records;
 mod rows;
 pub use c1_derive::{Keyed, Replicated};
+#[doc(hidden)]
+pub use calculation::{Calculation, TargetCount};
 #[doc(hidden)]
 pub use delta::Edit as RowEdit;
 pub use delta::Replicated;

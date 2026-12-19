@@ -5,6 +5,7 @@ import {
 	droppedDelta,
 	scopedReads,
 	replay,
+	calculationParity,
 } from "./resident.mjs";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -363,6 +364,7 @@ await run("drill", [
 	droppedDelta,
 	scopedReads,
 	replay,
+	calculationParity,
 	async function temporaryCoverage({ open, sql, together }) {
 		const alice = await open("Alice"),
 			bob = await open("Bob");

@@ -12,8 +12,11 @@ pub enum Relation<A> {
 
 #[derive(Serialize)]
 pub(super) struct Plan {
+    calculations: Vec<ScalarSql>,
+    pub(super) counts: &'static [TargetCount],
     resource: &'static str,
     views: Vec<String>,
+    sources: std::collections::BTreeMap<&'static str, String>,
     workspace: &'static str,
     collection: Vec<&'static str>,
     actions: &'static [&'static str],
@@ -33,10 +36,86 @@ fn identifier(key: &str) -> Result<&str, Error> {
     }
     Ok(key)
 }
+// Portable formulas take a single already-authorized JSON row. The host only
+// executes the count on ordinary reads. Oracle can check the scalar SQL offline.
+#[derive(Serialize)]
+struct ScalarSql {
+    relation: &'static str,
+    name: &'static str,
+    inputs: [&'static str; 2],
+    sql: String,
+}
+fn calculations<M: Screen>() -> Result<Vec<ScalarSql>, Error> {
+    let mut plan = vec![];
+    for &(relation, rules) in M::CALCULATIONS {
+        for rule in rules {
+            let (name, inputs, sql) = match *rule {
+                Calculation::Remaining { name, units, used } => (
+                    name,
+                    [units, used],
+                    format!("greatest((r->>'{units}')::bigint - (r->>'{used}')::bigint, 0)"),
+                ),
+                Calculation::Both { name, left, right } => (
+                    name,
+                    [left, right],
+                    format!("(r->>'{left}')::boolean AND (r->>'{right}')::boolean"),
+                ),
+            };
+            for input in inputs {
+                identifier(input)?;
+            }
+            plan.push(ScalarSql {
+                relation,
+                name,
+                inputs,
+                sql,
+            });
+        }
+    }
+    Ok(plan)
+}
+
+impl TargetCount {
+    // Only the aggregate crosses the ownership boundary. The physical source
+    // table is distinct from its (possibly narrower) read_* history view.
+    fn sql(&self) -> Result<String, Error> {
+        let source = identifier(self.source)?;
+        let key = identifier(self.key)?;
+        let scope = identifier(self.scope)?;
+        let filter = identifier(self.filter)?;
+        let field = identifier(self.field)?;
+        Ok(format!(
+            "(SELECT count(*) FROM \"{source}\" c WHERE c.\"{scope}\" = p.target_id AND c.\"{key}\" = p.id AND c.\"{filter}\") AS \"{field}\""
+        ))
+    }
+}
+
 impl Plan {
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut seen = BTreeSet::new();
         let mut parts = Vec::new();
+        let mut sources = std::collections::BTreeMap::new();
+        let mut outputs = BTreeSet::new();
+        for c in M::COUNTS {
+            if !outputs.insert((c.into, c.field))
+                || !M::READ
+                    .iter()
+                    .any(|r| matches!(r,Relation::List(n) if *n==c.into))
+                || !M::READ.iter().any(|r| match r {
+                    Relation::Owned(n, atom) => {
+                        *n == c.source && M::COLLECTION.is_none_or(|set| set.requires == *atom)
+                    }
+                    Relation::List(n) => *n == c.source,
+                    _ => false,
+                })
+            {
+                return Err(format!(
+                    "Invalid count {}.{}: check mounts, duplicates and collection coverage",
+                    c.into, c.field
+                )
+                .into());
+            }
+        }
         for relation in M::READ {
             let (name, scope, extra) = match relation {
                 Relation::Detail(name) | Relation::List(name) => {
@@ -62,7 +141,19 @@ impl Plan {
             {
                 return Err(format!("Reserved or duplicate read {name}").into());
             }
-            let source = format!("FROM {view} r WHERE r.target_id=g.target AND {scope}");
+            let counts = M::COUNTS
+                .iter()
+                .filter(|c| c.into == name)
+                .map(TargetCount::sql)
+                .collect::<Result<Vec<_>, _>>()?;
+            let from = if counts.is_empty() {
+                view
+            } else {
+                let sql = format!("SELECT p.*, {} FROM {view} p", counts.join(", "));
+                sources.insert(name, sql.clone());
+                format!("({sql})")
+            };
+            let source = format!("FROM {from} r WHERE r.target_id=g.target AND {scope}");
             let data = format!("(to_jsonb(r) - 'target_id' - 'owner_id' - 'sort_key'){extra}");
             parts.push(match relation {
                 Relation::Detail(_) => format!("(SELECT {data} {source})"),
@@ -113,6 +204,9 @@ impl Plan {
         ));
         Ok(Self {
             resource: M::NAME,
+            sources,
+            counts: M::COUNTS,
+            calculations: calculations::<M>()?,
             workspace: M::SECTION,
             collection,
             actions: M::Command::NAMES,
@@ -128,12 +222,36 @@ impl Plan {
         let mut db = connect().await?;
         let tx = db.build_transaction().read_only(true).start().await?;
         let mut roots = self.views.clone();
+        roots.extend(self.counts.iter().map(|c| c.source.to_owned()));
         roots.extend(["targets", "signed_in", "access", "timed_grants"].map(String::from));
         let mut routes = vec![];
         let mut covered = true;
         for row in tx.query(include_str!("catalog.sql"), &[&roots]).await? {
             covered &= row.try_get::<_, bool>(1)?;
             routes.push(row.try_get::<_, serde_json::Value>(0)?);
+        }
+        // Connect an aggregate to its physical wake path, even when it is
+        // independent of the owned read view.
+        for count in self.counts {
+            let overlaps: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_attribute
+                 WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped)",
+                    &[&format!("read_{}", count.into), &count.field],
+                )
+                .await?
+                .get(0);
+            if overlaps {
+                covered = false;
+                routes.push(serde_json::json!({"root":count.into,"field": count.field,"gap":"count shadows an existing view column"}));
+            }
+            if !routes
+                .iter()
+                .any(|r| r["root"] == count.source && r["wake"] == count.scope)
+            {
+                covered = false;
+                routes.push(serde_json::json!({"root":count.into,"source":count.source,"gap":"count scope does not match the database wake path"}));
+            }
         }
         // Prepare the real query without executing it or disclosing an actor's rows.
         if covered {
@@ -146,6 +264,8 @@ impl Plan {
             serde_json::json!({
                 "resource": self.resource, "coverage":"catalog", "routes":routes,
                 "overview_requires":self.requires,
+                "calculations": self.calculations,
+                "counts":self.counts,
                 "reads": {
                     "one": self.workspace,
                     "across": self.collection,

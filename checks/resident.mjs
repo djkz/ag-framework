@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { assert, button, click, expect, read, request, send } from "./lab.mjs";
 
@@ -308,9 +309,9 @@ export async function scopedReads({ open, sql, catalog }) {
 	sql(`create sequence north_reads minvalue 0 start 0;
         create sequence downtown_reads minvalue 0 start 0;
         alter view read_stock rename to actual_stock;
-        create view read_stock as select target_id,owner_id,sort_key,id,equipment_id,name,units,
-        active + case when target_id=(select id from targets where title='North')
-            then 0*nextval('north_reads') else 0*nextval('downtown_reads') end as active
+        create view read_stock as select target_id,owner_id,sort_key,id,equipment_id,name,
+        units + case when target_id=(select id from targets where title='North')
+            then 0*nextval('north_reads') else 0*nextval('downtown_reads') end as units
         from actual_stock;`);
 	const reads = () =>
 		JSON.parse(
@@ -431,4 +432,43 @@ export async function replay({ open, sql }) {
 	const bad = run();
 	assert.equal(bad.status, 2);
 	assert(bad.stderr.includes(`Step ${index + 1}: incremental`));
+}
+
+// Use exactly the rows a particular user received. The second customer
+// cannot reconstruct the public stock count from personal history.
+export async function calculationParity({ open, sql, catalog }) {
+	const { calculations } = JSON.parse(catalog().stdout);
+	const evaluate = (name, row) => {
+		const rule = calculations.find((c) => c.name === name);
+		assert(rule, name);
+		const hex = Buffer.from(JSON.stringify(row)).toString("hex");
+		return JSON.parse(sql(`select to_json(${rule.sql}) from
+			(select convert_from(decode('${hex}', 'hex'),'UTF8')::jsonb r) facts`));
+	};
+	const alice = await open("Alice");
+	const bob = await open("Bob");
+	const saw = (model) => model.stock.find((s) => s.name === "Circular saw");
+	const key = saw(await read(alice)).id;
+	const saved = await send(alice, request(alice, { Reserve: key }));
+	const theirs = await read(bob);
+	assert.deepEqual(theirs.reservations, []);
+	assert.equal(evaluate("available", saw(theirs)), 1);
+	await expect(button(bob, "Reserve Circular saw")).toBeEnabled();
+	const mine = (await read(alice)).reservations[0];
+	assert.equal(evaluate("held_by_me", mine), true);
+	await expect(button(alice, "Reserve Circular saw")).toBeDisabled();
+	await expect(alice.getByText("You already reserved this item.")).toBeVisible();
+	const staff = await open("Staff");
+	assert.equal(evaluate("held_by_me", (await read(staff)).reservations[0]), false);
+	assert.equal(evaluate("pickup_reminded", mine), false);
+	sql(readFileSync("drill/reminders.sql", "utf8"));
+	assert.equal(evaluate("pickup_reminded", (await read(alice)).reservations[0]), true);
+	await expect(alice.getByText("Pickup reminder sent", { exact: true })).toBeVisible();
+	await send(alice, request(alice, { Cancel: saved.receipt }));
+	const end = await read(alice);
+	assert.equal(evaluate("pickup_reminded", end.reservations[0]), false);
+	assert.equal(evaluate("held_by_me", end.reservations[0]), false);
+	assert.equal(evaluate("available", saw(end)), 2);
+	await expect(alice.getByText("Pickup reminder sent", { exact: true })).toHaveCount(0);
+	await expect(button(alice, "Reserve Circular saw")).toBeEnabled();
 }

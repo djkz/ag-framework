@@ -13,12 +13,12 @@ env -u NODE_OPTIONS bun install --frozen-lockfile
 env -u NODE_OPTIONS bunx playwright install chromium
 ```
 
-Use an isolated demo database. Skip this command if the local c1 database is already running on 5560. Stopping this disposable container erases the database.
+Use an isolated demo database. Skip this command if the local c1 database is already running on 5560. Stopping this disposable container erases the database. To keep an older database on 5560, use a separate container name, publish 5561 instead and set `export KIT_PG_PORT=5561` for all kit commands.
 
 ```sh
-docker run --rm -d --name c1-native-pg --tmpfs /var/lib/postgresql/data \
+docker run --rm -d --name c1-native-pg --tmpfs /var/lib/postgresql \
   -e POSTGRES_USER=c1 -e POSTGRES_PASSWORD=lab_only -e POSTGRES_DB=c1 \
-  -p 127.0.0.1:5560:5432 postgres:17-alpine
+  -p 127.0.0.1:5560:5432 postgres:19-alpine
 ```
 
 Once Postgres accepts connections, initialize the schema once. Checks use separate temporary schemas. Open [the task](http://localhost:5203/) after starting the server.
@@ -57,6 +57,18 @@ Derive `c1::Replicated` on the root model. The derive binds direct fields spelle
 For a repeated count by key, use `Rows<Item, Group>` and implement `c1::Membership<Item>` on a small ordered, copyable key. Return `Some(key)` when that row contributes and `None` otherwise. Read `items.count(key)`. The runtime builds counts on load and replaces contributions when rows change. Use only facts from that row. A clock, a policy lookup or another collection can change without a row edit.
 
 To compare a stream against fresh reads, pipe JSON into `./kit oracle starter --replay`. Supply `initial` (the snapshot event) and `steps` (each with the delta `event` and the independently fetched `expected` model for that revision). Start a new trace after a snapshot. Keep the same user and pause concurrent writes between each event and read.
+
+## Choose where a calculation runs
+
+For a keyed row, place `#[calculation(remaining = capacity.saturating_sub(used))]` or `#[calculation(ready = enabled && approved)]` after its derive. Call `row.remaining()` or `row.ready()`. The first accepts two `u32` fields, the second two booleans. The derive checks the operands and generates Rust methods. The plan reports named inputs and SQL expressions over a complete authorized JSON row aliased as `r`. Normal reads use the Rust method. Keep other calculations in ordinary Rust.
+
+For a total visible to **every reader of the parent at one target**, declare `#[target_count(rooms.used = bookings.room_id if active, scope = site)]` after the root's `c1::Replicated` derive.
+
+- Mount `rooms` as a list. Give its Rust row a `used: u32` field. Leave that field out of `read_rooms`.
+- Mount `bookings` as a list or owned relation. Its physical table must have that name. Its Rust and SQL rows must agree on the parent key `room_id` and boolean `active`. The table's `site` column must carry the target ID. The visibility of this count is a product decision. It can reveal activity hidden by ownership.
+- The server counts directly from that table at the parent's target. Personal snapshots use the supplied count. For a collection, the widening atom on an owned child must match the collection grant. The browser and native inspector then check each total from the complete set of children. This contract excludes pagination and partially loaded histories.
+
+Run `./kit plan starter` for the generated SQL and `./kit oracle starter --db` after initialization for database coverage. Replace `starter` with the application name.
 
 ## Render the page
 

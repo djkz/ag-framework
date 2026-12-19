@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 pub trait Keyed {
     type Key: Copy + Ord;
+    #[doc(hidden)]
+    const CALCULATIONS: &'static [crate::Calculation] = &[];
     fn key(&self) -> Self::Key;
 }
 
@@ -84,6 +86,33 @@ impl<T: Keyed, I: Membership<T>> Rows<T, I> {
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.into_iter()
+    }
+    /// The caller has established a complete collection, including the
+    /// widening permission for an owned relation. A personal read cannot.
+    #[doc(hidden)]
+    pub fn check_count<C: Keyed, J: Membership<C>>(
+        &self,
+        children: &Rows<C, J>,
+        parent: fn(&C) -> T::Key,
+        includes: fn(&C) -> bool,
+        expected: fn(&T) -> u32,
+    ) -> Result<(), &'static str> {
+        let mut counts = BTreeMap::new();
+        for child in children {
+            let key = parent(child);
+            if self.get(key).is_none() {
+                return Err("Incomplete reference");
+            }
+            if includes(child) {
+                *counts.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        for row in self {
+            if counts.get(&row.key()).copied().unwrap_or(0) != expected(row) as usize {
+                return Err("Incomplete collection count");
+            }
+        }
+        Ok(())
     }
     pub fn count(&self, group: I) -> usize {
         self.0.counts.get(&group).copied().unwrap_or(0)

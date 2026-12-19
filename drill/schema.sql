@@ -9,10 +9,12 @@ CREATE TABLE inventory (
 CREATE TABLE reservations (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), number bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
  desk uuid NOT NULL, inventory uuid NOT NULL, customer uuid NOT NULL REFERENCES actors,
- released_at timestamptz, cancelled boolean NOT NULL DEFAULT false CHECK (NOT cancelled OR released_at IS NOT NULL),
+ released_at timestamptz,
+ active boolean GENERATED ALWAYS AS (released_at IS NULL) STORED,
+ cancelled boolean NOT NULL DEFAULT false CHECK (NOT cancelled OR NOT active),
  FOREIGN KEY(desk,inventory) REFERENCES inventory(desk,id)
 );
-CREATE INDEX active_stock ON reservations(inventory) WHERE released_at IS NULL;
+CREATE INDEX active_stock ON reservations(inventory) WHERE active;
 CREATE INDEX reservation_history ON reservations(desk,number DESC);
 CREATE TABLE inbox (
  reservation uuid PRIMARY KEY REFERENCES reservations, recipient uuid NOT NULL REFERENCES actors,
@@ -35,12 +37,10 @@ INSERT INTO inventory(desk,equipment,units)
  ('North','Drill',3),('North','Circular saw',0),('North','Sander',1)
  ) f(title,item,units) JOIN targets t ON t.title=f.title JOIN equipment e ON e.name=f.item;
 
--- Counts include every holder. History has a separate owner scope.
+-- The projection adds the authorized desk-wide count to these stock rows.
 CREATE VIEW read_stock AS
  SELECT i.desk AS target_id, NULL::uuid AS owner_id, e.name AS sort_key,
-        i.id,i.equipment AS equipment_id,e.name,i.units,
-        (SELECT count(*) FROM reservations r
-         WHERE r.inventory=i.id AND r.released_at IS NULL) AS active
+        i.id,i.equipment AS equipment_id,e.name,i.units
  FROM inventory i JOIN equipment e ON e.id=i.equipment;
 
 -- Directory of holders within the caller's visible history only.
@@ -52,6 +52,6 @@ CREATE VIEW read_customers AS
 CREATE VIEW read_reservations AS
  SELECT r.desk AS target_id, r.customer AS owner_id, -r.number AS sort_key,
         r.id,r.number,r.inventory,r.customer AS customer_id,r.cancelled,
-        r.released_at IS NULL AS active,i.reservation IS NOT NULL AS reminded
+        r.active,i.reservation IS NOT NULL AS reminded
  FROM reservations r
  LEFT JOIN inbox i ON i.reservation=r.id;

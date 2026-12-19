@@ -40,16 +40,14 @@ You can also read along in the [finished package](../drill). The links point to 
 Start with the question Bob asks after Alice gets the drill. How many units are left?
 
 ```rust
-impl Stock {
-    pub fn available(&self) -> u32 {
-        self.units.saturating_sub(self.active)
-    }
-}
+#[calculation(available = units.saturating_sub(active))]
 ```
+
+Put that attribute on the keyed `Stock` struct. It creates the Rust method `stock.available()` for the browser and server. You can inspect the equivalent SQL in `./kit plan drill`. The ordinary read sends the two inputs once and both sides can compute the answer.
 
 There is one unit and one active reservation. Bob sees zero available even though **his own reservation list is empty**. That gives us two different facts to carry through the app. Stock needs a count for the whole desk. History needs only the reservations this person can read.
 
-One more question affects Reserve. Does this person already hold the item? Let each active reservation marked `mine` contribute its inventory ID to `MyHold`. The desk can then look up a count for each item. The model derives `c1::Replicated` so a live change replaces the old contribution automatically. The desk-wide stock count still comes from SQL because this person cannot see everyone’s reservations.
+One more question affects Reserve. Does this person already hold the item? Let each active reservation marked `mine` contribute its inventory ID to `MyHold`. The desk can then look up a count for each item. The model derives `c1::Replicated` so a live change replaces the old contribution automatically. The desk-wide stock count still comes from SQL because this person cannot see everyone’s reservations. On `Desk`, the declaration `#[target_count(stock.active = reservations.inventory if active, scope = desk)]` publishes one number per stock row. It explicitly allows every reader of that stock to see the total at their desk. The queue grant still controls who can see the underlying bookings.
 
 Create `drill/src/model.rs` with the following definitions. The folded block includes the calculation above. Append the decision immediately below it.
 
@@ -86,6 +84,7 @@ pub enum Atom {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+#[calculation(available = units.saturating_sub(active))]
 pub struct Stock {
     pub id: InventoryId,
     pub equipment_id: EquipmentId,
@@ -94,9 +93,6 @@ pub struct Stock {
     pub active: u32,
 }
 impl Stock {
-    pub fn available(&self) -> u32 {
-        self.units.saturating_sub(self.active)
-    }
     fn available_unit(&self) -> Result<AvailableUnit, Refusal> {
         if self.available() == 0 {
             return Err(Refusal::Unavailable);
@@ -105,6 +101,8 @@ impl Stock {
     }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+#[calculation(held_by_me = mine && active)]
+#[calculation(pickup_reminded = active && reminded)]
 pub struct Reservation {
     pub id: ReservationId,
     pub number: i64,
@@ -119,11 +117,13 @@ pub struct Reservation {
 pub struct MyHold(InventoryId);
 impl c1::Membership<Reservation> for MyHold {
     fn group(row: &Reservation) -> Option<Self> {
-        (row.mine && row.active).then_some(MyHold(row.inventory))
+        row.held_by_me().then_some(MyHold(row.inventory))
     }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Replicated)]
+// Publish the count to everyone at this desk. Holder identities stay scoped.
+#[target_count(stock.active = reservations.inventory if active, scope = desk)]
 pub struct Desk {
     pub title: String,
     pub actor: String,
@@ -188,9 +188,6 @@ impl Reservation {
         } else {
             ReservationState::Released
         }
-    }
-    pub fn pickup_reminded(&self) -> bool {
-        self.active && self.reminded
     }
 }
 
@@ -355,7 +352,6 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
                 return Err("Inconsistent customer identity");
             }
         }
-        let mut counts = BTreeMap::new();
         for item in &desk.model.stock {
             if !items.insert(item.id) {
                 return Err("Duplicate inventory");
@@ -366,7 +362,9 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
             {
                 return Err("Inconsistent equipment identity");
             }
-            counts.insert(item.id, 0u32);
+            if item.active > item.units {
+                return Err("Overbooked inventory");
+            }
         }
         for r in &desk.model.reservations {
             if !ids.insert(r.id) || (r.active && r.cancelled) {
@@ -374,13 +372,6 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
             }
             if desk.model.customers.get(r.customer_id).is_none() {
                 return Err("Incomplete customer reference");
-            }
-            let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
-            *count += u32::from(r.active);
-        }
-        for item in &desk.model.stock {
-            if item.active != counts[&item.id] || item.active > item.units {
-                return Err("Incomplete queue");
             }
         }
     }
@@ -419,10 +410,12 @@ CREATE TABLE inventory (
 CREATE TABLE reservations (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), number bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
  desk uuid NOT NULL, inventory uuid NOT NULL, customer uuid NOT NULL REFERENCES actors,
- released_at timestamptz, cancelled boolean NOT NULL DEFAULT false CHECK (NOT cancelled OR released_at IS NOT NULL),
+ released_at timestamptz,
+ active boolean GENERATED ALWAYS AS (released_at IS NULL) STORED,
+ cancelled boolean NOT NULL DEFAULT false CHECK (NOT cancelled OR NOT active),
  FOREIGN KEY(desk,inventory) REFERENCES inventory(desk,id)
 );
-CREATE INDEX active_stock ON reservations(inventory) WHERE released_at IS NULL;
+CREATE INDEX active_stock ON reservations(inventory) WHERE active;
 CREATE INDEX reservation_history ON reservations(desk,number DESC);
 CREATE TABLE inbox (
  reservation uuid PRIMARY KEY REFERENCES reservations, recipient uuid NOT NULL REFERENCES actors,
@@ -445,12 +438,10 @@ INSERT INTO inventory(desk,equipment,units)
  ('North','Drill',3),('North','Circular saw',0),('North','Sander',1)
  ) f(title,item,units) JOIN targets t ON t.title=f.title JOIN equipment e ON e.name=f.item;
 
--- Counts include every holder. History has a separate owner scope.
+-- The projection adds the authorized desk-wide count to these stock rows.
 CREATE VIEW read_stock AS
  SELECT i.desk AS target_id, NULL::uuid AS owner_id, e.name AS sort_key,
-        i.id,i.equipment AS equipment_id,e.name,i.units,
-        (SELECT count(*) FROM reservations r
-         WHERE r.inventory=i.id AND r.released_at IS NULL) AS active
+        i.id,i.equipment AS equipment_id,e.name,i.units
  FROM inventory i JOIN equipment e ON e.id=i.equipment;
 
 -- Directory of holders within the caller's visible history only.
@@ -462,14 +453,14 @@ CREATE VIEW read_customers AS
 CREATE VIEW read_reservations AS
  SELECT r.desk AS target_id, r.customer AS owner_id, -r.number AS sort_key,
         r.id,r.number,r.inventory,r.customer AS customer_id,r.cancelled,
-        r.released_at IS NULL AS active,i.reservation IS NOT NULL AS reminded
+        r.active,i.reservation IS NOT NULL AS reminded
  FROM reservations r
  LEFT JOIN inbox i ON i.reservation=r.id;
 ```
 
 </details>
 
-Stock counts every holder, including holders the viewer cannot see. Reservations carry a typed customer ID. The customer view returns one name per holder at a desk, subject to the same history grant. A customer who has never booked anything stays outside this read. A customer directory would need its own access decision.
+The database defines `reservations.active` once from `released_at`. The count, the history read, both closing writes and the reminder job use it. Keep the count itself out of `read_stock`. The reader adds the subquery from `Desk` and rejects a second producer of that field. Reservations carry a typed customer ID. The customer view returns one name per holder at a desk, subject to the same history grant. A customer who has never booked anything stays outside this read. A customer directory would need its own access decision.
 
 The [reader](../engine/src/pg/reader.rs) compiles the relation list into one query at startup. All three relations require the current target. `List` includes only rows without an owner. `Owned` includes only rows with an owner, and widens from personal history to the desk queue when the actor holds `ReadQueue`. The reader computes `mine` using the authenticated identity. Use `./kit plan drill` to see the exact SQL.
 
@@ -500,7 +491,7 @@ impl Store for Desk {
             Change::Cancel(id) => {
                 tx.query_one(
                     "UPDATE reservations SET released_at=now(),cancelled=true
-                     WHERE desk=$1 AND id=$2 AND customer=$3 AND released_at IS NULL RETURNING id",
+                     WHERE desk=$1 AND id=$2 AND customer=$3 AND active RETURNING id",
                     &[&scope.target, &id.0, &scope.actor],
                 )
                 .await?
@@ -508,7 +499,7 @@ impl Store for Desk {
             Change::Release(id) => {
                 tx.query_one(
                     "UPDATE reservations SET released_at = now()
-                 WHERE desk = $1 AND id = $2 AND released_at IS NULL RETURNING id",
+                 WHERE desk = $1 AND id = $2 AND active RETURNING id",
                     &[&scope.target, &id.0],
                 )
                 .await?
@@ -533,7 +524,7 @@ reserve: target.nullable()
 
 In Rust, Serde decodes the Postgres result into the same `Desk` type that the browser reads. The app sends a `Command` inside the kit's request envelope. An example of the command itself is `{"Reserve":"00000000-0000-4000-8000-000000000003"}`. The kit attaches the session, target and request identity.
 
-That removes the separate wire file. One duplication remains. Change the projected column `active` to `reserved` and Rust can still compile. Deserializing the query result will fail. The database check earns its place here.
+A mismatched Rust relationship key fails compilation. Physical column names still require a database check. The server prepares the generated query at startup for a model with target counts. It also checks the source trigger against the declared scope. A missing field in an ordinary view can still fail during decoding.
 
 ## 4. Bind the interaction and draw the page in [view.rs](../drill/src/view.rs)
 
@@ -806,7 +797,7 @@ Save this as [drill/reminders.sql](../drill/reminders.sql).
 -- The active reservation is the durable work item. A local inbox stands in for delivery.
 WITH due AS (
  SELECT r.id,r.customer FROM reservations r
- WHERE released_at IS NULL AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.reservation=r.id)
+ WHERE active AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.reservation=r.id)
  ORDER BY number FOR UPDATE OF r SKIP LOCKED
 )
 INSERT INTO inbox(reservation,recipient) SELECT id,customer FROM due
@@ -848,7 +839,7 @@ Compare `oneActiveReservation` and `duplicateInFlight`. Both send two requests f
 
 With one active saw reservation in Alice’s snapshot, Oracle observes that changing `mine`, `active` or `inventory` on that reservation changes the Reserve offer. The browser and transaction use the same rule. Adding it took a model edit and one line of refusal copy in the view.
 
-Which tables feed that count? Run `KIT_SCHEMA=desk_tutorial ./kit oracle drill --db`. Under `read_stock`, both `inventory` and `reservations` should report `wake: "desk"`. Follow the foreign key from `reservations(desk, inventory)` to `inventory(desk, id)`. Its first column carries the workspace identity. A reservation at Downtown should leave North asleep.
+Which tables feed that count? Run `KIT_SCHEMA=desk_tutorial ./kit oracle drill --db`. Look for `inventory` under `read_stock` and the separate `reservations` root used by `counts`. Both should report `wake: "desk"`. Follow the foreign key from `reservations(desk, inventory)` to `inventory(desk, id)`. Its first column carries the workspace identity. A reservation at Downtown should leave North asleep.
 
 The catalog cannot tell us whether the count includes the correct rows. Stop the server and run the two checks you copied into **my-desk**. They build your application and create separate Postgres fixtures. Your interactive reservations stay intact.
 

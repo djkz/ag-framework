@@ -27,6 +27,7 @@ pub enum Atom {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+#[calculation(available = units.saturating_sub(active))]
 pub struct Stock {
     pub id: InventoryId,
     pub equipment_id: EquipmentId,
@@ -35,9 +36,6 @@ pub struct Stock {
     pub active: u32,
 }
 impl Stock {
-    pub fn available(&self) -> u32 {
-        self.units.saturating_sub(self.active)
-    }
     fn available_unit(&self) -> Result<AvailableUnit, Refusal> {
         if self.available() == 0 {
             return Err(Refusal::Unavailable);
@@ -46,6 +44,8 @@ impl Stock {
     }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+#[calculation(held_by_me = mine && active)]
+#[calculation(pickup_reminded = active && reminded)]
 pub struct Reservation {
     pub id: ReservationId,
     pub number: i64,
@@ -60,11 +60,13 @@ pub struct Reservation {
 pub struct MyHold(InventoryId);
 impl c1::Membership<Reservation> for MyHold {
     fn group(row: &Reservation) -> Option<Self> {
-        (row.mine && row.active).then_some(MyHold(row.inventory))
+        row.held_by_me().then_some(MyHold(row.inventory))
     }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Replicated)]
+// Publish the count to everyone at this desk. Holder identities stay scoped.
+#[target_count(stock.active = reservations.inventory if active, scope = desk)]
 pub struct Desk {
     pub title: String,
     pub actor: String,
@@ -129,9 +131,6 @@ impl Reservation {
         } else {
             ReservationState::Released
         }
-    }
-    pub fn pickup_reminded(&self) -> bool {
-        self.active && self.reminded
     }
 }
 
@@ -287,7 +286,6 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
                 return Err("Inconsistent customer identity");
             }
         }
-        let mut counts = BTreeMap::new();
         for item in &desk.model.stock {
             if !items.insert(item.id) {
                 return Err("Duplicate inventory");
@@ -298,7 +296,9 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
             {
                 return Err("Inconsistent equipment identity");
             }
-            counts.insert(item.id, 0u32);
+            if item.active > item.units {
+                return Err("Overbooked inventory");
+            }
         }
         for r in &desk.model.reservations {
             if !ids.insert(r.id) || (r.active && r.cancelled) {
@@ -306,13 +306,6 @@ pub fn validate_queues(data: &Records<Desk>) -> Result<(), &'static str> {
             }
             if desk.model.customers.get(r.customer_id).is_none() {
                 return Err("Incomplete customer reference");
-            }
-            let count = counts.get_mut(&r.inventory).ok_or("Incomplete inventory")?;
-            *count += u32::from(r.active);
-        }
-        for item in &desk.model.stock {
-            if item.active != counts[&item.id] || item.active > item.units {
-                return Err("Incomplete queue");
             }
         }
     }

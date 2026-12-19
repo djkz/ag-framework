@@ -76,6 +76,7 @@ impl<M: Screen> Resident<M> {
                     if !source.model.permissions().holds(scope.requires) {
                         return Err("Workspace outside read scope");
                     }
+                    source.model.check_counts()?;
                     if by_id.insert(source.target, Arc::new(source)).is_some() {
                         return Err("Duplicate workspace");
                     }
@@ -107,6 +108,7 @@ impl<M: Screen> Resident<M> {
                         if !model.permissions().holds(M::COLLECTION?.requires) {
                             return None;
                         }
+                        model.check_counts().ok()?;
                         *entry = Arc::new(Workspace { target: *id, model });
                     }
                 }

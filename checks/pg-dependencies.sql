@@ -9,16 +9,20 @@ SET LOCAL search_path TO :"lab";
 \ir ../drill/schema.sql
 \ir ../engine/watch.sql
 
+-- Exercise the planner's actual subquery alongside the underlying stock view.
+\set stock_sql `./kit plan drill | env -u NODE_OPTIONS bun -e "console.log((await Bun.stdin.json()).sources.stock)"`
+CREATE VIEW measured_stock AS :stock_sql;
+
 -- Materialize once, off the write path. Column zero covers table dependencies.
 CREATE TEMP TABLE links AS
-SELECT DISTINCT v.relname AS view_name, d.refobjid AS source, a.attname AS field
+SELECT DISTINCT CASE WHEN v.relname='measured_stock' THEN 'read_stock'::name ELSE v.relname END AS view_name, d.refobjid AS source, a.attname AS field
 FROM pg_rewrite r
 JOIN pg_class v ON v.oid=r.ev_class
 JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
   AND d.refclassid='pg_class'::regclass AND d.refobjid<>v.oid
 LEFT JOIN pg_attribute a ON a.attrelid=d.refobjid AND a.attnum=d.refobjsubid
 WHERE v.relnamespace=current_schema()::regnamespace AND r.rulename='_RETURN'
-  AND v.relname IN ('read_stock','read_customers','read_reservations');
+  AND v.relname IN ('read_stock','measured_stock','read_customers','read_reservations');
 
 CREATE TEMP TABLE candidates (view_name name PRIMARY KEY);
 CREATE FUNCTION probe() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -35,7 +39,7 @@ CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON reservations FOR EACH R
 
 -- Compare the candidate set with independent, complete materializations.
 CREATE TEMP VIEW results AS
-  SELECT 'read_stock'::name AS view_name, jsonb_agg(s ORDER BY id) AS rows FROM read_stock s
+  SELECT 'read_stock'::name AS view_name, jsonb_agg(s ORDER BY id) AS rows FROM measured_stock s
   UNION ALL SELECT 'read_customers',jsonb_agg(c ORDER BY id) FROM read_customers c
   UNION ALL SELECT 'read_reservations',jsonb_agg(r ORDER BY id) FROM read_reservations r;
 CREATE TEMP TABLE prior AS TABLE results;

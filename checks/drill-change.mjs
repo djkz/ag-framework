@@ -63,6 +63,12 @@ const check = async () => {
 			await p.reload();
 			await expect(button(p, "Reserve Circular saw")).toBeDisabled();
 			assert.equal(sql("select count(*) from reservations"), "1");
+			sql("alter view read_stock rename to base_stock; create view read_stock as select *, 0 as active from base_stock");
+			const collision = catalog();
+			assert.equal(collision.status, 1, collision.stderr);
+			assert.match(collision.stdout, /count shadows/);
+			sql("drop view read_stock; alter view base_stock rename to read_stock");
+			console.log("DETECTED duplicate count in SQL view");
 			sql("alter table inventory disable trigger c1_change");
 			const broken = catalog();
 			assert.equal(broken.status, 1, broken.stderr);
@@ -79,6 +85,16 @@ const held = replace(
 	"if self.available() <= 1",
 );
 try {
+	for (const [from, to, diagnostic] of [
+		["reservations.inventory if active", "reservations.customer_id if active", /expected `InventoryId`, found `CustomerId`/],
+		["units.saturating_sub(active)", "units.wrapping_sub(active)", /ordinary Rust method/],
+	]) {
+		writeFileSync(model, replace(original, from, to));
+		const result = spawnSync("cargo", ["check", "--locked", "-p", "drill", "--lib"], {encoding:"utf8"});
+		assert.notEqual(result.status, 0);
+		assert.match(result.stderr, diagnostic);
+		console.log("DETECTED invalid calculation", to);
+	}
 	writeFileSync(
 		model,
 		replace(
