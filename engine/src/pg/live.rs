@@ -30,8 +30,12 @@ pub(super) fn start() -> Feed {
 }
 
 async fn listen(feed: &Feed) -> Result<(), Error> {
-    let (db, mut connection) =
-        tokio_postgres::connect(&std::env::var("C1_DATABASE")?, NoTls).await?;
+    let database = pool::database()?;
+    let (db, mut connection) = tokio::time::timeout(
+        Duration::from_secs(5),
+        database.config.connect(database.tls.clone()),
+    )
+    .await??;
     // Drive the connection while LISTEN is being installed, then keep the client alive.
     let subscribe = async {
         let channel: String = db.query_one(

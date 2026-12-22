@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use std::future::Future;
-use tokio_postgres::{NoTls, Transaction};
+use tokio_postgres::Transaction;
 mod reader;
 use reader::Plan;
 pub use reader::Relation;
@@ -35,16 +35,8 @@ pub trait Store: Resource {
         grant: Grant<'_, '_, Self::Change>,
     ) -> impl Future<Output = Result<Uuid, Error>> + Send;
 }
-async fn connect() -> Result<tokio_postgres::Client, Error> {
-    let url = std::env::var("C1_DATABASE")?;
-    let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("Postgres {e}")
-        }
-    });
-    Ok(db)
-}
+mod pool;
+use pool::connect;
 
 struct Session {
     id: Uuid,

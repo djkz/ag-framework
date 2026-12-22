@@ -56,6 +56,8 @@ cd ../my-app
 
 Follow the generated README for the toolchain and database setup. The export includes the engine, starter, checks and [optional date and USD inputs](docs/START.md#optional-inputs). The included host runs on loopback with public demo credentials. Use synthetic data.
 
+The server shares a [Postgres connection pool](docs/START.md#postgres-connections) across requests and keeps one dedicated listener for live updates. Remote databases use verified TLS. To check the pool and listener against a disposable database in this repository, run `./kit build drill` and `./checks/pg-tls` with Docker, OpenSSL and psql installed.
+
 ## Examples
 
 Start with the smallest example that has your command’s inputs.

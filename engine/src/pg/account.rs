@@ -26,6 +26,7 @@ pub(super) async fn sign_in(
     else {
         return Ok(None);
     };
+    drop(db);
     let actor: Uuid = row.get(0);
     let hash: String = row.get(1);
     let verified = tokio::task::spawn_blocking(move || {
@@ -40,7 +41,8 @@ pub(super) async fn sign_in(
         return Ok(None);
     }
     let token = Uuid::new_v4();
-    let created = db
+    let created = connect()
+        .await?
         .execute(
             "INSERT INTO sessions(actor,token_hash)
          SELECT id,sha256(uuid_send($1)) FROM actors WHERE id=$2 AND password_hash=$3",

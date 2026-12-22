@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# A throwaway PG19 with a private test CA, listening only on loopback.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset C1_DEMO C1_LAN C1_PG_CA_FILE PGSSLROOTCERT C1_PG_POOL_SIZE
+tmp=$(mktemp -d /tmp/c1-tls.XXXXXXXX)
+cleanup() {
+  if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  if [[ -n ${container:-} ]]; then docker rm -f "$container" >/dev/null; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+mkdir "$tmp/server"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=LocalTestRoot \
+  -keyout "$tmp/ca.key" -out "$tmp/ca.pem" 2>"$tmp/log"
+openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$tmp/server/server.key" \
+  -out "$tmp/leaf.csr" 2>>"$tmp/log"
+printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' >"$tmp/extensions"
+openssl x509 -req -days 1 -in "$tmp/leaf.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" \
+  -CAcreateserial -extfile "$tmp/extensions" -out "$tmp/server/server.crt" 2>>"$tmp/log"
+container=$(docker run -d --rm -p 127.0.0.1::5432 -v "$tmp/server:/test:ro" \
+  -e POSTGRES_PASSWORD=fixture --entrypoint sh postgres:19-alpine -ec '
+  cp /test/server.* /tmp/
+  chmod 600 /tmp/server.key
+  chown postgres /tmp/server.key
+  exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key')
+port=$(docker port "$container" 5432/tcp |cut -d: -f2)
+base="postgres://postgres:fixture@localhost:$port/postgres"
+url="$base?sslmode=verify-full&sslrootcert=$tmp/ca.pem"
+for i in {1..80}; do
+  if pg_isready -q -t 1 -d "$url"; then break; fi
+  sleep .25
+done
+psql "$url" -Xq -v ON_ERROR_STOP=1 --single-transaction -c 'CREATE SCHEMA demo; SET LOCAL search_path=demo; SET LOCAL client_min_messages=warning' \
+  -f engine/schema.sql -f examples/drill/schema.sql -f engine/watch.sql
+options="options=-csearch_path%3Ddemo&application_name=kit_tls"
+export C1_DATABASE="$url&$options"
+target/debug/drill --oracle-db >/dev/null
+for invalid in "${C1_DATABASE/localhost/127.0.0.1}" "$base?sslmode=require&$options"; do
+  if C1_DATABASE="$invalid" target/debug/drill --oracle-db >"$tmp/log" 2>&1; then
+    echo "Unexpected successful TLS connection" >&2
+    exit 1
+  fi
+  grep -qi 'tls' "$tmp/log" || { cat "$tmp/log"; exit 1; }
+done
+C1_DATABASE="$base?sslmode=require&$options" C1_PG_CA_FILE="$tmp/ca.pem" PORT=0 target/debug/drill >"$tmp/address" &
+pid=$!
+for i in {1..50}; do
+  if [[ $(psql "$url" -XqAt -c "SELECT count(*),count(*) FILTER (WHERE ssl),count(*) FILTER(WHERE query LIKE 'LISTEN %') FROM pg_stat_activity JOIN pg_stat_ssl USING(pid) WHERE application_name='kit_tls'") == '2|2|1' ]]; then
+    echo 'TLS passed for the query pool, listener and catalog. Wrong hostname and untrusted CA refused.'
+    exit 0
+  fi
+  sleep .2
+done
+echo 'Missing encrypted Rust connections' >&2
+exit 1

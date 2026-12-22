@@ -17,6 +17,11 @@ tokio-postgres.workspace=true
 tokio={version="1", features=["rt-multi-thread","macros","net","sync","time"]}
 axum="0.8"
 argon2 = "0.5"
+deadpool-postgres = { version = "0.14", default-features = false }
+tokio-postgres-rustls = { version="0.14", features=["aws-lc-rs"] }
+rustls = { version="0.23", default-features=false, features=["std","aws_lc_rs","tls12"] }
+rustls-native-certs = "0.8"
+form_urlencoded = "1"
 rmcp = { version = "3.16", default-features = false, features = ["transport-streamable-http-server"], optional = true }
 schemars = { version = "1", features = ["uuid1"], optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]

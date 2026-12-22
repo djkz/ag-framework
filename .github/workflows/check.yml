@@ -56,6 +56,8 @@ jobs:
           ./kit test board
           ./kit change drill
           psql postgres://c1:lab_only@127.0.0.1:5560/c1 -Xqf checks/pg-dependencies.sql
+      - name: Check Postgres TLS for queries and live updates
+        run: ./checks/pg-tls
       - name: Check standalone export
         run: |
           ./kit new "$RUNNER_TEMP/my-app"

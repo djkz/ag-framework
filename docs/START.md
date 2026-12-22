@@ -203,6 +203,24 @@ The server checks the bearer session on each request. `tools/list` describes the
 
 To inspect a proposed write offline, pipe `[snapshot, {"name":"complete","arguments":{"target":"…","request":"…"}}]` with real UUIDs to `./kit oracle starter --tool`. Use the model returned by `read` for the snapshot. Oracle decodes the same tool call and explains the offer for that snapshot. Only a live commit checks current access and writes a receipt.
 
+## Postgres connections
+
+A server shares a query pool across browser and MCP requests. Set `C1_PG_POOL_SIZE` to the number of queries you want to allow concurrently per process (default 20). Budget one more connection for LISTEN. A live tab holds no pool slot between requests. Checkout waits up to five seconds, including connection setup.
+
+The kit commands use a loopback database. To connect a built binary to an existing database, provide its URL in `C1_DATABASE` with the schema search path. Remote TCP connections verify the certificate and hostname using the system roots. For a private CA set `C1_PG_CA_FILE` to the path of its PEM bundle.
+
+After building Starter, check the connection against an initialized demo schema. This example uses a private CA. The kit commands set their own local URL, so run the binary directly.
+
+```sh
+export C1_DATABASE="${DATABASE_URL}?sslmode=verify-full&options=-csearch_path%3Dkit_starter"
+export C1_PG_CA_FILE=/path/to/ca.pem
+target/debug/starter --oracle-db
+```
+
+This example assumes `DATABASE_URL` has no query string. If it already has options, append the new ones with `&`. To open the loopback demo with the same settings, run `C1_DEMO=1 target/debug/starter` against synthetic data only.
+
+Use transaction-local settings for per-request context because a connection can serve different sessions.
+
 ## Live updates
 
 Open the task as Editor and Viewer. Complete it as Editor. The viewer should see **Reopen task** without reloading, with the control still disabled.
