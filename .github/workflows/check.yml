@@ -51,6 +51,9 @@ jobs:
           ./kit oracle weather
       - name: Starter, reservation and Kanban journeys
         run: |
+          ./kit db-check starter
+          ./kit db-check drill
+          ./kit db-check board
           ./kit test starter
           ./kit test drill
           ./kit test board

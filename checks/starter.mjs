@@ -1,6 +1,7 @@
 import {
 	verifyControls,
 	run,
+	read,
 	button,
 	click,
 	expect,
@@ -12,11 +13,12 @@ await run("starter", [
 	async function editorAndViewer({ open, sql }) {
 		const editor = await open("Editor", "Check the packing list");
 		const viewer = await open("Viewer", "Check the packing list");
+		const taskId = (await read(viewer)).tasks[0].id;
 		await expect(button(viewer, "Complete task")).toBeDisabled();
 		await verifyControls(editor);
 		await verifyControls(viewer);
 		assert.equal(
-			(await send(viewer, request(viewer, "Complete"))).reason,
+			(await send(viewer, request(viewer, { Complete: taskId }))).reason,
 			"ViewOnly",
 		);
 		await click(editor, "Complete task");
@@ -28,6 +30,7 @@ await run("starter", [
 	},
 	async function grantClock({ open, sql }) {
 		const viewer = await open("Viewer", "Check the packing list");
+		const taskId = (await read(viewer)).tasks[0].id;
 		const complete = button(viewer, "Complete task");
 		await expect(complete).toBeDisabled();
 		sql(`insert into timed_grants(actor,target,atom,starts_at,ends_at)
@@ -39,7 +42,7 @@ await run("starter", [
 		await expect(button(viewer, "Confirm")).toBeEnabled();
 		await expect(button(viewer, "Confirm")).toBeDisabled({ timeout: 3500 });
 		assert.equal(
-			(await send(viewer, request(viewer, "Complete"))).reason,
+			(await send(viewer, request(viewer, { Complete: taskId }))).reason,
 			"ViewOnly",
 		);
 		assert.equal(sql("select count(*) from receipts"), "0");

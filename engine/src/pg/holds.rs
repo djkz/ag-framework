@@ -1,0 +1,281 @@
+//! What an action holds while it decides, worked out from its declared steps.
+//! It holds the rows it stands on, never the workspace. Two actions meet only
+//! where they touch the same row, the same next number, or the same absence.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Name = &'static str;
+#[derive(Default, Serialize)]
+pub struct Holds {
+    /// For what has no row to lock: the next number, a contact nobody has yet.
+    /// Taken first, in alphabetical order.
+    pub names: BTreeSet<String>,
+    /// Tables of the rows held, in the order they are locked.
+    pub rows: Vec<Name>,
+    /// Those it changes. The others it only decides from, so they can be shared.
+    pub updates: BTreeSet<Name>,
+    pub writes: BTreeSet<Name>,
+}
+
+fn table(name: Name) -> Name {
+    name.strip_prefix("read_").unwrap_or(name)
+}
+
+/// Columns whose absence some action relies on, by table.
+fn absences<'a>(plans: impl Iterator<Item = &'a [Compiled]>) -> BTreeMap<Name, BTreeSet<Name>> {
+    let mut all = BTreeMap::<_, BTreeSet<_>>::new();
+    for step in plans.flatten().filter(|s| s.operation == "exists") {
+        all.entry(table(step.table))
+            .or_default()
+            .extend(&step.columns);
+    }
+    all
+}
+
+/// Parent columns whose whole child set some action locks, by table.
+fn child_sets<'a>(plans: impl Iterator<Item = &'a [Compiled]>) -> BTreeMap<Name, BTreeSet<Name>> {
+    let mut all = BTreeMap::<_, BTreeSet<_>>::new();
+    for step in plans.flatten().filter(|s| s.operation == "lock_under") {
+        all.entry(table(step.table)).or_default().extend(step.owner);
+    }
+    all
+}
+
+fn holds(
+    steps: &[Compiled],
+    absent: &BTreeMap<Name, BTreeSet<Name>>,
+    sets: &BTreeMap<Name, BTreeSet<Name>>,
+) -> Holds {
+    let mut held = Holds::default();
+    let mut row = |name| {
+        if !held.rows.contains(&name) {
+            held.rows.push(name)
+        }
+    };
+    for step in steps
+        .iter()
+        .filter(|s| matches!(s.operation, "lock" | "lock_many" | "lock_under"))
+    {
+        let own = table(step.table);
+        let parent = step
+            .locked_parent
+            .as_ref()
+            .map(|(parent, ..)| table(parent));
+        // A guard holds the row that decides its permission before its own.
+        let order = match step.scope {
+            "guard" => [parent, Some(own)],
+            _ => [Some(own), parent],
+        };
+        order.into_iter().flatten().for_each(&mut row);
+    }
+    for step in steps {
+        if step.operation == "update" {
+            row(step.table);
+            held.updates.insert(step.table);
+        }
+    }
+    for step in steps {
+        let writes = matches!(step.operation, "insert" | "update");
+        if writes {
+            held.writes.insert(step.table);
+        }
+        if let Some(column) = step.numbered {
+            held.names.insert(format!("{}.{column}", step.table));
+        }
+        // Whoever looks for a value and whoever writes one take turns.
+        if let Some(columns) = absent.get(table(step.table))
+            && (step.operation == "exists"
+                || writes && step.columns.iter().any(|c| columns.contains(c)))
+        {
+            held.names.insert(format!("a new {}", table(step.table)));
+        }
+        // Whoever locks a whole child set and whoever inserts or reparents one take turns.
+        if let Some(parents) = sets.get(table(step.table))
+            && (step.operation == "lock_under"
+                || step.operation == "insert"
+                || step.operation == "update" && step.columns.iter().any(|c| parents.contains(c)))
+        {
+            held.names.insert(format!("a new {}", table(step.table)));
+        }
+    }
+    held
+}
+
+/// Two actions that lock the same tables in opposite orders can wait for each
+/// other forever, so the server refuses to start with such a pair.
+pub(super) fn plan(contracts: &mut [Contract]) -> Result<(), Error> {
+    let written: BTreeSet<_> = contracts
+        .iter()
+        .flat_map(|c| &c.statements)
+        .filter(|s| matches!(s.operation, "insert" | "update"))
+        .map(|s| s.table)
+        .collect();
+    let mut absent = absences(contracts.iter().map(|c| &c.statements[..]));
+    let mut sets = child_sets(contracts.iter().map(|c| &c.statements[..]));
+    // Nobody writes a calendar. Its absence cannot change under us.
+    absent.retain(|table, _| written.contains(table));
+    sets.retain(|table, _| written.contains(table));
+    for contract in contracts.iter_mut() {
+        contract.holds = holds(&contract.statements, &absent, &sets);
+    }
+    ordered(contracts.iter().map(|c| (c.action, &c.holds.rows[..])))
+}
+
+fn ordered<'a>(actions: impl Iterator<Item = (Name, &'a [Name])>) -> Result<(), Error> {
+    let mut before = BTreeMap::<(Name, Name), Name>::new();
+    for (action, rows) in actions {
+        for (i, first) in rows.iter().enumerate() {
+            for second in &rows[i + 1..] {
+                before.entry((first, second)).or_insert(action);
+            }
+        }
+    }
+    // Follow "is locked before" until it closes, keeping one action as the reason.
+    loop {
+        let found: Vec<_> = before
+            .iter()
+            .flat_map(|(&(a, b), &why)| {
+                before
+                    .range((b, "")..)
+                    .take_while(move |((c, _), _)| *c == b)
+                    .map(move |(&(_, d), _)| ((a, d), why))
+            })
+            .filter(|(pair, _)| !before.contains_key(pair))
+            .collect();
+        if let Some(((a, _), why)) = before
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .chain(found.iter().copied())
+            .find(|((a, b), _)| a == b)
+        {
+            return Err(format!(
+                "{why} locks {a} before a table that another action locks first. Keep one order."
+            )
+            .into());
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        before.extend(found);
+    }
+}
+
+/// Wait for the names this request needs. The request itself is one of them, so
+/// a repeated send waits for the first and then finds its receipt.
+pub(super) async fn names(
+    tx: &Db<'_>,
+    target: Uuid,
+    request: Uuid,
+    contract: &Contract,
+) -> Result<(), Error> {
+    let mut names = vec![format!("request {request}")];
+    names.extend(contract.holds.names.iter().cloned());
+    for name in names {
+        tx.execute("SELECT c1_hold($1,$2)", &[&target, &name])
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::{Match, Statement};
+
+    fn steps(all: Vec<(Statement, &[Name])>) -> Vec<Compiled> {
+        all.into_iter()
+            .map(|(s, fields)| s.compile(fields, None, None).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_action_holds_its_rows_and_only_the_names_it_depends_on() {
+        let add = steps(vec![
+            (
+                Statement::exists("people", [Match::Equal("email")]),
+                &["email"],
+            ),
+            (Statement::insert("people"), &["email"]),
+            (
+                Statement::insert("accounts").set("added", ValueOf::AfterMax),
+                &["name"],
+            ),
+        ]);
+        let rename = steps(vec![
+            (Statement::lock("read_accounts", ["id"]), &["id"]),
+            (
+                Statement::update("accounts").versioned(),
+                &["id", "version", "name"],
+            ),
+        ]);
+        let correct = steps(vec![
+            (Statement::lock("people", ["id"]), &["id"]),
+            (Statement::update("people"), &["id", "email"]),
+        ]);
+        let absent = absences([&add[..], &rename[..], &correct[..]].into_iter());
+        let sets = child_sets([&add[..], &rename[..], &correct[..]].into_iter());
+        let names = |s| {
+            holds(s, &absent, &sets)
+                .names
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&add), ["a new people", "accounts.added"]);
+        assert_eq!(names(&rename), Vec::<String>::new());
+        // It could write the very address that somebody is about to find missing.
+        assert_eq!(names(&correct), ["a new people"]);
+        assert_eq!(holds(&rename, &absent, &sets).rows, ["accounts"]);
+        assert_eq!(holds(&add, &absent, &sets).rows, Vec::<Name>::new());
+    }
+
+    #[test]
+    fn lock_under_takes_turns_with_inserts_and_orders_tables() {
+        let invoice = steps(vec![
+            (
+                Statement::lock_under("deal_lines", "deal_id", ["id"]),
+                &["deal_id"],
+            ),
+            (Statement::insert("invoices"), &["deal_id"]),
+        ]);
+        let add_line = steps(vec![(Statement::insert("deal_lines"), &["deal_id"])]);
+        let edit_price = steps(vec![(
+            Statement::lock_many("sale_products", ["id", "price"]),
+            &["ids"],
+        )]);
+        let all = [&invoice[..], &add_line[..], &edit_price[..]];
+        let absent = absences(all.into_iter());
+        let sets = child_sets(all.into_iter());
+        let names = |s| {
+            holds(s, &absent, &sets)
+                .names
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&invoice), ["a new deal_lines"]);
+        assert_eq!(names(&add_line), ["a new deal_lines"]);
+        assert_eq!(names(&edit_price), Vec::<String>::new());
+        assert_eq!(holds(&invoice, &absent, &sets).rows, ["deal_lines"]);
+        assert_eq!(holds(&edit_price, &absent, &sets).rows, ["sale_products"]);
+    }
+
+    #[test]
+    fn locks_keep_one_order_across_every_action() {
+        let check = |all: &[(Name, &[Name])]| ordered(all.iter().copied());
+        assert!(
+            check(&[
+                ("Sell", &["accounts", "terms", "deals"]),
+                ("Revise", &["accounts", "deals"])
+            ])
+            .is_ok()
+        );
+        assert!(
+            check(&[
+                ("Sell", &["accounts", "deals"]),
+                ("Odd", &["deals", "accounts"])
+            ])
+            .is_err()
+        );
+        // No two of these disagree. The three together still can wait in a ring.
+        assert!(check(&[("A", &["x", "y"]), ("B", &["y", "z"]), ("C", &["z", "x"])]).is_err());
+    }
+}

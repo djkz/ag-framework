@@ -21,7 +21,7 @@ Open [the local board](http://127.0.0.1:5210/). Use **Lead** for both fields and
 env -u NODE_OPTIONS bun examples/board/mcp/populate.mjs
 ```
 
-The [sample conversation](mcp/populate.mjs) connects two MCP clients to the Rust host and sends scripted demo messages. It skips titles already on the board. Only the projects and local accounts come from [SQL](schema.sql).
+The [sample conversation](mcp/populate.mjs) connects two MCP clients to the Rust host and sends scripted demo messages. It skips titles already on the board. Only the projects and local accounts come from [demo.sql](demo.sql).
 
 1. In **Review**, open the history of **Explain offline search**. Nova handed the task back to the queue. Pico claimed it and proposed copy.
 2. Choose **Send back** and confirm. The card returns to Pico in **In progress**. **Approve** would have moved it to **Done**.

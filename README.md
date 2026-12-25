@@ -31,12 +31,12 @@ The tradeoff is the initial transfer and the memory needed to hold the authorize
 
 ## What do I write?
 
-Define a [resource](starter/src/lib.rs) with typed commands, policies and transitions. Bind commands to the page. Declare the [read and persistence adapter](starter/src/store.rs) and its [SQL projection](starter/schema.sql). The framework handles confirmation, retries and reconciliation.
+Define a [resource](starter/src/lib.rs) with typed commands, policies and transitions. Bind commands to the page. Declare the [read and persistence adapter](starter/src/store.rs), its [migrations](starter/migrations/0001_starter.sql) and [SQL views](starter/views.sql). The framework handles confirmation, retries, row-level locking and reconciliation.
 
 ```rust
 // In Screen::page, the model selects the next command.
 c1::Page::new(&self.title)
-    .form(c1::Form::single(self.next()))
+    .form(c1::Form::single(cmd))
 ```
 
 A custom Leptos layout receives controls with their decisions already bound.
@@ -45,7 +45,7 @@ A custom Leptos layout receives controls with their decisions already bound.
 view! { <article><h1>{page.title}</h1>{page.form}</article> }
 ```
 
-[Oracle](docs/START.md#inspect-a-resource) inspects the compiled application. It can explain a refused action, replay a stream against expected state and check whether the live Postgres schema can wake the right readers.
+[Oracle](docs/START.md#inspect-a-resource) inspects the compiled application. `./kit db-check` verifies migrations, generated Rust table bindings, [ONTOLOGY.md](starter/ONTOLOGY.md) and live Postgres catalog coverage. `./kit console <app> <actor>` opens an interactive REPL or stdio MCP session against the same host. `./kit uses` and `./kit graph --db` trace fields and locks across the codebase.
 
 ## Start clean
 

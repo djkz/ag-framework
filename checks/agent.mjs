@@ -47,9 +47,7 @@ export async function agentGrants({ base, sql, open }) {
 			" actor=(select id from actors where name='Staff') and target='" +
 			target +
 			"'";
-		sql(
-			"update access set permissions=permissions-'release' where" + staffScope,
-		);
+		sql("delete from access_atoms where atom='release' and" + staffScope);
 		assert.equal(
 			(await write(staff, "release", claim.receipt)).status,
 			"rejected",

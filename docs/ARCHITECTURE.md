@@ -20,7 +20,7 @@ The [resource contract](../engine/src/lib.rs) gives a command a policy and a tra
 
 A browser offer is enabled, disabled with a reason, or hidden. The view chooses where to place a bound form. It has no second test for ownership or availability. If a live update hides the command or removes its binding, the browser retires its open review. A later grant cannot reopen that review by itself.
 
-The host authenticates the caller, locks the target workspace and resolves current grants, including timed ones. It checks for an existing receipt and otherwise reads the model, runs the decision and saves the accepted change and receipt in one [transaction](../engine/src/pg.rs). Two actions in the same workspace can therefore contend even if they touch different rows.
+The host authenticates the caller, takes only the row locks and named advisory holds derived from the command's declared statements, and resolves current grants including timed ones. It checks for an existing receipt and otherwise runs the decision and saves the accepted change and receipt via positional binary Postgres queries in one [transaction](../engine/src/pg.rs). Unrelated rows in the same workspace do not contend.
 
 An [MCP tool](../engine/src/pg/mcp.rs) is an opt-in command with a generated input schema. Discovery tells a client which operations the application publishes. The same actor can be allowed to run one of those operations in one workspace and refused in another. Every call passes through the corresponding read or write check.
 

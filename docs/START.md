@@ -31,33 +31,34 @@ Once Postgres accepts connections, initialize the schema once. Checks use separa
 
 ```sh
 ./kit init starter
+./kit db-check starter
 ./kit test starter
 ./kit run starter
 ```
 
-Log in as `Editor` with password `Editor` or `Viewer` with password `Viewer`. Choose **Check the packing list**. Only Editor can confirm a change. Open the root in another tab to compare both accounts.
+Log in as `Editor` with password `Editor` or `Viewer` with password `Viewer`. Choose **Check the packing list**. Only Editor can confirm a change. Open the root in another tab to compare both accounts, or run `./kit console starter Editor` for a local REPL / MCP session.
 
 After changing code use `./kit build starter` and restart the server. Set `PORT=5204` before the run command to use another port. Set `KIT_SCHEMA=my_task` on init and run to give another copy its own tables. Use lowercase letters and underscores.
 
 ## Build a feature
 
-Start in `starter/src/lib.rs`. Follow **Complete task** from `Task::next` to the `Action` enum. `policy` requires Edit, `transition` rejects an outdated choice and returns the new value, and `label` supplies the button text. When adding a command, match it explicitly and run `cargo check -p starter` to find missing cases.
+Start in `starter/src/lib.rs`. Follow **Complete task** from `Task::next` to the `Command` enum and its `Operation` / `Effect` implementations. `Policy::Covers(&[Atom::Edit])` checks the Edit atom, the transition rejects an outdated choice, and `Screen::page` binds the form. When adding a command, implement `Operation`, `Effect`, and `Persist`, then run `./kit check starter`.
 
 ### Choose the input to the form
 
 | What the model knows | What to pass in `Screen::page` or a row |
 | --- | --- |
-| One specific command | `c1::Form::single(self.next())` |
+| One specific command | `c1::Form::single(cmd)` |
 | A typed ID shared by all commands for this row | `c1::form_for(item.id)` |
 | The record’s state selects the commands or supplies a version | `c1::form_for(item)` where `item` is a reference. Implement `c1::ActionsFor<&Item>` on the command enum. |
 
-`#[derive(c1::Actions)]` groups variants by payload type. For example, `Approve(Review)` and `Return(Review)` both become candidates wherever you bind a `Review`. Give unrelated IDs distinct types. Use a `Copy` payload when several variants take it. Inside `bind(item: &Item)`, build a `Review` from its ID and version. With `use c1::ActionsFor;` in scope, `Self::bind(review)` returns both commands. Check that version again in the transition. A candidate still has to pass policy and transition. Only commands marked `#[tool]` become MCP write tools.
+`#[derive(c1::Actions)]` groups variants by payload type and wires `Dispatch`, `Operation`, `Effect` and `Persist`. Only commands marked `#[tool("...")]` become HTTP MCP write tools.
 
-Keep the existing store when the admitted change and data stay the same. For new data, follow `read_task` in `starter/schema.sql` and `Relation::Detail("task")` in `starter/src/store.rs`. The store takes the transaction, scope and admitted change from `grant.into_parts()` and returns a receipt UUID.
+For schema changes, add a new SQL file under `starter/migrations/`, register it in `Store::MIGRATIONS`, update `starter/views.sql`, and run `./kit db-check starter --write` to regenerate `starter/src/store/db.rs` and `starter/ONTOLOGY.md`. Every write uses declared `c1::statements!` (`insert`, `update`, `lock`, `lock_many`, `lock_under`, `exists`) compiled to positional binary Postgres queries—no JSONB blobs or raw SQL strings.
 
-Use `./kit plan starter` to inspect reads and tools. [Inspect the decision](#inspect-a-resource) on a sample model. Give `checks/starter.mjs` an independent expectation about who can act and what gets saved. Run `./kit test starter`.
+Use `./kit plan starter`, `./kit uses starter TaskRow.done`, and `./kit graph starter --db` to inspect reads, field reach and lock graphs. [Inspect the decision](#inspect-a-resource) on a sample model. Give `checks/starter.mjs` an independent expectation about who can act and what gets saved. Run `./kit test starter`.
 
-The package name, the Resource NAME and the folder agree. Keep one resource per application in this kit. The row in targets serializes all writes for that target. Other database writers must use the same boundary. The engine assumes a record belongs to one target.
+The package name, the Resource NAME and the folder agree. Keep one resource per application in this kit. Each command holds only the row locks and named advisory holds derived from its declared statements—never a coarse workspace lock. Other database writers must respect the same schema and triggers. The engine assumes a record belongs to one target.
 
 Keep small models in one file. When splitting one, declare each shared module with Rust `mod`. The kit compares `src/model.rs`, `src/model/*.rs` and `src/model/*/mod.rs` with Cargo's compiled inputs. `./kit oracle starter` checks the native build. `./kit build starter` checks both targets. Put platform-specific helpers below a shared module or outside these roots. Files never grant access.
 
@@ -99,9 +100,9 @@ Both fields refuse extra digits in a full segment and reject an oversized paste 
 
 The login form runs only in local demo mode. Passwords here are public fixtures. The host checks the Argon2id hash and issues an eight-hour session. Each login has a separate private cookie and a public session ID for matching replies. Signing out ends the current session.
 
-An `access` row grants a person access to one target. Its `permissions` object carries app-specific rights. A missing atom denies the action. Unknown names fail decoding. Add a row to `timed_grants` for a temporary permission on an existing target. The interval includes its start and excludes its end. The transaction resolves permission after taking the target lock. A receipt requires the same effective permissions.
+An `access` row grants a person membership in one target with a `read_reach` (`'own'` or `'whole'`). Additional per-atom rights live in normalized `access_atoms(actor, target, atom, reach)` rows, constrained by a foreign key against `c1_known_atoms` (verified at startup against `Resource::ATOMS`). A missing atom denies the action. Add a row to `timed_grants` for a temporary permission on an existing target. The interval includes its start and excludes its end. The transaction resolves permission and holds row/advisory locks before running the transition. A receipt requires the same effective permissions.
 
-Every projection view must supply `target_id` and `owner_id`. Detail and List take only rows with a null owner. Owned requires an owner and limits rows to that person unless the declared widening atom is held. Lists also supply `sort_key` and `id`. Keep private fields out of the view. Joins and aggregate definitions are trusted application code.
+Every projection view supplies `target_id`, `sort_key` and `id` (and optionally `owner_id` for own-scoped rows or `only_for` for viewer-private rows). If a table or any FK ancestor has `owner_id`, the engine requires its read view to expose `owner_id` and its Rust row to declare `mine: bool`. Keep private fields out of the view. Joins and aggregate definitions are trusted application code.
 
 For a list with stable keys, derive `c1::Keyed` on a row with an `id` field and use `c1::Rows<Item>` in the model. The key type must implement `Copy + Ord`. Use `items.get(id)` for lookups and `items.iter()` for query order. Deserialization rejects duplicate IDs. Use distinct ID types for different entities. A relationship needed by a selector must appear explicitly in the authorized SQL projection. The reader removes internal scope columns.
 
@@ -248,7 +249,7 @@ Each delta names its base and next revision. A gap discards the invalid state an
 Pipe a synthetic model and command to the native inspector. The inspection commands rebuild the native binary when the Rust source changes.
 
 ```sh
-echo '[{"title":"Check the packing list","done":false,"access":{"edit":true}},"Complete"]' | ./kit oracle starter
+echo '[{"title":"Check the packing list","tasks":[{"id":"00000000-0000-4000-8000-000000000001","done":false,"version":1}],"access":{"read":true,"edit":true}},{"Complete":"00000000-0000-4000-8000-000000000001"}]' | ./kit oracle starter
 ```
 
 Pass only the model object to inspect all candidate controls. An editor sees an enabled action. A viewer sees the same action disabled. Use `Screen::hide` to omit a control for a particular refusal. Changing either completion or edit authority changes the refusal. This uses the same offer as the browser. The `rows` array names the rows that actually bind this command. For an open task, try `"Reopen"`. The decision still explains a hypothetical request, but `rows` is empty. An observed change identifies a dependency. Sampling can miss others.

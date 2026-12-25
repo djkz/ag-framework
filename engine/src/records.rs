@@ -43,14 +43,14 @@ impl<M: Screen> Workspace<M> {
 // The server declares a full snapshot. Validate what can be checked locally.
 // A single workspace has a different coverage contract even when the actor
 // currently has permission to read just one workspace.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Records<M>(BTreeMap<Uuid, Arc<Workspace<M>>>);
 impl<M> Records<M> {
     pub fn iter(&self) -> impl Iterator<Item = &Workspace<M>> {
         self.0.values().map(Arc::as_ref)
     }
 }
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Resident<M> {
     One(Workspace<M>),
     Collection(Records<M>),

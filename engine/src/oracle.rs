@@ -1,5 +1,5 @@
 //! Bounded counterexamples for a single offer. No absent edge implies independence.
-use crate::{Screen, Uuid, offer};
+use crate::{Dispatch, Screen, Uuid, offer};
 use serde_json::{Value, json};
 
 fn probe(value: &Value, path: &str, siblings: &[u64], visit: &mut impl FnMut(&str, Value)) {
@@ -44,12 +44,13 @@ fn probe(value: &Value, path: &str, siblings: &[u64], visit: &mut impl FnMut(&st
 fn rows<M: Screen>(model: &M, command: &M::Command) -> Vec<String> {
     model
         .page()
-        .controls()
-        .filter(|(_, c)| *c == command)
+        .forms()
+        .filter(|(_, form)| form.matches(command))
         .map(|(title, _)| title.to_owned())
         .collect()
 }
 
+mod crash;
 mod replay;
 mod witness;
 pub(crate) use replay::replay;
@@ -91,21 +92,69 @@ pub(crate) fn inspect<M: Screen>(
         let checked = expected
             .map(|facts| witness::compare(&resident, &facts))
             .transpose()?;
+        let contracts = M::Command::contracts();
+        for c in &contracts {
+            c.verify_input()?;
+        }
         let mut views = Vec::new();
         for page in resident.pages() {
             let mut controls = Vec::new();
-            for (row, at) in page.controls() {
-                let model = resident
-                    .resolve(at)
-                    .ok_or("Control has no source workspace")?;
-                let command = &at.command;
-                let policy = model.policy(command);
-                let offer = offer(model, command);
-                let mut item = json!({"row":row,"command":command,"policy":policy,"offer":offer});
-                if !one {
-                    item["target"] = json!(at.target);
+            for (row, form) in page.forms() {
+                for at in &form.commands {
+                    let model = resident
+                        .resolve(at)
+                        .ok_or("Control has no source workspace")?;
+                    let command = &at.command;
+                    let action = command.action();
+                    let contract = contracts
+                        .iter()
+                        .find(|c| c.action == command.name())
+                        .ok_or("Unregistered action")?;
+                    let policy = action.policy;
+                    let offer = offer(model, command);
+                    let mut item = json!({"row":row,"action":command.name(),"command":command,"policy":policy,"offer":offer});
+                    if !one {
+                        item["target"] = json!(at.target);
+                    }
+                    if let Some(input) = form.input {
+                        item["property"] = json!(input.property);
+                        item["value_type"] = json!(input.value);
+                        item["input"] = json!(input.label);
+                    }
+                    if let Some(draft) = &contract.draft
+                        && !form.input.is_some_and(|i| {
+                            i.property == Some(draft.property)
+                                && i.value == draft.value
+                                && i.label == action.label
+                        })
+                    {
+                        return Err(format!(
+                            "{} requires the {} editor",
+                            draft.property, draft.value
+                        ));
+                    }
+                    if let Some(field) = &contract.field {
+                        let property = format!("{}.{}", contract.action, field.name);
+                        if !form.input.is_some_and(|i| {
+                            i.label == field.label
+                                && i.value == field.codec
+                                && i.property == Some(property.as_str())
+                        }) {
+                            return Err(format!(
+                                "{} requires the {} editor",
+                                property, field.codec
+                            ));
+                        }
+                        if field.examples > 0 {
+                            let evidence = command
+                                .probe_input(model)
+                                .map_err(|e| format!("{property} · {e}"))?
+                                .ok_or_else(|| format!("{property} has no input probe"))?;
+                            item["input_evidence"] = json!(evidence);
+                        }
+                    }
+                    controls.push(item);
                 }
-                controls.push(item);
             }
             views.push(json!({"title":page.title,"controls":controls}));
         }
@@ -120,22 +169,19 @@ pub(crate) fn inspect<M: Screen>(
             "resource":M::NAME, "scope":scope, "relations":relations, "coverage":"snapshot",
             "witness":checked, "controls":views[0]["controls"], "views":views,
             "navigation":resident.titles().collect::<Vec<_>>(),
+            "contracts":contracts,
             "actions":<M::Command as crate::Actions>::NAMES,
         }));
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)
         .map_err(|e| format!("{} expects [model, command] · {e}", M::NAME))?;
-    explain(model, command, trace)
+    Ok(explain(model, command, trace))
 }
 
-pub(crate) fn explain<M: Screen>(
-    model: M,
-    command: M::Command,
-    trace: bool,
-) -> Result<Value, String> {
+pub(crate) fn explain<M: Screen>(model: M, command: M::Command, trace: bool) -> Value {
     let before = offer(&model, &command);
     if !trace {
-        return Ok(json!({"label":before.label,"refusal":before.refusal}));
+        return json!(before);
     }
     let mut input = json!(model);
     let mounted = rows(&model, &command);
@@ -162,6 +208,9 @@ pub(crate) fn explain<M: Screen>(
             if before.presentation != after.presentation {
                 changed.push("presentation")
             }
+            if before.blocked != after.blocked {
+                changed.push("blocked")
+            }
             if rows(&candidate, &command) != mounted {
                 changed.push("rows")
             }
@@ -182,8 +231,41 @@ pub(crate) fn explain<M: Screen>(
         .into_iter()
         .map(|(path, changes)| json!({ "path":path, "changes":changes }))
         .collect();
+    json!({"resource":M::NAME,"command":command,"rows":mounted,"policy":command.action().policy,"offer":before,"observed":observed,
+              "tested":tested,"skipped":skipped,"coverage":"sampled"})
+}
+
+pub(crate) fn machines<M: Screen>() -> Result<Value, String> {
+    let mut contracts = M::Command::contracts();
+    let mut protocols = vec![];
+    let mut linked = std::collections::BTreeMap::new();
+    let mut input = None;
+    let mut form = None;
+    for c in &mut contracts {
+        let first = protocols.len();
+        protocols.extend((c.protocols)()?);
+        let mut indices = (first..protocols.len()).collect::<Vec<_>>();
+        c.traces = (c.trace_inputs)().map_err(|e| format!("{} · {e}", c.action))?;
+        if c.verify_input()? || !c.traces.is_empty() {
+            if input.is_none() {
+                input = Some(protocols.len());
+                protocols.push(crate::input::proof()?);
+            }
+            indices.extend(input);
+        }
+        if c.field.is_some() || c.draft.as_ref().is_some_and(|d| !d.fields.is_empty()) {
+            if form.is_none() {
+                form = Some(protocols.len());
+                protocols.push(crate::form::proof()?);
+            }
+            indices.extend(form);
+        }
+        linked.insert(c.action, indices);
+    }
+    protocols.extend(M::interactions()?);
+    let delivery = protocols.len();
+    protocols.push(crate::delivery::proof()?);
     Ok(
-        json!({"resource":M::NAME,"command":command,"rows":mounted,"policy":model.policy(&command),"offer":before,"observed":observed,
-              "tested":tested,"skipped":skipped,"coverage":"sampled"}),
+        json!({"resource":M::NAME,"coverage":"finite","protocols":protocols,"delivery":delivery,"input":input,"contracts":contracts,"linked":linked}),
     )
 }

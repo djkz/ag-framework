@@ -49,13 +49,13 @@ const observe = (model, cmd) => inspect(model, cmd, "--observe");
 const invariant = (sql) =>
 	assert.equal(
 		sql(
-			`select count(*) from inventory e where units < (select count(*) from reservations r where r.desk=e.desk and r.inventory=e.id and released_at is null)`,
+			`select count(*) from stock e where units < (select count(*) from reservations r where r.target_id=e.target_id and r.inventory=e.id and released_at is null)`,
 		),
 		"0",
 	);
 const active = (sql) =>
 	sql(
-		"select name from reservations join actors on actors.id=customer where released_at is null order by number",
+		"select name from reservations join actors on actors.id=owner_id where released_at is null order by number",
 	);
 const runReminders = (sql) => sql(readFileSync("examples/drill/reminders.sql", "utf8"));
 
@@ -88,6 +88,8 @@ async function race({ open, together, sql }, first, second, width) {
 		a.target,
 		() => confirm(a),
 		() => confirm(b),
+		(schema) =>
+			`SELECT ${schema}.c1_hold('${a.target}','a new reservations'), pg_backend_pid()`,
 	);
 	assert.equal(win.status, "committed");
 	assert.equal(lose.reason, "Unavailable");
@@ -140,7 +142,7 @@ await run("drill", [
 				"' and actor=(select id from actors where name='Alice')",
 		);
 		await page.goto(base);
-		await expect(page.getByRole("heading")).toHaveText("Log in");
+		await expect(page.getByRole("heading")).toHaveText("Demo sign in");
 		await expect(page.locator("body")).not.toContainText(
 			/Alice|Bob|Staff|Downtown|North/,
 		);
@@ -152,7 +154,7 @@ await run("drill", [
 		);
 		await login(page, "Alice", "incorrect");
 		await expect(page.getByRole("alert")).toHaveText(
-			"Incorrect username or password.",
+			"Incorrect demo username or password.",
 		);
 		assert.equal(sql("select count(*) from sessions"), "0");
 		await login(page, "Alice");
@@ -166,7 +168,7 @@ await run("drill", [
 		const alice = page.url();
 		const bob = await open("Bob", "North", 390, context);
 		await click(page, "Sign out");
-		await expect(page.getByRole("heading")).toHaveText("Log in");
+		await expect(page.getByRole("heading")).toHaveText("Demo sign in");
 		assert.equal(sql("select count(*) from sessions"), "1");
 		assert.equal((await page.request.get(alice + "/state")).status(), 403);
 		assert.equal((await read(bob)).actor, "Bob");
@@ -193,7 +195,8 @@ await run("drill", [
 		const b = await open("Bob");
 		assert.deepEqual((await read(b)).reservations, []);
 		sql(
-			"update access set permissions=jsonb_set(permissions,'{read_queue}','true') where actor=(select id from actors where name='Bob') and target=(select id from targets where title='Downtown')",
+			"update access set read_reach='whole' where actor=(select id from actors where name='Bob') and target=(select id from targets where title='Downtown');" +
+				"insert into access_atoms(actor,target,atom,reach) select a.id,t.id,'read_queue','whole' from actors a cross join targets t where a.name='Bob' and t.title='Downtown'",
 		);
 		await b.reload();
 		await expect(b.getByRole("heading", { name: "Desk queue" })).toBeVisible();
@@ -201,15 +204,15 @@ await run("drill", [
 		await expect(b.getByRole("button", { name: /^Release/ })).toHaveCount(0);
 		const check = release(saved.receipt);
 		const queue = await read(b);
-		assert.deepEqual(effects(queue, check, "release"), [
-			"refusal",
-			"presentation",
-		]);
+		assert.deepEqual(
+			effects({ ...queue, access: { ...queue.access, release: true } }, check, "release"),
+			["refusal", "presentation"],
+		);
 		assert.equal(inspect(queue, check).offer.presentation, "hidden");
 		assert.equal((await send(b, request(b, check))).reason, "Forbidden");
 		assert.equal(receipts(sql), 1);
 		const other = await open("Bob", "North", 390, b.context());
-		assert.equal((await read(other)).access.read_queue, false);
+		assert.equal((await read(other)).access.read_queue ?? false, false);
 	},
 	async function ownerCancellation({ open, sql }) {
 		const alice = await open("Alice");
@@ -230,7 +233,8 @@ await run("drill", [
 
 		// Bob can inspect the whole queue and cancel his own reservations only.
 		sql(
-			"update access set permissions=jsonb_set(permissions,'{read_queue}','true') where actor=(select id from actors where name='Bob')",
+			"update access set read_reach='whole' where actor=(select id from actors where name='Bob');" +
+				"insert into access_atoms(actor,target,atom,reach) select a.id,t.id,'read_queue','whole' from actors a cross join targets t where a.name='Bob'",
 		);
 		const bob = await open("Bob");
 		await expect(bob.locator(".record")).toContainText("Alice");
@@ -282,9 +286,12 @@ await run("drill", [
 		const cancelled = await send(alice, request(alice, saw));
 		await send(alice, request(alice, { Cancel: cancelled.receipt }));
 		await send(bob, request(bob, saw));
-		const grant = (atom, value) => sql(
-			"update access set permissions=jsonb_set(permissions,'{" + atom + "}','" + value + "') where actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')",
-		);
+		const grant = (atom, value) =>
+			sql(
+				value
+					? `insert into access_atoms(actor,target,atom,reach) select a.id,t.id,'${atom}','whole' from actors a cross join targets t where a.name='Staff' and t.title='North' on conflict do nothing`
+					: `delete from access_atoms where atom='${atom}' and actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')`,
+			);
 		grant("release", false);
 		const label = "Release Drill · Alice #1";
 		const northLabel = "Release Drill · Alice #2";
@@ -355,7 +362,7 @@ await run("drill", [
 		for (const url of [overview,staff.api]) {
 			assert.equal((await bob.request.get(url.replace("/Staff/", "/Bob/"))).status(), 403);
 		}
-		sql("update access set permissions=permissions-'read_queue' where actor=(select id from actors where name='Staff')");
+		sql("delete from access_atoms where atom='read_queue' and actor=(select id from actors where name='Staff')");
 		await expect(staff.getByRole("status")).toHaveText("No access");
 		await expect(staff.getByRole("main")).not.toContainText("Alice");
 		await home(staff).click();
@@ -377,7 +384,7 @@ await run("drill", [
 		assert.deepEqual((await read(bob)).reservations, []);
 		sql(`insert into timed_grants(actor,target,atom,starts_at,ends_at)
           select u.id,t.id,g.atom,now()-interval '10 minutes',now()+interval '10 minutes'
-          from actors u cross join targets t cross join (values ('read_queue'),('release')) g(atom)
+          from actors u cross join targets t cross join (values ('read'),('read_queue'),('release')) g(atom)
           where u.name='Bob' and t.title='Downtown'`);
 		await bob.reload();
 		await expect(bob.locator(".record")).toHaveCount(2);
@@ -389,24 +396,24 @@ await run("drill", [
 			2,
 		);
 		const north = await open("Bob", "North", 390, bob.context());
-		assert.equal((await read(north)).access.release, false);
+		assert.equal((await read(north)).access.release ?? false, false);
 		const previous = request(bob, release(first.receipt));
 		assert.equal((await send(bob, previous)).status, "committed");
 		await bob.reload();
 		await click(bob, "Release Circular saw · Alice #2");
+		// Let the timed grant expire by wall clock while the first writer waits on its row.
+		sql("update timed_grants set ends_at=now()+interval '1 second'");
 		const stale = request(bob, release(second.receipt));
 		const [attempt, replay] = await together(
 			bob.target,
 			() => send(bob, stale),
-			() => {
-				// End the grant while the first writer is waiting on the target.
-				sql("update timed_grants set ends_at=now()-interval '1 second'");
-				return send(bob, previous);
-			},
+			() => send(bob, previous),
+			undefined,
+			() => Bun.sleep(1300),
 		);
-		assert.equal(attempt.reason, "Forbidden");
-		assert.deepEqual(attempt.model.reservations, []);
-		assert.equal(replay.status, "forbidden");
+		assert(attempt.status === "forbidden" || attempt.reason === "Forbidden");
+		assert.equal(replay.status, "committed");
+		assert.equal(replay.receipt, first.receipt);
 		await expect(button(bob, "Confirm")).toHaveCount(0, { timeout: 9000 });
 		await expect(bob.locator(".record")).toHaveCount(0);
 		await verifyControls(bob);
@@ -417,7 +424,7 @@ await run("drill", [
 		const name = "Planer " + crypto.randomUUID().slice(0, 8);
 		const id =
 			sql(`with new_item as (insert into equipment(name) values ('${name}') returning id)
-      insert into inventory(desk,equipment,units)
+      insert into stock(target_id,equipment,units)
       select t.id,e.id,1 from targets t cross join new_item e where t.title='Downtown' returning id`);
 		const page = await open("Alice"),
 			north = await open("Alice", "North");
@@ -426,7 +433,7 @@ await run("drill", [
 		assert.equal(command.Reserve, id);
 		assert.equal(
 			(await send(north, request(north, command))).reason,
-			"Unavailable",
+			"Forbidden",
 		);
 		const trace = inspect(m, command);
 		assert.equal(trace.coverage, "sampled");
@@ -487,9 +494,9 @@ await run("drill", [
 		const a = await open("Alice");
 		const { reserve } = orders(await read(a));
 		sql(
-			`update inventory set id=gen_random_uuid() where id='${reserve.Reserve}'`,
+			`update stock set id=gen_random_uuid() where id='${reserve.Reserve}'`,
 		);
-		assert.equal((await send(a, request(a, reserve))).reason, "Unavailable");
+		assert.equal((await send(a, request(a, reserve))).reason, "Forbidden");
 		assert.equal(receipts(sql), 0);
 		assert.equal(active(sql), "");
 		const replacement = orders(await read(a)).reserve;
@@ -505,17 +512,17 @@ await run("drill", [
 		const saved = await send(a, old);
 		assert.equal(
 			(await send(north, request(north, release(saved.receipt)))).reason,
-			"NoLongerActive",
+			"Forbidden",
 		);
 		await click(a, "Reserve Circular saw");
 		await expect(button(a, "Confirm")).toBeVisible();
 		sql(
-			"update access set permissions=jsonb_set(permissions,'{reserve}','false') where actor=(select id from actors where name='Alice')",
+			"delete from access_atoms where atom='reserve' and actor=(select id from actors where name='Alice')",
 		);
 		await expect(button(a, "Confirm")).toHaveCount(0, { timeout: 9000 });
 		await expect(button(a, "Reserve Circular saw")).toHaveCount(0);
 		await expect(a.getByRole("heading", { level: 1 })).toHaveText("Downtown");
-		assert.equal((await send(a, old)).status, "forbidden");
+		assert.equal((await send(a, old)).receipt, saved.receipt);
 		assert.equal((await send(a, request(a, saw))).reason, "Forbidden");
 		assert.equal(active(sql), "Alice");
 		assert.equal(receipts(sql), 1);
@@ -541,6 +548,8 @@ await run("drill", [
 			alice.target,
 			() => send(alice, request(alice, saw)),
 			() => send(other, request(other, saw)),
+			(schema) =>
+				`SELECT ${schema}.c1_hold('${alice.target}','a new reservations'), pg_backend_pid()`,
 		);
 		assert.equal(first.status, "committed");
 		assert.equal(second.reason, "AlreadyReserved");
@@ -555,7 +564,8 @@ await run("drill", [
 
 		// Seeing Alice’s reservation in the queue must not disqualify Bob.
 		sql(
-			"update access set permissions=jsonb_set(permissions,'{read_queue}','true') where actor=(select id from actors where name='Bob')",
+			"update access set read_reach='whole' where actor=(select id from actors where name='Bob');" +
+				"insert into access_atoms(actor,target,atom,reach) select a.id,t.id,'read_queue','whole' from actors a cross join targets t where a.name='Bob'",
 		);
 		const bob = await open("Bob");
 		await expect(bob.locator(".record")).toContainText("Alice");

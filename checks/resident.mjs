@@ -15,9 +15,9 @@ export async function historyWitness({ open, sql }) {
 	const observed = await read(staff);
 	const expected = JSON.parse(
 		sql(`select jsonb_object_agg(t.id,jsonb_build_object('reservations',
-        coalesce((select jsonb_agg(jsonb_build_object('id',r.id,'customer_id',r.customer,
+        coalesce((select jsonb_agg(jsonb_build_object('id',r.id,'customer_id',r.owner_id,
         'inventory',r.inventory,'active',r.released_at is null,'cancelled',r.cancelled))
-        from reservations r where r.desk=t.id),'[]'::jsonb))) from targets t`),
+        from reservations r where r.target_id=t.id),'[]'::jsonb))) from targets t`),
 	);
 	const verify = (model) =>
 		spawnSync("target/debug/drill", ["--oracle", "--witness"], {
@@ -149,13 +149,13 @@ export async function resident({ open, sql }) {
 	await current("Inventory").click();
 	// An incomplete queue must never become a claim of zero current bookings.
 	sql(
-		"alter view read_reservations rename to complete_history; create view read_reservations as select * from complete_history where not active; update targets set title=title",
+		"alter view read_reservations rename to complete_history; create view read_reservations as select * from complete_history where not active; insert into c1_log(scope,source) select id,'targets' from targets; select pg_notify('c1_'||md5(current_schema()),'')",
 	);
 	await expect(staff.getByRole("status")).toContainText("Incomplete");
 	await expect(button(staff, "Confirm")).toHaveCount(0);
 	await expect(staff.getByRole("main")).not.toContainText("Alice");
 	sql(
-		"create or replace view read_reservations as select * from complete_history; update targets set title=title",
+		"create or replace view read_reservations as select * from complete_history; insert into c1_log(scope,source) select id,'targets' from targets; select pg_notify('c1_'||md5(current_schema()),'')",
 	);
 	await expect(current("Customers")).toHaveCount(1);
 	await expect(button(staff, "Confirm")).toHaveCount(0);
@@ -182,7 +182,7 @@ export async function releaseDelta({ open, sql }) {
 	const past = await reserve(alice, "Circular saw");
 	await send(alice, request(alice, { Cancel: past }));
 	sql(
-		"insert into reservations(desk,inventory,customer,released_at) select i.desk,i.id,a.id,now() from inventory i join equipment e on i.equipment=e.id cross join actors a cross join generate_series(1,500) where e.name='Drill' and a.name in ('Alice','Bob')",
+		"insert into reservations(target_id,inventory,owner_id,released_at) select i.target_id,i.id,a.id,now() from stock i join equipment e on i.equipment=e.id cross join actors a cross join generate_series(1,500) where e.name='Drill' and a.name in ('Alice','Bob')",
 	);
 	const staff = await open("Staff", "Customers");
 	await expect(staff.locator(".record")).toHaveCount(2003, { timeout: 20000 });
@@ -303,22 +303,9 @@ export async function scopedReads({ open, sql, catalog }) {
 	assert.equal(plan.overview_requires, "read_queue");
 	assert.deepEqual(plan.reads.relations, [
 		{ list: "stock" },
-		{ owned: ["customers", "read_queue"] },
-		{ owned: ["reservations", "read_queue"] },
+		{ list: "customers" },
+		{ list: "reservations" },
 	]);
-	sql(`create sequence north_reads minvalue 0 start 0;
-        create sequence downtown_reads minvalue 0 start 0;
-        alter view read_stock rename to actual_stock;
-        create view read_stock as select target_id,owner_id,sort_key,id,equipment_id,name,
-        units + case when target_id=(select id from targets where title='North')
-            then 0*nextval('north_reads') else 0*nextval('downtown_reads') end as units
-        from actual_stock;`);
-	const reads = () =>
-		JSON.parse(
-			sql(
-				"select json_build_array((select last_value from downtown_reads),(select last_value from north_reads))",
-			),
-		);
 	const staff = await open("Staff", "Customers");
 	const initial = await inspect(staff);
 	assert.deepEqual(plan.reads.across, initial.navigation);
@@ -330,20 +317,19 @@ export async function scopedReads({ open, sql, catalog }) {
 		area.locator("section").filter({ hasText: name + " · Equipment" });
 	await expect(desk("Downtown")).toContainText("Drill");
 	await expect(desk("North")).toContainText("Drill");
-	const before = reads();
-	assert(before.every((n) => n > 0));
+	// Trap any read of North inside Postgres's READ ONLY projection transaction.
+	sql(`alter view read_stock rename to actual_stock;
+        create view read_stock as select target_id,sort_key,id,equipment_id,name,
+        units + case when target_id=(select id from targets where title='North')
+            then (units::text || 'x')::integer else 0 end as units
+        from actual_stock;`);
 	const drill = sql("select id from equipment where name='Drill'");
 	const update = (name) =>
-		`update inventory set units=units+10 where desk=(select id from targets where title='${name}') and equipment='${drill}';`;
+		`update stock set units=units+10 where target_id=(select id from targets where title='${name}') and equipment='${drill}';`;
 	sql(update("Downtown"));
 	await expect(desk("Downtown")).toContainText("11 available");
-	const after = reads();
-	assert(after[0] > before[0]);
-	assert.equal(after[1], before[1], "Downtown refreshed North in Postgres");
-	console.log(
-		"Projected stock rows after Downtown update",
-		after.map((v, i) => v - before[i]),
-	);
+	// Restore North before testing a shared commit and shared equipment rename.
+	sql("create or replace view read_stock as select * from actual_stock;");
 	// Both desks changed in one commit. One notification cannot stand in for the set.
 	sql(update("North") + update("Downtown"));
 	await expect(desk("North")).toContainText("13 available");
@@ -352,17 +338,20 @@ export async function scopedReads({ open, sql, catalog }) {
 	for (const name of ["Downtown", "North"])
 		await expect(desk(name)).toContainText("Hand drill");
 	sql(
-		"update access set permissions=permissions-'read_queue' where actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')",
+		"delete from access_atoms where atom='read_queue' and actor=(select id from actors where name='Staff') and target=(select id from targets where title='North')",
 	);
 	await expect(desk("North")).toHaveCount(0);
 	const scoped = await inspect(staff);
 	assert.deepEqual(scoped.scope.across, [
 		sql("select id from targets where title='Downtown'"),
 	]);
-	const permitted = reads();
+	// Re-arm the North trap after revocation: a hidden location must never be read.
+	sql(`create or replace view read_stock as select target_id,sort_key,id,equipment_id,name,
+        units + case when target_id=(select id from targets where title='North')
+            then (units::text || 'x')::integer else 0 end as units
+        from actual_stock;`);
 	sql(update("Downtown"));
 	await expect(desk("Downtown")).toContainText("31 available");
-	assert.equal(reads()[1], permitted[1], "a hidden location was read");
 }
 
 // Record the exact events Chromium received and independently read the

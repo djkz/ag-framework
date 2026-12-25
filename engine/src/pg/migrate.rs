@@ -1,0 +1,316 @@
+//! Ordered, recorded schema changes. The files are the only source of the
+//! schema: a new install, an old one and a test all run the same list.
+use super::*;
+
+pub struct Migration {
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// Name the files in `migrations/`, oldest first. A missing file does not compile.
+#[macro_export]
+macro_rules! migrations {
+    ($($name:literal),+ $(,)?) => {
+        &[$($crate::pg::Migration {
+            name: $name,
+            sql: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/", $name, ".sql")),
+        }),+]
+    };
+}
+
+const ENGINE: &[Migration] = crate::migrations!["0001_engine"];
+/// Views and update triggers follow from the tables. They are removed before a
+/// change and installed after it, so no file has to work around them.
+const DERIVED: &str = "derived";
+const WATCH: &str = include_str!("../../watch.sql");
+const UNDERIVE: &str = "DO $$ DECLARE t record; BEGIN
+  FOR t IN SELECT g.tgname,c.oid::regclass AS tbl FROM pg_trigger g JOIN pg_class c ON c.oid=g.tgrelid
+    WHERE c.relnamespace=current_schema()::regnamespace AND NOT g.tgisinternal AND g.tgname ~ '^c1_' LOOP
+    EXECUTE format('DROP TRIGGER %I ON %s',t.tgname,t.tbl);
+  END LOOP;
+  EXECUTE (SELECT coalesce('DROP VIEW '||string_agg(oid::regclass::text,','),'SELECT') FROM pg_class
+    WHERE relnamespace=current_schema()::regnamespace AND relkind='v' AND relname ~ '^read_');
+  END $$";
+const CHECKSUM: &str = "SELECT encode(sha256(convert_to($1,'UTF8')),'hex')";
+
+#[derive(PartialEq, Eq, Debug)]
+struct Applied {
+    name: String,
+    checksum: String,
+}
+
+/// What a database still needs. The engine and the app each only ever add to the
+/// end of their own list, so either can grow without waiting for the other.
+fn pending<'a>(
+    engine: &'a [Applied],
+    app: &'a [Applied],
+    applied: &[Applied],
+) -> Result<Vec<&'a Applied>, String> {
+    let lists = [engine, app];
+    let mut left = lists;
+    for old in applied {
+        let next = left
+            .iter_mut()
+            .find(|l| l.first().is_some_and(|n| n.name == old.name));
+        match next {
+            Some(list) if list[0] == *old => *list = &list[1..],
+            Some(_) => {
+                return Err(format!(
+                    "{} was edited after it ran here. Restore it and add a new file.",
+                    old.name
+                ));
+            }
+            None => {
+                return Err(
+                    match lists.iter().any(|l| l.iter().any(|k| k.name == old.name)) {
+                        true => format!("{} ran here out of order", old.name),
+                        false => format!("This build does not know {}, which ran here", old.name),
+                    },
+                );
+            }
+        }
+    }
+    Ok(left.into_iter().flatten().collect())
+}
+
+fn list(app: &'static [Migration]) -> impl Iterator<Item = &'static Migration> {
+    ENGINE.iter().chain(app)
+}
+async fn checksum(db: &impl tokio_postgres::GenericClient, sql: &str) -> Result<String, Error> {
+    Ok(db.query_one(CHECKSUM, &[&sql]).await?.get(0))
+}
+async fn known(
+    db: &impl tokio_postgres::GenericClient,
+    app: &'static [Migration],
+) -> Result<Vec<Applied>, Error> {
+    let mut all = vec![];
+    for m in list(app) {
+        all.push(Applied {
+            name: m.name.into(),
+            checksum: checksum(db, m.sql).await?,
+        });
+    }
+    Ok(all)
+}
+async fn history(db: &impl tokio_postgres::GenericClient) -> Result<Option<Vec<Applied>>, Error> {
+    let recorded: bool = db
+        .query_one("SELECT to_regclass('c1_migrations') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    if !recorded {
+        return Ok(None);
+    }
+    let rows = db
+        .query(
+            "SELECT name,checksum FROM c1_migrations WHERE name<>$1 ORDER BY step",
+            &[&DERIVED],
+        )
+        .await?;
+    Ok(Some(
+        rows.iter()
+            .map(|r| Applied {
+                name: r.get(0),
+                checksum: r.get(1),
+            })
+            .collect(),
+    ))
+}
+async fn installed(
+    db: &impl tokio_postgres::GenericClient,
+    applied: &Applied,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO c1_migrations(name,checksum) VALUES($1,$2)
+         ON CONFLICT(name) DO UPDATE SET checksum=excluded.checksum,applied_at=now()",
+        &[&applied.name, &applied.checksum],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The server never changes a schema. It refuses one it was not built for.
+pub(super) async fn current(app: &'static [Migration], views: &str) -> Result<(), Error> {
+    let db = connect().await?;
+    let Some(applied) = history(&**db).await? else {
+        return Err("This database has no recorded migrations. Run ./kit migrate.".into());
+    };
+    let known = known(&**db, app).await?;
+    let (engine, own) = known.split_at(ENGINE.len());
+    if let Some(next) = pending(engine, own, &applied)?.first() {
+        return Err(format!("{} has not run here. Run ./kit migrate.", next.name).into());
+    }
+    let watch: Option<String> = db
+        .query_opt(
+            "SELECT checksum FROM c1_migrations WHERE name=$1",
+            &[&DERIVED],
+        )
+        .await?
+        .map(|r| r.get(0));
+    if watch != Some(checksum(&**db, &[views, WATCH].concat()).await?) {
+        return Err("The views or update triggers are out of date. Run ./kit migrate.".into());
+    }
+    Ok(())
+}
+
+/// One file, one transaction: a failure leaves the earlier files applied and
+/// recorded, and nothing of its own.
+pub(super) async fn run(
+    app: &'static [Migration],
+    views: &str,
+    atoms: &[String],
+) -> Result<Vec<String>, Error> {
+    let mut db = connect().await?;
+    let path: String = db.query_one("SHOW search_path", &[]).await?.get(0);
+    let schema = reader::identifier(path.split(',').next().unwrap_or_default().trim())?.to_owned();
+    if schema == "public" {
+        return Err("Choose a dedicated schema with search_path".into());
+    }
+    db.batch_execute(&format!(
+        "SET client_min_messages=warning; CREATE SCHEMA IF NOT EXISTS {schema};
+         SELECT pg_advisory_lock(hashtextextended('c1_migrations.{schema}',0))"
+    ))
+    .await?;
+    let result = locked(&mut db, &schema, app, views, atoms).await;
+    let result = result.map_err(|e| match e.downcast::<tokio_postgres::Error>() {
+        Ok(db) => explain(&db, "").into(),
+        Err(other) => other,
+    });
+    // A pooled connection would keep both the lock and the setting.
+    db.batch_execute(&format!(
+        "RESET client_min_messages; SELECT pg_advisory_unlock(hashtextextended('c1_migrations.{schema}',0))"
+    ))
+    .await?;
+    result
+}
+
+async fn locked(
+    db: &mut tokio_postgres::Client,
+    schema: &str,
+    app: &'static [Migration],
+    views: &str,
+    atoms: &[String],
+) -> Result<Vec<String>, Error> {
+    let known = known(db, app).await?;
+    let mut done = vec![];
+    if history(db).await?.is_none() {
+        let tables: i64 = db
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='r'",
+                &[],
+            )
+            .await?
+            .get(0);
+        if tables != 0 {
+            return Err(format!(
+                "{schema} has tables but no recorded migrations. Choose an empty schema."
+            )
+            .into());
+        }
+        db.batch_execute(
+            "CREATE TABLE c1_migrations (step integer GENERATED ALWAYS AS IDENTITY,
+               name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .await?;
+    }
+    let applied = history(db).await?.unwrap_or_default();
+    let (engine, own) = known.split_at(ENGINE.len());
+    let todo = pending(engine, own, &applied)?;
+    if !todo.is_empty() {
+        // The server refuses to start until the last step has installed them again.
+        let tx = db.transaction().await?;
+        tx.batch_execute(UNDERIVE).await?;
+        tx.execute("DELETE FROM c1_migrations WHERE name=$1", &[&DERIVED])
+            .await?;
+        tx.commit().await?;
+    }
+    for next in todo {
+        let file = list(app)
+            .find(|m| m.name == next.name)
+            .ok_or("Missing file")?;
+        let tx = db.transaction().await?;
+        if let Err(error) = tx.batch_execute(file.sql).await {
+            return Err(format!("{}: {}", next.name, explain(&error, file.sql)).into());
+        }
+        installed(&tx, next).await?;
+        tx.commit().await?;
+        done.push(next.name.clone());
+    }
+    let tx = db.transaction().await?;
+    if !atoms.is_empty() {
+        tx.execute(
+            "INSERT INTO c1_known_atoms(atom) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+            &[&atoms],
+        )
+        .await?;
+    }
+    tx.batch_execute(UNDERIVE).await?;
+    for (name, sql) in [("views.sql", views), ("watch.sql", WATCH)] {
+        tx.batch_execute(sql)
+            .await
+            .map_err(|e| format!("{name}: {}", explain(&e, sql)))?;
+    }
+    let watch = Applied {
+        name: DERIVED.into(),
+        checksum: checksum(&tx, &[views, WATCH].concat()).await?,
+    };
+    installed(&tx, &watch).await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+fn explain(error: &tokio_postgres::Error, sql: &str) -> String {
+    let Some(db) = error.as_db_error() else {
+        return error.to_string();
+    };
+    let line = match db.position() {
+        Some(tokio_postgres::error::ErrorPosition::Original(at)) => {
+            let line = sql
+                .chars()
+                .take(*at as usize)
+                .filter(|c| *c == '\n')
+                .count();
+            format!("line {}: ", line + 1)
+        }
+        _ => String::new(),
+    };
+    let extra = [db.detail(), db.hint(), db.where_()];
+    let extra = extra.into_iter().flatten().map(|s| format!("\n  {s}"));
+    format!("{line}{}{}", db.message(), extra.collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn at(all: &[(&str, &str)]) -> Vec<Applied> {
+        all.iter()
+            .map(|(name, sum)| Applied {
+                name: (*name).into(),
+                checksum: (*sum).into(),
+            })
+            .collect()
+    }
+    #[test]
+    fn a_history_is_only_ever_extended() {
+        let engine = at(&[("e1", "a"), ("e2", "b")]);
+        let app = at(&[("a1", "c"), ("a2", "d")]);
+        let left = |applied: &[(&str, &str)]| {
+            pending(&engine, &app, &at(applied))
+                .map(|l| l.iter().map(|m| m.name.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(left(&[]).unwrap(), ["e1", "e2", "a1", "a2"]);
+        // Either list may be ahead.
+        assert_eq!(left(&[("e1", "a"), ("a1", "c")]).unwrap(), ["e2", "a2"]);
+        let ahead = [("e1", "a"), ("a1", "c"), ("a2", "d")];
+        assert_eq!(left(&ahead).unwrap(), ["e2"]);
+        let all = [("e1", "a"), ("a1", "c"), ("e2", "b"), ("a2", "d")];
+        assert!(left(&all).unwrap().is_empty());
+        for (wrong, why) in [
+            (&[("e1", "x")][..], "edited"),
+            (&[("e2", "b")], "out of order"),
+            (&[("e1", "a"), ("e1", "a")], "out of order"),
+            (&[("e1", "a"), ("other", "b")], "does not know"),
+        ] {
+            assert!(left(wrong).unwrap_err().contains(why), "{why}");
+        }
+    }
+}

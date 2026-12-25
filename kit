@@ -21,6 +21,20 @@ if [[ ${1:-} == new ]]; then
   exit
 fi
 cd "$base"
+case ${1:-} in
+  ""|-h|--help|help)
+    echo 'Create    ./kit new <folder>              Start a standalone project
+Check     ./kit check [app]               Native, WASM, plan, migrations and machines
+Schema    ./kit db-check [app] [--write]  Verify migrations, bindings, ontology and catalog
+Build     ./kit build [app]               Build native host and WebAssembly bundle
+Database  ./kit init|migrate [app]        Create or migrate a local schema
+Run       ./kit run [app]                 Run the local server
+Test      ./kit test [app]                Build, unit tests and browser/DB walks
+Console   ./kit console <app> <actor>     Interactive REPL / MCP console
+Inspect   ./kit explore|uses|graph|oracle|impact [app] ...
+Prove     ./kit prove [app]               Verify finite rules with Kani'
+    exit 0 ;;
+esac
 app=${2:-starter}
 [[ "$app" =~ ^[a-z][a-z0-9_]*$ ]] || exit 2
 src=$app
@@ -30,42 +44,143 @@ export C1_DEMO=1
 port=${KIT_PG_PORT:-5560}
 [[ "$port" =~ ^(5560|5561)$ ]] || { echo 'Use a disposable kit port (5560 or 5561)' >&2; exit 2; }
 export KIT_DB="postgres://c1:lab_only@127.0.0.1:$port/c1"
+if [[ ${1:-} == db-check ]]; then
+  [[ $# -le 3 && ( $# -lt 3 || $3 == --write ) ]] || { echo 'Use ./kit db-check [app] [--write]' >&2; exit 2; }
+  KIT_SCHEMA=verify_$(uuidgen | tr -d '-' | tr A-Z a-z)
+  export KIT_SCHEMA
+fi
 schema=${KIT_SCHEMA:-kit_$app}
 [[ "$schema" =~ ^[a-z][a-z0-9_]{0,60}$ ]] || exit 2
-export C1_DATABASE="$KIT_DB?options=-csearch_path%3D$schema"
+if [[ ( ${1:-} != oracle && ${1:-} != graph ) || ${3:-} != --db || -z ${C1_DATABASE:-} ]]; then
+  unset C1_PG_CA_FILE
+  export C1_DATABASE="$KIT_DB?options=-csearch_path%3D$schema"
+fi
 native() {
   cargo build --quiet --locked -p "$app"
   env -u NODE_OPTIONS bun engine/ui/mounts.mjs "$src" "target/debug/$app.d"
 }
 case "${1:-}" in
+ check)
+  [[ $# -le 2 ]] || { echo 'Use ./kit check [app]' >&2; exit 2; }
+  cargo check --quiet --locked -p "$app" --lib --target wasm32-unknown-unknown
+  native
+  cargo check --quiet --locked -p "$app" --tests
+  "target/debug/$app" --plan >/dev/null
+  if [[ -d "$src/migrations" ]]; then
+    diff <("target/debug/$app" --migrations | sort) <(ls "$src/migrations" | sed 's/\.sql$//' | sort) >&2 ||
+      { echo "List every file of $src/migrations in Store::MIGRATIONS" >&2; exit 1; }
+  fi
+  "target/debug/$app" --oracle --machines >/dev/null
+  echo "Native and WASM checks, plan and machines passed." ;;
+ schema|db-check)
+  [[ $1 == db-check || ( $# == 2 && -d "$src/src/store" ) ]] || { echo 'Use ./kit schema <app> with KIT_SCHEMA set to a migrated local schema' >&2; exit 2; }
+  tmp=$(mktemp)
+  created=no
+  cleanup() {
+    rm -f "$tmp"
+    if [[ $created == yes ]]; then
+      psql "$KIT_DB" -Xq -v ON_ERROR_STOP=1 -c "SET client_min_messages=warning; DROP SCHEMA IF EXISTS $schema CASCADE"
+    fi
+  }
+  trap cleanup EXIT
+  if [[ $1 == db-check ]]; then
+    created=yes
+    "$base/kit" init "$app" >/dev/null
+  fi
+  cargo run --quiet --locked -p c1 --example schema >"$tmp"
+  grep -q '^c1::pg_table!' "$tmp" || { echo "No bindings for $schema" >&2; exit 1; }
+  bindings="$src/src/store/db.rs"
+  if [[ $1 == schema || ${3:-} == --write ]]; then
+    cp "$tmp" "$bindings"
+  elif ! diff -u "$bindings" "$tmp"; then
+    echo "Stale bindings. Run ./kit db-check $app --write then inspect the diff." >&2
+    exit 1
+  fi
+  if [[ $1 == db-check ]]; then
+    plan_tmp=$(mktemp)
+    onto_tmp=$(mktemp)
+    "$base/kit" oracle "$app" --db >"$tmp" || { rm -f "$plan_tmp" "$onto_tmp"; cat "$tmp" >&2; exit 1; }
+    "target/debug/$app" --plan >"$plan_tmp"
+    env -u NODE_OPTIONS bun engine/ui/ontology.mjs "$app" "$tmp" "$plan_tmp" >"$onto_tmp"
+    ontology="$src/ONTOLOGY.md"
+    if [[ ${3:-} == --write ]]; then
+      cp "$onto_tmp" "$ontology"
+    elif [[ -f "$ontology" ]] && ! diff -u "$ontology" "$onto_tmp"; then
+      rm -f "$plan_tmp" "$onto_tmp"
+      echo "Stale ontology. Run ./kit db-check $app --write then inspect the diff." >&2
+      exit 1
+    fi
+    rm -f "$plan_tmp" "$onto_tmp"
+    echo 'Migrations, generated bindings, ontology and Oracle catalog passed.'
+  fi ;;
  build)
   native
   "target/debug/$app" --plan >/dev/null
   cargo build --locked -p "$app" --lib --release --target wasm32-unknown-unknown
-  env -u NODE_OPTIONS bun engine/ui/mounts.mjs "$src" "target/wasm32-unknown-unknown/release/$app.d"
+  env -u NODE_OPTIONS bun engine/ui/mounts.mjs "$src" "target/debug/$app.d" "target/wasm32-unknown-unknown/release/$app.d"
   mkdir -p "dist/$app"
   wasm-bindgen "target/wasm32-unknown-unknown/release/$app.wasm" --target web --out-dir "dist/$app" --out-name app --remove-name-section ;;
- init) psql "$KIT_DB" -X -v ON_ERROR_STOP=1 --single-transaction -c "CREATE SCHEMA $schema; SET search_path TO $schema" -f engine/schema.sql -f "$src/schema.sql" -f engine/watch.sql ;;
- watch) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 --single-transaction -f engine/watch.sql ;;
- run) exec "target/debug/$app" ;;
+ init)
+  native
+  "target/debug/$app" --migrate
+  if [[ -f "$src/demo.sql" ]]; then psql "$C1_DATABASE" -Xq -v ON_ERROR_STOP=1 --single-transaction -f "$src/demo.sql"; fi ;;
+ migrate)
+  native
+  "target/debug/$app" --migrate ;;
+ watch)
+  psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 --single-transaction -f engine/watch.sql ;;
+ run)
+  exec "target/debug/$app" ;;
+ console)
+  [[ $# == 3 ]] || { echo 'Use ./kit console <app> <actor>' >&2; exit 2; }
+  native
+  exec env -u NODE_OPTIONS bun engine/console/local.ts "$app" "$3" ;;
+ explore)
+  [[ $# -le 3 ]] || { echo 'Use ./kit explore <app> [symbol]' >&2; exit 2; }
+  "$base/kit" oracle "$app" --machines |
+    cargo run --quiet --locked -p c1 --example explore -- "$src/src" "${3:-}" ;;
+ uses)
+  [[ $# == 3 ]] || { echo 'Use ./kit uses <app> <Type.column|Enum.State|Type.method|function>' >&2; exit 2; }
+  exec cargo run --quiet --locked -p c1 --example uses -- "$src" "$3" ;;
+ graph)
+  mkdir -p .oracle
+  case "${3:-}" in
+    "") db="" ;;
+    --db) db="target/debug/$app" ;;
+    *) echo "Use ./kit graph [app] [--db]" >&2; exit 2 ;;
+  esac
+  "$base/kit" oracle "$app" --machines | env -u NODE_OPTIONS bun engine/ui/graph.mjs ".oracle/$app.html" "$db" ;;
  plan|observe|oracle)
   native
   mode="--$1"
   if [[ $# -gt 2 ]]; then
-    if [[ $1 == oracle && $# == 3 && ( $3 == --witness || $3 == --replay || $3 == --tool ) ]]; then
+    if [[ $1 == oracle && $# == 3 && ( $3 == --witness || $3 == --replay || $3 == --tool || $3 == --machines ) ]]; then
       exec "target/debug/$app" "$mode" "$3"
     fi
-    [[ $1 == oracle && $# == 3 && $3 == --db ]] || { echo "Expected ./kit oracle <app> [--db|--witness|--replay|--tool]" >&2; exit 2; }
+    [[ $1 == oracle && $# == 3 && $3 == --db ]] || { echo "Expected ./kit oracle <app> [--db|--witness|--replay|--tool|--machines]" >&2; exit 2; }
     mode=--oracle-db
   fi
   exec "target/debug/$app" "$mode" ;;
+ impact)
+  [[ $# == 3 ]] || { echo 'Use ./kit impact <app> <Action[.Step]|Action.input.property|read_list[.field]>' >&2; exit 2; }
+  env -u NODE_OPTIONS bun engine/ui/paths.mjs "$app" "$3" ;;
  test)
   [[ -f checks/$app.mjs ]] || { echo "Missing checks/$app.mjs" >&2; exit 2; }
   "$base/kit" build "$app"
   cargo test --locked
   env -u NODE_OPTIONS bun "checks/$app.mjs" ;;
- change) test -f "checks/$app-change.mjs" || { echo "No change exercise for $app"; exit 2; }
-  env -u NODE_OPTIONS bun "checks/$app-change.mjs" ;;
- reminders) psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 -f "$src/reminders.sql" ;;
- *) echo 'Use ./kit new <folder> or ./kit build|init|watch|run|test|plan|observe|oracle|change|reminders [app]'; exit 2 ;;
+ change)
+  if [[ $# == 2 && -f "checks/$app-change.mjs" ]]; then
+    exec env -u NODE_OPTIONS bun "checks/$app-change.mjs"
+  fi
+  [[ $# == 4 && ( ( $3 == suggest && $4 =~ ^[A-Za-z0-9_.]+$ ) || ( $4 =~ ^[a-z0-9-]+$ && $3 =~ ^(plan|check|release)$ ) ) ]] ||
+    { echo 'Use ./kit change <app> | ./kit change <app> suggest <symbol> | plan|check|release <id>' >&2; exit 2; }
+  cargo run --quiet --locked -p c1 --example explore -- "$src/src" --index </dev/null |
+    env -u NODE_OPTIONS bun engine/ui/change.mjs "$app" "$3" "$4" ;;
+ prove)
+  command -v cargo-kani >/dev/null || { echo 'Install Kani first: cargo install --locked kani-verifier && cargo kani setup' >&2; exit 2; }
+  exec cargo kani -p "$app" --output-format terse -j ;;
+ reminders)
+  psql "$C1_DATABASE" -X -v ON_ERROR_STOP=1 -f "$src/reminders.sql" ;;
+ *) echo 'Unknown command. Run ./kit --help.' >&2; exit 2 ;;
 esac

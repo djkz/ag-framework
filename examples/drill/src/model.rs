@@ -1,27 +1,51 @@
-use c1::{Permissions, Policy, Records, Resource, Rows};
+use c1::{Action, Effect, Observation, Operation, Permissions, Policy, Records, Resource, Rows};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
-pub struct InventoryId(pub Uuid);
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
-pub struct ReservationId(pub Uuid);
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct CustomerId(pub Uuid);
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct EquipmentId(pub Uuid);
+macro_rules! id {
+    ($name:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+        impl From<Uuid> for $name {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<$name> for Uuid {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        impl c1::pg::Storage for $name {
+            type Stored = Uuid;
+            fn to_stored(&self) -> Result<Uuid, c1::pg::Error> {
+                Ok(self.0)
+            }
+        }
+    };
+}
+
+id!(InventoryId);
+id!(ReservationId);
+id!(CustomerId);
+id!(EquipmentId);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Customer {
     pub id: CustomerId,
     pub name: String,
+    #[serde(default)]
+    pub mine: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, c1::fsm::Finite)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
+    Read,
     Reserve,
     Release,
     ReadQueue,
@@ -45,6 +69,7 @@ impl Stock {
         Ok(AvailableUnit(self.id))
     }
 }
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 #[calculation(held_by_me = mine && active)]
 #[calculation(pickup_reminded = active && reminded)]
@@ -53,11 +78,12 @@ pub struct Reservation {
     pub number: i64,
     pub inventory: InventoryId,
     pub customer_id: CustomerId,
-    mine: bool,
+    pub mine: bool,
     pub cancelled: bool,
     pub active: bool,
     pub reminded: bool,
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MyHold(InventoryId);
 impl c1::Membership<Reservation> for MyHold {
@@ -67,27 +93,51 @@ impl c1::Membership<Reservation> for MyHold {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Replicated)]
+#[reads]
 // Publish the count to everyone at this desk. Holder identities stay scoped.
-#[target_count(stock.active = reservations.inventory if active, scope = desk)]
+#[target_count(stock.active = reservations.inventory if active, scope = target_id)]
 pub struct Desk {
     pub title: String,
     pub actor: String,
+    pub actor_id: Uuid,
     access: Permissions<Atom>,
+    #[list]
     pub stock: Rows<Stock>,
+    #[list]
     pub customers: Rows<Customer>,
+    #[list]
     pub reservations: Rows<Reservation, MyHold>,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Release(pub ReservationId);
+
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Cancel(pub ReservationId);
+
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
+#[actions(Desk)]
 pub enum Command {
     #[tool("Reserve one unit by inventory ID.")]
     Reserve(InventoryId),
     #[tool("Release a reservation as staff.")]
-    Release(ReservationId),
+    Release(Release),
     #[tool("Cancel your own reservation.")]
-    Cancel(ReservationId),
+    Cancel(Cancel),
 }
-#[derive(Clone, Serialize, Deserialize)]
+
+impl c1::ActionsFor<ReservationId> for Command {
+    fn bind(id: ReservationId) -> Vec<Self> {
+        vec![Self::Release(Release(id)), Self::Cancel(Cancel(id))]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     Forbidden,
     Unavailable,
@@ -95,16 +145,124 @@ pub enum Refusal {
     NoLongerActive,
 }
 
-pub struct AvailableUnit(InventoryId);
+pub struct AvailableUnit(pub InventoryId);
 impl AvailableUnit {
     pub fn inventory(self) -> InventoryId {
         self.0
     }
 }
-pub enum Change {
-    Reserve(AvailableUnit),
-    Release(ReservationId),
-    Cancel(ReservationId),
+
+pub struct ReleaseReservation(pub ReservationId);
+pub struct CancelReservation(pub ReservationId);
+
+/// Facts checked alongside the locked stock row before creating a reservation.
+pub struct HoldCheck {
+    pub active_count: u32,
+    pub already_held: bool,
+}
+
+impl c1::Inputs<Desk> for InventoryId {
+    type Facts = HoldCheck;
+    fn resident(&self, book: &Desk) -> HoldCheck {
+        let active_count = book.inventory(*self).map_or(0, |s| s.active);
+        HoldCheck {
+            active_count,
+            already_held: book.already_reserved(*self),
+        }
+    }
+}
+
+impl Operation<Desk> for InventoryId {
+    type Change = AvailableUnit;
+    fn bind(&self) -> Action<'_, Desk, AvailableUnit> {
+        let id = *self;
+        Action::on_row_with::<Stock, _>(
+            id,
+            "Reserve",
+            Policy::Covers(&[Atom::Reserve]),
+            self,
+            move |stock: &Stock, facts: HoldCheck| {
+                let live = Stock {
+                    active: facts.active_count,
+                    ..stock.clone()
+                };
+                let unit = live.available_unit()?;
+                if facts.already_held {
+                    return Err(Refusal::AlreadyReserved);
+                }
+                Ok(unit)
+            },
+        )
+    }
+}
+
+impl Effect<Desk> for AvailableUnit {
+    type Row = Reservation;
+    fn observe(&self, model: &Desk, receipt: ReservationId) -> Observation {
+        match model.reservations.get(receipt) {
+            Some(r) if r.inventory == self.0 => Observation::Applied,
+            Some(_) => Observation::Mismatch,
+            None => Observation::Waiting,
+        }
+    }
+}
+
+impl Operation<Desk> for Release {
+    type Change = ReleaseReservation;
+    fn bind(&self) -> Action<'_, Desk, ReleaseReservation> {
+        let id = self.0;
+        Action::on_row(
+            id,
+            "Release",
+            Policy::Whole(&[Atom::Release, Atom::ReadQueue]),
+            move |r: &Reservation| {
+                if !r.active {
+                    return Err(Refusal::NoLongerActive);
+                }
+                Ok(ReleaseReservation(r.id))
+            },
+        )
+    }
+}
+
+impl Effect<Desk> for ReleaseReservation {
+    type Row = Reservation;
+    fn observe(&self, model: &Desk, receipt: ReservationId) -> Observation {
+        match model.reservations.get(receipt) {
+            Some(r) if !r.active && !r.cancelled => Observation::Applied,
+            Some(r) if r.cancelled => Observation::Superseded,
+            _ => Observation::Waiting,
+        }
+    }
+}
+
+impl Operation<Desk> for Cancel {
+    type Change = CancelReservation;
+    fn bind(&self) -> Action<'_, Desk, CancelReservation> {
+        let id = self.0;
+        Action::on_row(
+            id,
+            "Cancel",
+            Policy::Covers(&[Atom::Cancel]),
+            move |r: &Reservation| {
+                if !r.active {
+                    return Err(Refusal::NoLongerActive);
+                }
+                Ok(CancelReservation(r.id))
+            },
+        )
+    }
+}
+
+impl Effect<Desk> for CancelReservation {
+    type Row = Reservation;
+    fn observe(&self, model: &Desk, receipt: ReservationId) -> Observation {
+        match model.reservations.get(receipt) {
+            Some(r) if !r.active && r.cancelled => Observation::Applied,
+            Some(r) if !r.active => Observation::Superseded,
+            _ => Observation::Waiting,
+        }
+    }
 }
 
 pub struct Booking<'a> {
@@ -158,24 +316,11 @@ impl Desk {
     pub fn reservation(&self, id: ReservationId) -> Option<&Reservation> {
         self.reservations.get(id)
     }
-    fn already_reserved(&self, id: InventoryId) -> bool {
+    pub(crate) fn already_reserved(&self, id: InventoryId) -> bool {
         self.reservations.count(MyHold(id)) > 0
     }
-    fn reserve(&self, id: InventoryId) -> Result<Change, Refusal> {
-        let stock = self.inventory(id).ok_or(Refusal::Unavailable)?;
-        let unit = stock.available_unit()?;
-        if self.already_reserved(id) {
-            return Err(Refusal::AlreadyReserved);
-        }
-        Ok(Change::Reserve(unit))
-    }
-    fn active(&self, id: ReservationId) -> Result<ReservationId, Refusal> {
-        self.reservation(id)
-            .filter(|r| r.active)
-            .map(|r| r.id)
-            .ok_or(Refusal::NoLongerActive)
-    }
 }
+
 impl Resource for Desk {
     const NAME: &'static str = "drill";
     type Command = Command;
@@ -183,28 +328,14 @@ impl Resource for Desk {
     type Refusal = Refusal;
     type Atom = Atom;
     const DENIED: Refusal = Refusal::Forbidden;
+    const SEES: Atom = Atom::Read;
+    const ATOMS: &'static [Atom] = <Atom as c1::fsm::Finite>::ALL;
 
     fn permissions(&self) -> &Permissions<Atom> {
         &self.access
     }
-
-    fn policy(&self, command: &Command) -> Policy<Atom> {
-        match *command {
-            Command::Reserve(_) => Policy::Target(Atom::Reserve),
-            Command::Release(_) => Policy::Both(Atom::Release, Atom::ReadQueue),
-            Command::Cancel(id) => Policy::Own {
-                atom: Atom::Cancel,
-                owner_matches: self.reservation(id).is_some_and(|r| r.mine),
-            },
-        }
-    }
-
-    fn transition(&self, command: &Command) -> Result<Change, Refusal> {
-        match *command {
-            Command::Reserve(id) => self.reserve(id),
-            Command::Release(id) => self.active(id).map(Change::Release),
-            Command::Cancel(id) => self.active(id).map(Change::Cancel),
-        }
+    fn actor_id(&self) -> Option<Uuid> {
+        Some(self.actor_id)
     }
 }
 

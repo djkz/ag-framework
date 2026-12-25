@@ -5,8 +5,10 @@ BEGIN;
 SELECT 'probe_' || pg_backend_pid() AS lab \gset
 CREATE SCHEMA :"lab";
 SET LOCAL search_path TO :"lab";
-\ir ../engine/schema.sql
-\ir ../examples/drill/schema.sql
+\ir ../engine/migrations/0001_engine.sql
+\ir ../examples/drill/migrations/0001_drill.sql
+\ir ../examples/drill/views.sql
+\ir ../examples/drill/demo.sql
 \ir ../engine/watch.sql
 
 -- Exercise the planner's actual subquery alongside the underlying stock view.
@@ -34,7 +36,7 @@ BEGIN
   ON CONFLICT DO NOTHING;
   RETURN NULL;
 END $$;
-CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON inventory FOR EACH ROW EXECUTE FUNCTION probe();
+CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON stock FOR EACH ROW EXECUTE FUNCTION probe();
 CREATE TRIGGER probe AFTER INSERT OR UPDATE OR DELETE ON reservations FOR EACH ROW EXECUTE FUNCTION probe();
 
 -- Compare the candidate set with independent, complete materializations.
@@ -59,17 +61,17 @@ DO $$
 DECLARE alice uuid := (SELECT id FROM actors WHERE name='Alice');
         place uuid := (SELECT id FROM targets WHERE title='Downtown');
 BEGIN
-  UPDATE inventory SET units=units+1 WHERE desk=place;
+  UPDATE stock SET units=units+1 WHERE target_id=place;
   PERFORM check_views('stock', ARRAY['read_stock']::name[]);
-  INSERT INTO reservations(desk,inventory,customer)
+  INSERT INTO reservations(target_id,inventory,owner_id)
     SELECT place,id,alice FROM read_stock WHERE target_id=place AND name='Drill';
   PERFORM check_views('first', ARRAY['read_customers','read_reservations','read_stock']::name[]);
-  INSERT INTO reservations(desk,inventory,customer)
+  INSERT INTO reservations(target_id,inventory,owner_id)
     SELECT place,id,alice FROM read_stock WHERE target_id=place AND name='Circular saw';
   PERFORM check_views('second', ARRAY['read_customers','read_reservations','read_stock']::name[]);
-  UPDATE reservations SET released_at=now() WHERE customer=alice;
+  UPDATE reservations SET released_at=now() WHERE owner_id=alice;
   PERFORM check_views('release', ARRAY['read_reservations','read_stock']::name[]);
-  UPDATE reservations SET cancelled=true WHERE customer=alice;
+  UPDATE reservations SET cancelled=true WHERE owner_id=alice;
   PERFORM check_views('cancel flag', ARRAY['read_reservations']::name[]);
   DELETE FROM reservations;
   PERFORM check_views('delete', ARRAY['read_customers','read_reservations','read_stock']::name[]);

@@ -2,5 +2,6 @@
 /dist/
 /node_modules/
 /.lab/
+/.oracle/
 .DS_Store
 .env*

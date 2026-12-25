@@ -20,7 +20,7 @@ for (const path of [
 }
 process.chdir(dir);
 const model = "examples/drill/src/model.rs",
-	view = "examples/drill/src/view.rs";
+	view = "examples/drill/src/screen.rs";
 const original = readFileSync(model, "utf8"),
 	layout = readFileSync(view, "utf8");
 function replace(src, from, to) {
@@ -72,13 +72,13 @@ const check = async () => {
 			assert.match(collision.stdout, /count shadows/);
 			sql("drop view read_stock; alter view base_stock rename to read_stock");
 			console.log("DETECTED duplicate count in SQL view");
-			sql("alter table inventory disable trigger c1_change");
+			sql("alter table stock disable trigger c1_update");
 			const broken = catalog();
 			assert.equal(broken.status, 1, broken.stderr);
 			assert(JSON.parse(broken.stdout).routes.some((route) =>
-				route.root === "read_stock" && route.source === "inventory" && route.gap
+				route.root === "read_stock" && route.source === "stock" && route.gap
 			));
-			console.log("DETECTED disabled inventory trigger in catalog");
+			console.log("DETECTED disabled stock trigger in catalog");
 		},
 	], "Downtown");
 };
@@ -102,8 +102,11 @@ try {
 		model,
 		replace(
 			original,
-			"Command::Release(_) => Policy::Both(Atom::Release, Atom::ReadQueue),",
-			"",
+			"Policy::Whole(&[Atom::Release, Atom::ReadQueue]),",
+			"Policy::Whole(&[]),",
+		).replace(
+			"impl Operation<Desk> for Release {",
+			"#[cfg(never)] impl Operation<Desk> for Release {",
 		),
 	);
 	const missing = spawnSync(
@@ -112,8 +115,11 @@ try {
 		{ encoding: "utf8" },
 	);
 	assert.notEqual(missing.status, 0);
-	assert.match(missing.stderr, /error\[E0004\][^\n]*Release/);
-	console.log("DETECTED missing Release policy at compile time");
+	assert.match(
+		missing.stderr,
+		/Operation<(?:model::)?Desk>.*is not implemented for `(?:model::)?Release`/,
+	);
+	console.log("DETECTED missing Release operation at compile time");
 	writeFileSync(model, held);
 	build();
 	await check();

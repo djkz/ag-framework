@@ -1,26 +1,59 @@
-// Check shared module roots against Cargo's actual inputs. Never import or publish a file.
+// Compare ordinary Rust modules with Cargo's dep-info. Never auto-import a file.
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
 
-const [, , source, ...builds] = process.argv;
+const [, , source, native, browser] = process.argv;
 const base = realpathSync(source) + "/src";
-const roots = [base + "/model.rs"];
-if (existsSync(base + "/model")) {
-	for (const entry of readdirSync(base + "/model", { withFileTypes: true })) {
-		const path = base + "/model/" + entry.name;
-		if (entry.isDirectory()) roots.push(path + "/mod.rs");
-		else if (entry.name.endsWith(".rs")) roots.push(path);
-	}
+function inputs(file) {
+	const words = readFileSync(file, "utf8").trimEnd().split(/(?<!\\)\s+/);
+	return new Set(words.map(path => resolve(path.replaceAll("\\ ", " "))));
 }
-const candidates = roots.filter(existsSync).sort();
-if (!candidates.length) process.exit(0);
-for (const file of builds) {
-	// Rust dep-info uses make-style escaped spaces.
-	const inputs = readFileSync(file, "utf8").trimEnd().split(/(?<!\\)\s+/);
-	const compiled = new Set(inputs.map((path) => resolve(path.replaceAll("\\ ", " "))));
-	for (const path of candidates) {
-		if (compiled.has(path)) continue;
-		console.error(`Uncompiled model root: ${relative(process.cwd(), path)} (${file}). Check the parent mod declaration.`);
+const host = inputs(native);
+const wasm = browser && inputs(browser);
+const files = readdirSync(base, { recursive: true }).sort();
+const hasModelDir = existsSync(resolve(base, "model"));
+const hasStoreDir = existsSync(resolve(base, "store"));
+
+for (const file of files) {
+	// `./kit prove` builds these.
+	if (!file.endsWith(".rs") || file.endsWith("/proofs.rs")) continue;
+	const path = resolve(base, file);
+	const server = host.has(path);
+	const client = wasm?.has(path);
+	// A shared feature root has to exist in both builds. A nested helper
+	// can be target-specific (for example, a native concurrency witness).
+	const shared = /^model(?:\.rs|\/[^/]+\.rs|\/[^/]+\/mod\.rs)$/.test(file);
+	const store = /^store[./]/.test(file);
+	const view = /^view[./]/.test(file);
+	if ((view && server) || (store && client)) {
+		console.error(`Wrong target: ${relative(process.cwd(), path)} belongs only in the ${view ? "browser" : "host"} build. Move shared logic to the model.`);
 		process.exitCode = 1;
+		continue;
 	}
+	// Rails-style 1-to-1 layer stem alignment: every store/<stem>.rs (except db.rs)
+	// must match model/<stem>.rs (or model/<stem>/mod.rs), and store.rs must not
+	// hide inline Persist impls once src/store/ exists.
+	const storeStem = file.match(/^store\/([^/]+)\.rs$/)?.[1];
+	if (storeStem && storeStem !== "db") {
+		const hasModel = existsSync(resolve(base, `model/${storeStem}.rs`))
+			|| existsSync(resolve(base, `model/${storeStem}/mod.rs`));
+		if (!hasModel) {
+			console.error(`Unaligned store module: ${relative(process.cwd(), path)} has no matching model/${storeStem}.rs.`);
+			process.exitCode = 1;
+		}
+	}
+	if (hasModelDir && hasStoreDir && file === "store.rs") {
+		const text = readFileSync(path, "utf8");
+		if (/\b(?:c1::persist!|impl\s+Persist<)/.test(text)) {
+			console.error(`Inline persistence in ${relative(process.cwd(), path)}: move Persist impls into matching src/store/<feature>.rs files.`);
+			process.exitCode = 1;
+		}
+	}
+	let missing;
+	if ((shared || store) && !server) missing = native;
+	else if (wasm && (shared || view) && !client) missing = browser;
+	else if (wasm && !server && !client && !file.startsWith("bin/")) missing = "either target";
+	else continue;
+	console.error(`Uncompiled module: ${relative(process.cwd(), path)} (missing from ${missing}). Check the parent mod declaration.`);
+	process.exitCode = 1;
 }

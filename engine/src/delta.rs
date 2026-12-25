@@ -6,7 +6,25 @@ use std::collections::BTreeMap;
 // Implemented by the derive. The feature never matches relation names.
 pub trait Replicated {
     #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn row_types() -> Vec<crate::pg::RowTypes> {
+        vec![]
+    }
+    #[doc(hidden)]
     fn apply_rows(&mut self, edit: Edit) -> Option<()>;
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replace_rows(&mut self, relation: &str, rows: Value) -> Result<(), String>;
+    /// A database row as its Rust type writes it. The only form a page is sent.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn typed(relation: &str, row: Value) -> Result<Value, String>;
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn position(&self, relation: &str, key: Uuid) -> Option<usize>;
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn changes(&self, next: &Self, target: Option<Uuid>, edits: &mut Vec<Edit>) -> Option<()>;
     #[doc(hidden)]
     const ROWS: &'static [&'static str];
     #[doc(hidden)]
@@ -14,81 +32,18 @@ pub trait Replicated {
     #[doc(hidden)]
     const COUNTS: &'static [crate::TargetCount] = &[];
     #[doc(hidden)]
-    fn check_counts(&self) -> Result<(), &'static str>;
+    fn check_counts(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[doc(hidden)]
 pub struct Edit {
-    target: Option<Uuid>,
+    pub(crate) target: Option<Uuid>,
     pub relation: String,
     pub(crate) remove: Vec<String>,
     pub(crate) put: Vec<(usize, Value)>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn id(row: &Value) -> Option<&str> {
-    row.get("id")?.as_str()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn index(rows: &[Value]) -> Option<BTreeMap<&str, &Value>> {
-    let items = rows
-        .iter()
-        .map(|r| Some((id(r)?, r)))
-        .collect::<Option<BTreeMap<_, _>>>()?;
-    (items.len() == rows.len()).then_some(items)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn changes(target: Option<Uuid>, old: &Value, next: &Value, edits: &mut Vec<Edit>) -> Option<()> {
-    let old = old.as_object()?;
-    let next = next.as_object()?;
-    if old.len() != next.len() {
-        return None;
-    }
-    for (relation, value) in next {
-        let previous = old.get(relation)?;
-        if previous == value {
-            continue;
-        }
-        // A scalar change requires a new projection, including new grants.
-        let before = previous.as_array()?;
-        let after = value.as_array()?;
-        let rows = index(before)?;
-        let now = index(after)?;
-        let remove = rows
-            .keys()
-            .filter(|k| !now.contains_key(*k))
-            .map(|k| k.to_string())
-            .collect();
-        let mut put = vec![];
-        let mut retained = vec![];
-        for (position, row) in after.iter().enumerate() {
-            let key = id(row)?;
-            if rows.get(key) == Some(&row) {
-                retained.push(key)
-            } else {
-                put.push((position, row.clone()))
-            }
-        }
-        // Preserve query order without shipping the keys of unchanged rows.
-        if !before
-            .iter()
-            .filter(|r| now.get(id(r).unwrap()) == Some(r))
-            .filter_map(id)
-            .eq(retained)
-        {
-            return None;
-        }
-        edits.push(Edit {
-            target,
-            relation: relation.clone(),
-            remove,
-            put,
-        });
-    }
-    Some(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,14 +57,7 @@ pub(crate) fn between<M: Screen>(
     let mut edits = vec![];
     match (&old.model, &next.model) {
         (Projection::One(a), Projection::One(b)) => {
-            if a != b {
-                changes(
-                    None,
-                    &serde_json::to_value(a).ok()?,
-                    &serde_json::to_value(b).ok()?,
-                    &mut edits,
-                )?
-            }
+            a.changes(b, None, &mut edits)?;
         }
         (Projection::Across { workspaces: a }, Projection::Across { workspaces: b })
             if a.len() == b.len() =>
@@ -118,14 +66,8 @@ pub(crate) fn between<M: Screen>(
                 if left.target != right.target {
                     return None;
                 }
-                if left.model != right.model {
-                    changes(
-                        Some(left.target),
-                        &serde_json::to_value(&left.model).ok()?,
-                        &serde_json::to_value(&right.model).ok()?,
-                        &mut edits,
-                    )?
-                }
+                left.model
+                    .changes(&right.model, Some(left.target), &mut edits)?;
             }
         }
         _ => return None,
@@ -161,19 +103,32 @@ mod tests {
     use serde_json::json;
     #[test]
     fn keeps_query_order_and_rejects_changes_outside_the_relation() {
-        let start = json!({"items":[{"id":"a"},{"id":"b"},{"id":"c"}],"permission":true});
-        let end = json!({"items":[{"id":"d"},{"id":"b"},{"id":"a","done":true}],"permission":true});
+        let rows = |keys: &[u128]| {
+            serde_json::from_value::<Rows<Item>>(json!(
+                keys.iter()
+                    .map(|id| json!({"id":Uuid::from_u128(*id)}))
+                    .collect::<Vec<_>>()
+            ))
+            .unwrap()
+        };
+        let mut start = rows(&[1, 2, 3]);
+        let end = rows(&[4, 2, 1]);
         let mut edits = vec![];
-        changes(None, &start, &end, &mut edits).unwrap();
-        assert_eq!(edits[0].put.len(), 2);
-        assert_eq!(edits[0].remove, ["c"]);
-        for invalid in [
-            json!({"items":[],"permission":false}),
-            json!({"items":[{"id":"c"},{"id":"a"}],"permission":true}),
-            json!({"items":[{"id":"c"},{"id":"c"}],"permission":true}),
-        ] {
-            assert!(changes(None, &start, &invalid, &mut vec![]).is_none());
-        }
+        assert!(start.diff(&end, None, "items", &mut edits).is_none());
+        assert!(edits.is_empty());
+        let end = rows(&[4, 2, 3]);
+        start.diff(&end, None, "items", &mut edits).unwrap();
+        assert_eq!(edits[0].put.len(), 1);
+        assert_eq!(edits[0].remove, [Uuid::from_u128(1).to_string()]);
+        edits.pop().unwrap().update(&mut start).unwrap();
+        assert!(start == end);
+        let mut next = end.clone();
+        let patch: Edit=serde_json::from_value(json!({"relation":"items","target":null,"remove":[],"put":[[1,{"id":Uuid::from_u128(2),"owner":5}]]})).unwrap();
+        patch.update(&mut next).unwrap();
+        end.diff(&next, None, "items", &mut edits).unwrap();
+        assert_eq!(edits[0].put.len(), 1);
+        edits.pop().unwrap().update(&mut start).unwrap();
+        assert!(start == next);
     }
     #[derive(PartialEq, Serialize, Deserialize)]
     struct Item {
@@ -194,6 +149,7 @@ mod tests {
         }
     }
     impl Keyed for Item {
+        type Step = ();
         type Key = Uuid;
         fn key(&self) -> Uuid {
             self.id

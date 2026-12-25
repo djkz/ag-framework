@@ -9,31 +9,87 @@ use axum::{
 };
 use std::future::Future;
 use tokio_postgres::Transaction;
+mod aside;
+mod codec;
+mod followup;
+pub use followup::{After, Trigger};
+mod forms;
+mod properties;
+mod schema;
+pub use schema::{Binding, Column, Physical, Query, Writable, generate};
+mod migrate;
+pub use migrate::Migration;
 mod reader;
+mod updates;
+mod whose;
+pub use properties::{Parameter, PgValue, Storage};
 use reader::Plan;
 pub use reader::Relation;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-pub type Db<'a> = Transaction<'a>;
-pub struct Scope {
+type Db<'a> = Transaction<'a>;
+struct Scope {
     pub actor: Uuid,
     pub target: Uuid,
 }
-pub struct Grant<'a, 'db, T> {
-    db: &'a Db<'db>,
-    scope: &'a Scope,
-    change: T,
+mod identity;
+pub use identity::{Brand, Key, ReceiptCheck, RowField, RowTypes, cannot_read};
+mod grant;
+mod holds;
+#[cfg(debug_assertions)]
+mod trace;
+mod writes;
+pub use grant::{Admission, Declaration, FactSet, Grant, Guard, Load, Probe, Statements};
+pub use holds::Holds;
+pub use writes::{Compiled, Match, Statement, ValueOf};
+
+/// A conditional write can still lose its version check after admission.
+/// Refused writes roll back and never receive a delivery receipt.
+pub enum Write<R, K = Uuid> {
+    Applied(K),
+    Refused(R),
 }
-impl<'a, 'db, T> Grant<'a, 'db, T> {
-    pub fn into_parts(self) -> (&'a Db<'db>, &'a Scope, T) {
-        (self.db, self.scope, self.change)
+impl<R, K: Into<Uuid>> Write<R, K> {
+    #[doc(hidden)]
+    pub fn receipt(self) -> Write<R> {
+        match self {
+            Write::Applied(key) => Write::Applied(key.into()),
+            Write::Refused(reason) => Write::Refused(reason),
+        }
     }
 }
-
 pub trait Store: Resource {
+    /// The app's schema, oldest change first.
+    const MIGRATIONS: &'static [Migration];
+    /// Its read views, as they are now. Never part of the history.
+    const VIEWS: &'static str = "";
+    const SCHEMA: &'static [Binding] = &[];
+    /// Additional UUID producers that have no mounted row.
+    fn keys() -> Vec<Key> {
+        Vec::new()
+    }
+    /// Optional per-atom grant rule metadata surfaced in `--plan` and ontology.
+    fn atom_grants() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+    /// Native command input for the optional console. Authorization stays on the action.
+    fn command_schema() -> Option<serde_json::Value> {
+        None
+    }
+    /// Project the signed-in actor key for local checks using Action::on_row_as.
+    const PROJECT_ACTOR: bool = false;
+    /// Required database handoffs. The catalog verifies installation, walks verify effects.
+    const TRIGGERS: &'static [Trigger] = &[];
     const READ: &'static [Relation<Self::Atom>];
+}
+/// The command chooses from a closed set of scoped statements.
+pub trait Persist<M: Resource>: Effect<M> + Sized {
+    type Steps: Statements;
+    /// Refusal when a final write lost its predicate after the policy ran.
+    const ON_MISS: Option<M::Refusal> = None;
     fn persist(
-        grant: Grant<'_, '_, Self::Change>,
-    ) -> impl Future<Output = Result<Uuid, Error>> + Send;
+        self,
+        grant: Grant<'_, '_, M, Self>,
+    ) -> impl Future<Output = Result<Write<M::Refusal, <Self::Row as Keyed>::Key>, Error>> + Send;
 }
 mod pool;
 use pool::connect;
@@ -41,8 +97,50 @@ use pool::connect;
 struct Session {
     id: Uuid,
     scope: Scope,
-    permissions: serde_json::Value,
+    whole_atoms: Vec<String>,
+    own_atoms: Vec<String>,
     refresh_at: tokio::time::Instant,
+}
+impl Session {
+    fn new(
+        id: Uuid,
+        scope: Scope,
+        whole_atoms: Vec<String>,
+        mut own_atoms: Vec<String>,
+        refresh_at: tokio::time::Instant,
+    ) -> Self {
+        own_atoms.retain(|a| !whole_atoms.contains(a));
+        Self {
+            id,
+            scope,
+            whole_atoms,
+            own_atoms,
+            refresh_at,
+        }
+    }
+    fn holds(&self, atom: &str) -> bool {
+        self.whole_atoms.iter().any(|a| a == atom) || self.own_atoms.iter().any(|a| a == atom)
+    }
+    fn permissions<A: serde::de::DeserializeOwned + Ord>(&self) -> Result<Permissions<A>, Error> {
+        permissions_from_atoms(&self.whole_atoms, &self.own_atoms)
+    }
+}
+fn permissions_from_atoms<A: serde::de::DeserializeOwned + Ord>(
+    whole: &[String],
+    own: &[String],
+) -> Result<Permissions<A>, Error> {
+    let mut map = std::collections::BTreeMap::new();
+    for atom in own {
+        if !whole.contains(atom) {
+            let parsed: A = serde_json::from_value(serde_json::Value::String(atom.clone()))?;
+            map.insert(parsed, policy::Reach::Own);
+        }
+    }
+    for atom in whole {
+        let parsed: A = serde_json::from_value(serde_json::Value::String(atom.clone()))?;
+        map.insert(parsed, policy::Reach::Whole);
+    }
+    Ok(Permissions::from_map(map))
 }
 fn grants(scope: &str, write: bool) -> String {
     let (hold_terms, hold_subject) = if write {
@@ -51,27 +149,35 @@ fn grants(scope: &str, write: bool) -> String {
         ("", "")
     };
     // A clock boundary can change authority without a database write.
-    let lifetime = if write {
-        "0::bigint".to_owned()
-    } else {
-        format!(
-            "ceil(1000 * extract(epoch FROM least(
+    let lifetime = format!(
+        "ceil(1000 * extract(epoch FROM least(
           statement_timestamp()+interval '{MAX_SILENCE_SECS} seconds',
           (SELECT expires_at FROM sessions WHERE id=s.id),
           (SELECT min(edge) FROM timed_grants g,
             LATERAL (VALUES (g.starts_at),(g.ends_at)) AS edges(edge)
             WHERE g.actor=s.actor AND g.target=t.id AND edge>statement_timestamp())
           ) - statement_timestamp()))::bigint"
-        )
-    };
+    );
     format!(
-        "SELECT s.id,s.actor,a.permissions || coalesce((
-            SELECT jsonb_object_agg(term.atom,true) FROM (
-                SELECT g.atom FROM timed_grants g WHERE g.actor=s.actor AND g.target=t.id
-                 AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp()
-                 {hold_terms}
-            ) term
-         ), '{{}}'::jsonb) AS permissions, {lifetime} AS lifetime, t.id AS target, t.title {scope} {hold_subject}"
+        "SELECT s.id,s.actor,
+          ARRAY(
+            SELECT DISTINCT atom FROM (
+              SELECT 'read'::text AS atom WHERE a.read_reach='whole'
+              UNION ALL
+              SELECT atom FROM (SELECT aa.atom FROM access_atoms aa WHERE aa.actor=s.actor AND aa.target=t.id AND aa.reach='whole' {hold_terms}) aw
+              UNION ALL
+              SELECT atom FROM (SELECT g.atom FROM timed_grants g WHERE g.actor=s.actor AND g.target=t.id
+                AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp() {hold_terms}) tg
+            ) w ORDER BY atom
+          ) AS whole_atoms,
+          ARRAY(
+            SELECT DISTINCT atom FROM (
+              SELECT 'read'::text AS atom WHERE a.read_reach='own'
+              UNION ALL
+              SELECT atom FROM (SELECT aa.atom FROM access_atoms aa WHERE aa.actor=s.actor AND aa.target=t.id AND aa.reach='own' {hold_terms}) ao
+            ) o ORDER BY atom
+          ) AS own_atoms,
+          {lifetime} AS lifetime, t.id AS target, t.title {scope} {hold_subject}"
     )
 }
 
@@ -86,6 +192,15 @@ fn workspace_grants() -> String {
 
 async fn authorize(
     tx: &Db<'_>,
+    headers: &HeaderMap,
+    alias: &str,
+    target: Uuid,
+    write: bool,
+) -> Result<Option<Session>, Error> {
+    authorize_token(tx, cookie(headers), alias, target, write).await
+}
+async fn authorize_token(
+    tx: &Db<'_>,
     token: Option<Uuid>,
     alias: &str,
     target: Uuid,
@@ -97,30 +212,22 @@ async fn authorize(
     let scope = "FROM signed_in s JOIN access a ON s.actor=a.actor
          JOIN targets t ON t.id=a.target
          WHERE s.token_hash=sha256(uuid_send($1)) AND s.name=$2 AND t.id=$3";
-    // A queued writer must resolve expiring authority AFTER acquiring the desk.
-    if write {
-        let lock = format!("SELECT t.id {scope} FOR UPDATE OF t");
-        if tx
-            .query_opt(&lock, &[&token, &alias, &target])
-            .await?
-            .is_none()
-        {
-            return Ok(None);
-        }
-    }
     let now = tokio::time::Instant::now();
     let sql = grants(scope, write);
     Ok(tx
         .query_opt(&sql, &[&token, &alias, &target])
         .await?
-        .map(|r| Session {
-            id: r.get(0),
-            scope: Scope {
-                actor: r.get(1),
-                target,
-            },
-            permissions: r.get(2),
-            refresh_at: now + std::time::Duration::from_millis(r.get::<_, i64>(3).max(0) as u64),
+        .map(|r| {
+            Session::new(
+                r.get(0),
+                Scope {
+                    actor: r.get(1),
+                    target,
+                },
+                r.get(2),
+                r.get(3),
+                now + std::time::Duration::from_millis(r.get::<_, i64>(4).max(0) as u64),
+            )
         }))
 }
 fn cookie(headers: &HeaderMap) -> Option<Uuid> {
@@ -133,22 +240,85 @@ fn cookie(headers: &HeaderMap) -> Option<Uuid> {
                 .find_map(|c| c.trim().strip_prefix("kit_session=")?.parse::<Uuid>().ok())
         })
 }
-async fn read<M: Store>(plan: &Plan, tx: &Db<'_>, s: &Session) -> Result<M, Error> {
-    let r = tx
-        .query_one(
-            plan.projection.as_str(),
-            &[&s.scope.target, &s.scope.actor, &s.permissions],
-        )
+async fn read<M: Store + crate::delta::Replicated>(
+    plan: &Plan,
+    tx: &Db<'_>,
+    s: &Session,
+) -> Result<(M, crate::Aside), Error> {
+    let mut book = serde_json::Map::new();
+    let frame = tx
+        .query_one(&plan.frame, &[&s.scope.target, &s.scope.actor])
         .await?;
-    decode::<M>(r.try_get(0)?, s.permissions.clone())
+    book.insert("title".into(), serde_json::Value::String(frame.try_get(0)?));
+    book.insert("actor".into(), serde_json::Value::String(frame.try_get(1)?));
+
+    let mut access = serde_json::Map::new();
+    for atom in &s.own_atoms {
+        if !s.whole_atoms.contains(atom) {
+            access.insert(atom.clone(), serde_json::Value::String("own".into()));
+        }
+    }
+    for atom in &s.whole_atoms {
+        access.insert(atom.clone(), serde_json::Value::Bool(true));
+    }
+    book.insert("access".into(), serde_json::Value::Object(access));
+    if M::PROJECT_ACTOR {
+        book.insert(
+            "actor_id".into(),
+            serde_json::Value::String(s.scope.actor.to_string()),
+        );
+    }
+
+    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 4] = [
+        &s.scope.target,
+        &s.scope.actor,
+        &s.whole_atoms,
+        &s.own_atoms,
+    ];
+    for sql in &plan.details {
+        if let Some(row) = tx.query_opt(sql, &args).await? {
+            let serde_json::Value::Object(fields) =
+                codec::row_to_json_skip(&row, 0, &["target_id", "owner_id", "sort_key"])?
+            else {
+                return Err("Expected object from detail read".into());
+            };
+            book.extend(fields);
+        }
+    }
+
+    let results =
+        futures_util::future::join_all(plan.lists.iter().map(|&(name, ref sql)| async move {
+            let rows = tx.query(sql, &args).await?;
+            let mut items = Vec::with_capacity(rows.len());
+            for row in &rows {
+                items.push(codec::row_to_json(row, 0)?);
+            }
+            Ok::<_, Error>((name, serde_json::Value::Array(items)))
+        }))
+        .await;
+    for res in results {
+        let (name, items) = res?;
+        book.insert(name.to_owned(), items);
+    }
+
+    decode::<M>(
+        serde_json::Value::Object(book),
+        &s.whole_atoms,
+        &s.own_atoms,
+    )
 }
 
-fn decode<M: Store>(value: serde_json::Value, permissions: serde_json::Value) -> Result<M, Error> {
-    let model: M = serde_json::from_value(value)?;
-    if serde_json::to_value(model.permissions())? != permissions {
+fn decode<M: Store + crate::delta::Replicated>(
+    value: serde_json::Value,
+    whole_atoms: &[String],
+    own_atoms: &[String],
+) -> Result<(M, crate::Aside), Error> {
+    let (model, aside) = aside::decode::<M>(value)?;
+    let expected = permissions_from_atoms::<M::Atom>(whole_atoms, own_atoms)?;
+    if *model.permissions() != expected {
         return Err("projection permissions differ from the current scoped grant".into());
     }
-    Ok(model)
+    Ok((model, aside))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,7 +327,27 @@ struct Submission<C> {
     target: Uuid,
     intent: Intent<C>,
 }
-async fn commit<M: Store>(
+/// Someone else changed what this decision rested on, or two transactions waited
+/// for each other. Nothing was written, so decide again on what is there now.
+fn lost_a_race(error: &Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    let code = error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|e| e.code());
+    code == Some(&SqlState::T_R_SERIALIZATION_FAILURE)
+        || code == Some(&SqlState::T_R_DEADLOCK_DETECTED)
+}
+async fn commit<M: Store + crate::delta::Replicated>(
+    plan: &Plan,
+    headers: HeaderMap,
+    alias: String,
+    target: Uuid,
+    body: Submission<M::Command>,
+    minimal: bool,
+) -> Result<Outcome<Option<M>, M::Refusal>, Error> {
+    commit_token(plan, cookie(&headers), &alias, target, body, minimal).await
+}
+async fn commit_token<M: Store + crate::delta::Replicated>(
     plan: &Plan,
     token: Option<Uuid>,
     alias: &str,
@@ -165,71 +355,170 @@ async fn commit<M: Store>(
     body: Submission<M::Command>,
     minimal: bool,
 ) -> Result<Outcome<Option<M>, M::Refusal>, Error> {
+    let mut left = 3;
+    loop {
+        left -= 1;
+        match decide(plan, token, alias, target, &body, minimal).await {
+            Err(error) if left > 0 && lost_a_race(&error) => (),
+            answer => return answer,
+        }
+    }
+}
+async fn decide<M: Store + crate::delta::Replicated>(
+    plan: &Plan,
+    token: Option<Uuid>,
+    alias: &str,
+    target: Uuid,
+    body: &Submission<M::Command>,
+    minimal: bool,
+) -> Result<Outcome<Option<M>, M::Refusal>, Error> {
     let mut db = connect().await?;
     let tx = db.transaction().await?;
-    let Some(s) = authorize(&tx, token, alias, target, true).await? else {
+    let Some(s) = authorize_token(&tx, token, alias, target, true).await? else {
         return Ok(Outcome::Forbidden);
     };
     if body.session != s.id || body.target != target {
         return Ok(Outcome::Forbidden);
     }
-    let Intent { id, command } = body.intent;
-    let data = serde_json::to_value(&command)?;
+    let Intent {
+        id: request,
+        command,
+    } = &body.intent;
+    let contract = plan
+        .contracts
+        .iter()
+        .find(|c| c.action == command.name())
+        .ok_or("No write plan")?;
+    holds::names(&tx, target, request.0, contract).await?;
+    let data = serde_json::to_value(command)?;
+    let raw = serde_json::to_string(&data)?;
+    let action_name = command.name();
     let actor = s.scope.actor;
     let prior = tx
         .query_opt(
-            "SELECT permissions,command,receipt FROM receipts
+            "SELECT action,command,command_sha256=sha256(convert_to($4,'UTF8')),receipt,version FROM receipts
          WHERE actor=$1 AND target=$2 AND request=$3",
-            &[&actor, &target, &id],
+            &[&actor, &target, &request.0, &raw],
         )
         .await?;
     if let Some(old) = prior {
-        if old.get::<_, serde_json::Value>(0) != s.permissions {
-            return Ok(Outcome::Forbidden);
-        }
+        // Their own committed request, asked about again. Access was checked
+        // above with today's grant. A change to it cannot undo the write.
         let model = if minimal {
             None
         } else {
-            Some(read::<M>(plan, &tx, &s).await?)
+            Some(read::<M>(plan, &tx, &s).await?.0)
         };
-        if old.get::<_, serde_json::Value>(1) != data {
+        if old.get::<_, String>(0) != action_name
+            || !old.get::<_, bool>(2)
+            || old.get::<_, serde_json::Value>(1) != data
+        {
             return Ok(Outcome::Conflict { model });
         }
         return Ok(Outcome::Committed {
-            receipt: old.get(2),
+            receipt: old.get(3),
             model,
+            version: old.get(4),
         });
     }
-    let model = read::<M>(plan, &tx, &s).await?;
-    let change = match decide(&model, &command) {
-        Ok(change) => Grant {
-            db: &tx,
-            scope: &s.scope,
-            change,
-        },
-        Err(reason) => {
-            return Ok(Outcome::Rejected {
-                reason,
-                model: (!minimal).then_some(model),
-            });
+    let mut action = command.action();
+    let landing = action.landing.take();
+    // The row it changes is the second it stands on. A new one has only the first.
+    let mut was = None;
+    let permissions = s.permissions::<M::Atom>()?;
+    if !minimal {
+        tx.batch_execute("SAVEPOINT before_write").await?;
+    }
+    let mut admission = Admission {
+        contract,
+        guards: action.guards().to_vec(),
+        db: &tx,
+        scope: &s.scope,
+    };
+    let held = match action.policy.possible(&permissions) {
+        true => grant::locked(&tx, &s, contract, action.guards()).await?,
+        false => None,
+    };
+    // A permission or session can run out while this waited for its rows.
+    if tokio::time::Instant::now() >= s.refresh_at {
+        let now = authorize_token(&tx, token, alias, target, true).await?;
+        if now.is_none_or(|now| now.whole_atoms != s.whole_atoms || now.own_atoms != s.own_atoms) {
+            return Ok(Outcome::Forbidden);
+        }
+    }
+    let decision = if let Some(rows) = held {
+        was = rows.get(1).cloned();
+        action
+            .verified(&permissions, actor, rows, &mut admission)
+            .await?
+    } else {
+        Err(M::DENIED)
+    };
+    let mut version = None;
+    let result = match decision {
+        Ok(change) => {
+            version = M::Command::writes(&change);
+            M::Command::persist(change, admission).await?
+        }
+        Err(reason) => Write::Refused(reason),
+    };
+    let receipt = match result {
+        Write::Applied(id) => id,
+        Write::Refused(reason) => {
+            let model = if minimal {
+                None
+            } else {
+                tx.batch_execute("ROLLBACK TO SAVEPOINT before_write")
+                    .await?;
+                Some(read::<M>(plan, &tx, &s).await?.0)
+            };
+            return Ok(Outcome::Rejected { reason, model });
         }
     };
-    let receipt = M::persist(change).await?;
-    tx.execute("INSERT INTO receipts(actor,target,request,permissions,command,receipt) VALUES($1,$2,$3,$4,$5,$6)",&[&actor,&target,&id,&s.permissions,&data,&receipt]).await?;
+    if let Some((check, sql)) = landing.zip(contract.landed.as_ref()) {
+        let now = tx
+            .query_opt(
+                sql,
+                &[&target, &actor, &s.whole_atoms, &s.own_atoms, &receipt],
+            )
+            .await?
+            .ok_or("The saved row cannot be read back")?;
+        let now = codec::row_to_json(&now, 0)?;
+        check(was, now).map_err(|e| format!("{} {e}", contract.action))?;
+    }
+    tx.execute(
+        "INSERT INTO receipts(actor,target,request,action,command,command_sha256,receipt,version)
+         VALUES($1,$2,$3,$4,$5,sha256(convert_to($6,'UTF8')),$7,$8)",
+        &[
+            &actor,
+            &target,
+            &request.0,
+            &action_name,
+            &data,
+            &raw,
+            &receipt,
+            &version,
+        ],
+    )
+    .await?;
     let model = if minimal {
         None
     } else {
-        Some(read::<M>(plan, &tx, &s).await?)
+        Some(read::<M>(plan, &tx, &s).await?.0)
     };
     tx.commit().await?;
-    Ok(Outcome::Committed { receipt, model })
+    Ok(Outcome::Committed {
+        receipt,
+        model,
+        version,
+    })
 }
 
-#[cfg(feature = "mcp")]
-pub(crate) mod mcp;
-#[cfg(feature = "mcp")]
-pub use mcp::Tool;
 mod account;
 mod host;
 mod live;
+#[cfg(feature = "mcp")]
+mod mcp;
 pub use host::serve;
+#[cfg(feature = "mcp")]
+pub use mcp::Tool;

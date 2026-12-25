@@ -204,31 +204,41 @@ fn key<S>() -> String {
     std::any::type_name::<S>().to_string()
 }
 pub trait Pattern {
-    fn state(self) -> State;
+    fn state(self) -> Result<State, String>;
 }
 impl Pattern for () {
-    fn state(self) -> State {
-        State::new()
+    fn state(self) -> Result<State, String> {
+        Ok(State::new())
     }
 }
 impl<A: Finite> Pattern for A {
-    fn state(self) -> State {
-        State::from([(key::<A>(), self.name().into())])
+    fn state(self) -> Result<State, String> {
+        Ok(State::from([(key::<A>(), self.name().into())]))
     }
 }
-impl<A: Finite, B: Finite> Pattern for (A, B) {
-    fn state(self) -> State {
-        let mut s = self.0.state();
-        assert!(
-            s.insert(key::<B>(), self.1.name().into()).is_none(),
-            "duplicate region in law"
-        );
-        s
-    }
+macro_rules! pattern {
+    ($($region:ident:$index:tt),+) => {
+        impl<$($region: Finite),+> Pattern for ($($region,)+) {
+            fn state(self) -> Result<State, String> {
+                let mut state = State::new();
+                $(
+                    if state.insert(key::<$region>(), self.$index.name().into()).is_some() {
+                        return Err(format!("duplicate region {}", key::<$region>()));
+                    }
+                )+
+                Ok(state)
+            }
+        }
+    };
 }
+pattern!(A:0);
+pattern!(A:0,B:1);
+pattern!(A:0,B:1,C:2);
+pattern!(A:0,B:1,C:2,D:3);
 
 pub struct Proof<E> {
     name: &'static str,
+    source: String,
     model: Block,
     errors: Vec<String>,
     event: PhantomData<E>,
@@ -237,10 +247,50 @@ pub struct Proof<E> {
 #[derive(Serialize)]
 pub struct Report {
     name: &'static str,
+    pub(crate) source: String,
     states: usize,
     full_pairs: usize,
     pairs: usize,
     blocks: Vec<Checked>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<CheckedPath>,
+}
+
+#[derive(Serialize)]
+struct CheckedPath {
+    input: &'static str,
+    branch: &'static str,
+    output: &'static str,
+    steps: Vec<&'static str>,
+}
+
+impl Report {
+    /// Walk every variant through the real constructor. These are finite paths,
+    /// separate from the state/event pairs checked by the transition proof.
+    pub fn check_paths<B: Finite, S: Finite>(
+        mut self,
+        build: fn(B) -> &'static [S],
+        check: fn(&'static [S]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let mut seen = Vec::new();
+        for &branch in B::ALL {
+            let steps = build(branch);
+            check(steps).map_err(|e| format!("{} · {} · {e}", self.name, branch.name()))?;
+            seen.extend_from_slice(steps);
+            self.paths.push(CheckedPath {
+                input: std::any::type_name::<B>(),
+                branch: branch.name(),
+                output: std::any::type_name::<S>(),
+                steps: steps.iter().map(|s| s.name()).collect(),
+            });
+        }
+        for step in S::ALL {
+            if !seen.contains(step) {
+                return Err(format!("{} · No path reaches {}", self.name, step.name()));
+            }
+        }
+        Ok(self)
+    }
 }
 #[derive(Serialize)]
 struct Checked {
@@ -249,9 +299,12 @@ struct Checked {
 }
 
 impl<E: Finite> Proof<E> {
+    #[track_caller]
     pub fn new(name: &'static str, start: impl Parallel<E>) -> Self {
+        let site = std::panic::Location::caller();
         let mut proof = Self {
             name,
+            source: format!("{}:{}", site.file(), site.line()),
             model: Block::default(),
             errors: vec![],
             event: PhantomData,
@@ -292,19 +345,26 @@ impl<E: Finite> Proof<E> {
     /// Exactly when the precondition holds the event must succeed and change
     /// only the listed regions. All other reachable cases must refuse.
     pub fn law(mut self, name: &str, event: E, when: impl Pattern, sets: impl Pattern) -> Self {
-        self.model.laws.push(Law {
-            name: name.into(),
-            event: event.name().into(),
-            when: when.state(),
-            sets: sets.state(),
-        });
+        match (when.state(), sets.state()) {
+            (Ok(when), Ok(sets)) => self.model.laws.push(Law {
+                name: name.into(),
+                event: event.name().into(),
+                when,
+                sets,
+            }),
+            (Err(e), _) => self.errors.push(format!("{name} · when · {e}")),
+            (_, Err(e)) => self.errors.push(format!("{name} · sets · {e}")),
+        }
         self
     }
     pub fn forbid(mut self, name: &str, pattern: impl Pattern) -> Self {
-        self.model.forbidden.push(Forbidden {
-            name: name.into(),
-            state: pattern.state(),
-        });
+        match pattern.state() {
+            Ok(state) => self.model.forbidden.push(Forbidden {
+                name: name.into(),
+                state,
+            }),
+            Err(e) => self.errors.push(format!("{name} · {e}")),
+        }
         self
     }
     pub fn check(self) -> Result<Report, String> {
@@ -317,10 +377,12 @@ impl<E: Finite> Proof<E> {
         let blocks = self.model.partition(E::ALL.iter().map(|e| e.name()))?;
         let mut report = Report {
             name: self.name,
+            source: self.source.clone(),
             states: 1,
             full_pairs: 0,
             pairs: 0,
             blocks: vec![],
+            paths: vec![],
         };
         for model in blocks {
             let proof = model.verify()?;
@@ -339,7 +401,7 @@ impl<E: Finite> Proof<E> {
     }
 }
 
-// An event, its law and any joint
+// Port of tools/graph/flows.mjs. An event, its law and any joint
 // invariant must stay in one block. Unknown keys never disappear in projection.
 impl Block {
     fn partition(&self, events: impl Iterator<Item = &'static str>) -> Result<Vec<Block>, String> {
@@ -456,10 +518,43 @@ mod tests {
             });
             for &e in Event::ALL {
                 let dest = node.edges[e.name()].map(|i| &nodes[i].state);
-                assert_eq!(dest, current.step(e).map(|s| s.0.state()).as_ref());
+                assert_eq!(dest, current.step(e).map(|s| s.state().unwrap()).as_ref());
             }
         }
     }
+    #[test]
+    fn patterns_cover_subsets_of_a_parallel_state() {
+        type A = Gate<1>;
+        type B = Gate<2>;
+        type C = Gate<3>;
+        type D = Gate<4>;
+        let closed = (A::Closed, B::Closed, C::Closed, D::Closed);
+        let opened = closed.step(Enter).unwrap();
+        let report = Proof::new("gates", closed)
+            .law("open", Enter, (A::Closed,), opened)
+            .law("close", Exit, (A::Open, B::Open, C::Open), closed)
+            .forbid("out of sync", (A::Open, D::Closed))
+            .check()
+            .unwrap();
+        assert_eq!(report.states, 2);
+    }
+
+    #[test]
+    fn duplicate_regions_are_named_errors() {
+        type A = Gate<1>;
+        let error = Proof::new("gate", (A::Closed,))
+            .law("open", Enter, (A::Closed, A::Open), A::Open)
+            .law("close", Exit, A::Open, (A::Closed, A::Closed))
+            .forbid("both phases", (A::Open, A::Closed))
+            .check()
+            .err()
+            .unwrap();
+        for label in ["open · when", "close · sets", "both phases"] {
+            assert!(error.contains(label), "{error}");
+        }
+        assert!(error.contains(&key::<A>()), "{error}");
+    }
+
     #[test]
     fn missing_laws_and_unexpected_acceptance_are_red() {
         type A = Gate<1>;

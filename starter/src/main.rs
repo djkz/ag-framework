@@ -1,3 +1,3 @@
 fn main() {
-    c1::pg::serve::<starter::Task>()
+    c1::pg::serve::<starter::Task>("")
 }

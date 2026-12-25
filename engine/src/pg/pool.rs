@@ -168,12 +168,12 @@ mod tests {
         assert!(mode("postgres://localhost/test?sslmode=require&sslmode=disable").is_err());
         assert!(mode("host=localhost hostaddr=192.0.2.10 sslmode=disable").is_err());
         let (c, ca) = settings(
-            "postgresql://localhost/test?sslrootcert=a%20b.pem&options=-csearch_path%3Dsample",
+            "postgresql://localhost/test?sslrootcert=a%20b.pem&options=-csearch_path%3Dapp",
             None,
         )
         .unwrap();
         assert_eq!(c.get_ssl_mode(), SslMode::Require);
-        assert_eq!(c.get_options(), Some("-csearch_path=sample"));
+        assert_eq!(c.get_options(), Some("-csearch_path=app"));
         assert_eq!(ca.as_deref(), Some("a b.pem"));
     }
 }

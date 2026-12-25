@@ -5,7 +5,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 [features]
-mcp = ["dep:rmcp", "dep:schemars"]
+check-mounts=["web-sys/console"]
+mcp=["dep:rmcp"]
 [dependencies]
 c1-derive={path="derive"}
 serde.workspace=true
@@ -14,6 +15,7 @@ uuid.workspace=true
 futures-util="0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio-postgres.workspace=true
+schemars.workspace=true
 tokio={version="1", features=["rt-multi-thread","macros","net","sync","time"]}
 axum="0.8"
 argon2 = "0.5"
@@ -23,7 +25,6 @@ rustls = { version="0.23", default-features=false, features=["std","aws_lc_rs","
 rustls-native-certs = "0.8"
 form_urlencoded = "1"
 rmcp = { version = "3.16", default-features = false, features = ["transport-streamable-http-server"], optional = true }
-schemars = { version = "1", features = ["uuid1"], optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.130"
 leptos = { version="0.8", features=["csr"] }
@@ -31,4 +32,10 @@ wasm-bindgen-futures = "0.4"
 gloo-net = "0.6"
 gloo-storage = "0.3"
 gloo-timers = {version="0.3", features=["futures"]}
-web-sys = {version="0.3", features=["Window","Location","Document","UrlSearchParams","Storage","Element","HtmlElement","AbortSignal"]}
+web-sys = {version="0.3", features=["Window","Location","Document","UrlSearchParams","Storage","Element","HtmlElement","HtmlInputElement","InputEvent","KeyboardEvent","AbortSignal"]}
+
+[dev-dependencies]
+syn = { version = "2", features = ["full","visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+chrono = { version="0.4", default-features=false }

@@ -1,9 +1,9 @@
-//! One listener per host. Hints select readers, never supply data or authority.
+//! One listener per host. A notification only says "look". The notes written
+//! beside each change say which rows an open page has to read again.
 use super::*;
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use futures_util::stream;
-use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, VecDeque};
 use std::{convert::Infallible, future::poll_fn, sync::Arc, time::Duration};
 use tokio::{
     sync::broadcast,
@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_postgres::AsyncMessage;
 
-// None refreshes every subscriber, including after a gap or listener restart.
+/// The workspace or person a change concerns. None: look, whoever you are.
 pub(super) type Feed = broadcast::Sender<Option<Uuid>>;
 pub(super) fn start() -> Feed {
     let (feed, _) = broadcast::channel(128);
@@ -26,6 +26,7 @@ pub(super) fn start() -> Feed {
             sleep(Duration::from_secs(4)).await;
         }
     });
+    tokio::spawn(forget());
     feed
 }
 
@@ -56,98 +57,196 @@ async fn listen(feed: &Feed) -> Result<(), Error> {
     tokio::select! { result = subscribe => result, result = pump => result }
 }
 
-// Stamps are useful only alongside the exact authorized records they describe.
+const KEEP: Duration = Duration::from_secs(600);
+/// Remove notes once every page has long been able to see them. A slow
+/// transaction holds the mark back, so its late notes are kept as well.
+async fn forget() {
+    let mut marks = VecDeque::new();
+    loop {
+        sleep(Duration::from_secs(60)).await;
+        let round = async {
+            let db = connect().await?;
+            let mark: String = db
+                .query_one("SELECT pg_snapshot_xmin(pg_current_snapshot())::text", &[])
+                .await?
+                .get(0);
+            marks.push_back((Instant::now(), mark));
+            let mut old = None;
+            while marks.front().is_some_and(|(at, _)| at.elapsed() >= KEEP) {
+                old = marks.pop_front();
+            }
+            if let Some((_, mark)) = old {
+                db.execute("DELETE FROM c1_log WHERE xid < ($1::text)::xid8", &[&mark])
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(e) = round.await {
+            eprintln!("Old change notes were kept: {e}");
+        }
+    }
+}
+
+/// What one page holds, and exactly which commits that already includes.
 pub(super) struct Watch<M> {
     revision: Uuid,
     pub(super) data: Snapshot<Projection<M>>,
     actor: Uuid,
-    targets: BTreeMap<Uuid, Value>,
+    targets: BTreeSet<Uuid>,
+    /// Workspaces these are connected to. A change there may show here.
+    heard: BTreeSet<Uuid>,
+    seen: String,
+    // Some reads depend on the date.
+    day: String,
+    read_at: Instant,
     deadline: Instant,
 }
 
-pub(super) async fn snapshot<M: Store>(
-    plan: &Plan,
-    headers: &HeaderMap,
-    alias: &str,
-    target: Option<Uuid>,
-    previous: Option<&Watch<M>>,
-) -> Result<Option<Watch<M>>, Error> {
-    let Some(target) = target else {
-        let (Some(query), Some(token)) = (&plan.overview, cookie(headers)) else {
-            return Ok(None);
-        };
-        let db = connect().await?;
-        let now = Instant::now();
-        let mut known = BTreeMap::new();
-        let mut versions = Value::Null;
-        if let Some(watch) = previous
-            && let Projection::Across { workspaces } = &watch.data.model
-        {
-            versions = serde_json::to_value(&watch.targets)?;
-            known.extend(workspaces.iter().map(|w| (w.target, &w.model)));
-        }
-        let rows = db.query(query, &[&token, &alias, &versions]).await?;
-        let Some(first) = rows.first() else {
-            return Ok(None);
-        };
-        let session = first.get("id");
-        let first_actor = first.get("actor");
-        let mut targets = BTreeMap::new();
-        let mut deadline = now + Duration::from_secs(MAX_SILENCE_SECS.into());
-        let mut workspaces = Vec::new();
-        for row in rows {
-            let millis = row.get::<_, i64>("lifetime").max(0) as u64;
-            deadline = deadline.min(now + Duration::from_millis(millis));
-            if !row.get::<_, bool>("admitted") {
-                continue;
-            }
-            let target: Uuid = row.get("target");
-            let version: Value = row.get("version");
-            let model = match row.get("model") {
-                Some(value) => decode::<M>(value, row.get("permissions"))?,
-                None if versions.get(target.to_string()) == Some(&version) => (*known
-                    .get(&target)
-                    .ok_or("Missing workspace for unchanged revision")?)
-                .clone(),
-                None => return Err("Missing authorized projection".into()),
-            };
-            targets.insert(target, version);
-            workspaces.push(Workspace { target, model });
-        }
-        if workspaces.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(Watch {
-            actor: first_actor,
-            targets,
-            deadline,
-            revision: Uuid::new_v4(),
-            data: Snapshot {
-                session,
-                model: Projection::Across { workspaces },
-            },
-        }));
-    };
-    let mut db = connect().await?;
-    let tx = db
+async fn begin(db: &mut tokio_postgres::Client) -> Result<Db<'_>, Error> {
+    Ok(db
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()
+        .await?)
+}
+async fn moment(tx: &Db<'_>) -> Result<(String, String), Error> {
+    let row = tx
+        .query_one(
+            "SELECT pg_current_snapshot()::text, (statement_timestamp() AT TIME ZONE 'UTC')::date::text",
+            &[],
+        )
         .await?;
-    let Some(s) = authorize(&tx, cookie(headers), alias, target, false).await? else {
-        return Ok(None);
-    };
-    let model = read::<M>(plan, &tx, &s).await?;
-    let session = s.id;
-    Ok(Some(Watch {
+    Ok((row.get(0), row.get(1)))
+}
+
+async fn whole<M: Store + Screen>(plan: &Plan, tx: &Db<'_>, s: Session) -> Result<Watch<M>, Error> {
+    let read_at = Instant::now();
+    let (seen, day) = moment(tx).await?;
+    let (model, aside) = read::<M>(plan, tx, &s).await?;
+    Ok(Watch {
         actor: s.scope.actor,
-        targets: BTreeMap::from([(target, Value::Null)]),
+        targets: BTreeSet::from([s.scope.target]),
+        heard: plan.updates.heard(tx, s.scope.target).await?,
+        seen,
+        day,
+        read_at,
         deadline: s.refresh_at,
         revision: Uuid::new_v4(),
         data: Snapshot {
-            session,
+            session: s.id,
             model: Projection::One(model),
+            aside,
+        },
+    })
+}
+
+pub(super) async fn snapshot<M: Store + Screen>(
+    plan: &Plan,
+    headers: &HeaderMap,
+    alias: &str,
+    target: Option<Uuid>,
+) -> Result<Option<Watch<M>>, Error> {
+    let Some(target) = target else {
+        return across(plan, headers, alias, None).await;
+    };
+    let mut db = connect().await?;
+    let tx = begin(&mut db).await?;
+    let Some(s) = authorize(&tx, headers, alias, target, false).await? else {
+        return Ok(None);
+    };
+    whole(plan, &tx, s).await.map(Some)
+}
+
+async fn across<M: Store + Screen>(
+    plan: &Plan,
+    headers: &HeaderMap,
+    alias: &str,
+    previous: Option<&Watch<M>>,
+) -> Result<Option<Watch<M>>, Error> {
+    let (Some(query), Some(requires), Some(token)) =
+        (&plan.overview, &plan.requires, cookie(headers))
+    else {
+        return Ok(None);
+    };
+    let now = Instant::now();
+    let mut db = connect().await?;
+    let tx = begin(&mut db).await?;
+    let (seen, day) = moment(&tx).await?;
+    let rows = tx.query(query, &[&token, &alias]).await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let (session, actor): (Uuid, Uuid) = (first.get("id"), first.get("actor"));
+    let prior = previous.filter(|w| {
+        w.data.session == session
+            && w.actor == actor
+            && w.day == day
+            && !w.seen.is_empty()
+            && w.read_at.elapsed() <= KEEP / 2
+            && w.data.aside.is_empty()
+    });
+    let prior_workspaces = prior.and_then(|w| match &w.data.model {
+        Projection::Across { workspaces } => Some(workspaces.as_slice()),
+        Projection::One(_) => None,
+    });
+    let mut targets = BTreeSet::new();
+    let mut deadline = now + Duration::from_secs(MAX_SILENCE_SECS.into());
+    let mut workspaces = Vec::new();
+    let mut aside = crate::Aside::default();
+    for row in rows {
+        // Even an excluded workspace can supply the next grant deadline.
+        let millis = row.get::<_, i64>("lifetime").max(0) as u64;
+        deadline = deadline.min(now + Duration::from_millis(millis));
+        let whole_atoms: Vec<String> = row.get("whole_atoms");
+        let own_atoms: Vec<String> = row.get("own_atoms");
+        if let Some(target) = row.get::<_, Option<Uuid>>("target")
+            && (whole_atoms.iter().any(|a| a == requires)
+                || own_atoms.iter().any(|a| a == requires))
+        {
+            targets.insert(target);
+            let s = Session::new(
+                session,
+                Scope { actor, target },
+                whole_atoms,
+                own_atoms,
+                deadline,
+            );
+            let reused = if let (Some(prev), Some(list)) = (prior, prior_workspaces)
+                && let Some(old) = list.iter().find(|w| w.target == target)
+                && *old.model.permissions() == s.permissions::<M::Atom>()?
+                && let Some(needs) = plan.updates.since(&tx, &s, &prev.seen).await?
+                && needs.lists.is_empty()
+                && needs.rows.is_empty()
+            {
+                Some(old.model.clone())
+            } else {
+                None
+            };
+            let model = match reused {
+                Some(model) => model,
+                None => {
+                    let (model, left) = read::<M>(plan, &tx, &s).await?;
+                    aside.join(left);
+                    model
+                }
+            };
+            workspaces.push(Workspace { target, model });
+        }
+    }
+    Ok((!workspaces.is_empty()).then(|| Watch {
+        actor,
+        targets,
+        heard: BTreeSet::new(),
+        seen,
+        day,
+        read_at: now,
+        deadline,
+        revision: Uuid::new_v4(),
+        data: Snapshot {
+            session,
+            model: Projection::Across { workspaces },
+            aside,
         },
     }))
 }
@@ -159,22 +258,149 @@ struct Subscription<M> {
     plan: Arc<Plan>,
     changes: broadcast::Receiver<Option<Uuid>>,
     current: Option<Watch<M>>,
+    #[cfg(debug_assertions)]
+    trace: trace::Page,
 }
-impl<M> Subscription<M> {
-    async fn wait(&mut self) -> bool {
-        let Some(watch) = &self.current else {
-            return false;
-        };
-        // Broad wakes, listener gaps and deadlines take a fresh snapshot.
-        while let Ok(Ok(Some(id))) = timeout_at(watch.deadline, self.changes.recv()).await {
-            if Instant::now() >= watch.deadline {
-                return false;
-            }
-            if id == watch.actor || watch.targets.contains_key(&id) {
-                return true;
+type Update<M> = Refresh<Projection<M>>;
+impl<M: Store + Screen> Subscription<M> {
+    /// Return for a change that may concern this page, or when it is time to speak.
+    async fn wait(&mut self) {
+        let Some(watch) = &self.current else { return };
+        while let Ok(Ok(hint)) = timeout_at(watch.deadline, self.changes.recv()).await {
+            if Instant::now() >= watch.deadline
+                || hint.is_none_or(|id| {
+                    id == watch.actor || watch.targets.contains(&id) || watch.heard.contains(&id)
+                })
+            {
+                break;
             }
         }
-        false
+        // The read that follows sees every commit announced so far. A later
+        // announcement of one of them finds nothing new.
+        while !matches!(
+            self.changes.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+        ) {}
+    }
+
+    async fn next(&mut self) -> Result<Update<M>, Error> {
+        loop {
+            self.wait().await;
+            if let (Some(watch), Some(target)) = (&mut self.current, self.target) {
+                let mut db = connect().await?;
+                let tx = begin(&mut db).await?;
+                let Some(s) = authorize(&tx, &self.headers, &self.alias, target, false).await?
+                else {
+                    return Ok(Refresh::Revoked);
+                };
+                let due = Instant::now() >= watch.deadline;
+                let refresh_at = s.refresh_at;
+                let was = watch.data.aside.clone();
+                let found = watch.follow(&self.plan, &tx, &s).await?;
+                #[cfg(debug_assertions)]
+                self.trace
+                    .check(&self.plan, &tx, &s, found.as_ref(), &watch.data.model)
+                    .await?;
+                if let Some((edits, _)) = found {
+                    let aside = (was != watch.data.aside).then(|| watch.data.aside.clone());
+                    if edits.is_empty() && aside.is_none() && !due {
+                        watch.deadline = watch.deadline.min(refresh_at);
+                        continue;
+                    }
+                    let base = std::mem::replace(&mut watch.revision, Uuid::new_v4());
+                    watch.deadline = refresh_at;
+                    return Ok(Refresh::Delta {
+                        base,
+                        revision: watch.revision,
+                        edits,
+                        aside,
+                    });
+                }
+                let fresh = whole(&self.plan, &tx, s).await?;
+                return Ok(self.replace(fresh));
+            }
+            let fresh = match self.target {
+                Some(target) => {
+                    snapshot(&self.plan, &self.headers, &self.alias, Some(target)).await?
+                }
+                None => {
+                    across(
+                        &self.plan,
+                        &self.headers,
+                        &self.alias,
+                        self.current.as_ref(),
+                    )
+                    .await?
+                }
+            };
+            let Some(fresh) = fresh else {
+                return Ok(Refresh::Revoked);
+            };
+            #[cfg(debug_assertions)]
+            self.trace.read("book", "");
+            return Ok(self.replace(fresh));
+        }
+    }
+
+    fn replace(&mut self, fresh: Watch<M>) -> Update<M> {
+        let revision = fresh.revision;
+        let update = self
+            .current
+            .as_ref()
+            .and_then(|old| {
+                delta::between(&old.data, &fresh.data).map(|edits| Refresh::Delta {
+                    base: old.revision,
+                    revision,
+                    edits,
+                    aside: (old.data.aside != fresh.data.aside).then(|| fresh.data.aside.clone()),
+                })
+            })
+            .unwrap_or_else(|| Refresh::Snapshot {
+                revision,
+                data: fresh.data.clone(),
+            });
+        self.current = Some(fresh);
+        update
+    }
+}
+
+/// The edits, and what was read to find them.
+pub(super) type Found = (Vec<RowEdit>, updates::Needs);
+impl<M: Store + Screen> Watch<M> {
+    /// Bring the held book up to this transaction. None: it has to be read whole.
+    async fn follow(
+        &mut self,
+        plan: &Plan,
+        tx: &Db<'_>,
+        s: &Session,
+    ) -> Result<Option<Found>, Error> {
+        let Projection::One(model) = &self.data.model else {
+            return Ok(None);
+        };
+        let (seen, day) = moment(tx).await?;
+        if s.id != self.data.session
+            || s.scope.actor != self.actor
+            || *model.permissions() != s.permissions::<M::Atom>()?
+            || day != self.day
+            // Older notes may be gone.
+            || self.read_at.elapsed() > KEEP / 2
+        {
+            return Ok(None);
+        }
+        let Some(needs) = plan.updates.since(tx, s, &self.seen).await? else {
+            return Ok(None);
+        };
+        let read_at = Instant::now();
+        let mut aside = self.data.aside.clone();
+        let found = plan.updates.apply(tx, s, model, &needs, &mut aside).await?;
+        let Some((model, edits)) = found else {
+            return Ok(None);
+        };
+        self.data.model = Projection::One(model);
+        self.data.aside = aside;
+        self.heard = plan.updates.heard(tx, s.scope.target).await?;
+        (self.seen, self.read_at) = (seen, read_at);
+        Ok(Some((edits, needs)))
     }
 }
 
@@ -186,50 +412,30 @@ pub(super) fn updates<M: Store + Screen>(
     headers: HeaderMap,
 ) -> Response {
     // Subscribe before reading. Hold no transaction or database connection between updates.
-    let sub = Subscription {
+    let sub = Subscription::<M> {
         plan,
         alias,
         headers,
         target,
         changes: feed.subscribe(),
         current: None,
+        #[cfg(debug_assertions)]
+        trace: trace::Page::open(),
     };
     let events = stream::unfold(Some(sub), |state| async move {
         let mut sub = state?;
-        let reuse = sub.wait().await;
-        // The statement sees all commits before its snapshot, even if one hint
-        // covers a transaction that touched multiple workspaces.
-        sub.changes = sub.changes.resubscribe();
-        let previous = sub.current.as_ref().filter(|_| reuse);
-        let fresh = snapshot::<M>(&sub.plan, &sub.headers, &sub.alias, sub.target, previous).await;
-        let (update, next) = match fresh {
-            Ok(Some(watch)) => {
-                let revision = watch.revision;
-                let update = sub
-                    .current
-                    .as_ref()
-                    .and_then(|old| {
-                        delta::between(&old.data, &watch.data).map(|edits| Refresh::Delta {
-                            base: old.revision,
-                            revision,
-                            edits,
-                        })
-                    })
-                    .unwrap_or_else(|| Refresh::Snapshot {
-                        revision,
-                        data: watch.data.clone(),
-                    });
-                sub.current = Some(watch);
-                (update, Some(sub))
-            }
-            Ok(None) => (Refresh::Revoked, None),
+        let update = match sub.next().await {
+            Ok(update) => update,
             Err(error) => {
                 eprintln!("Refresh failed: {error}");
                 return None;
             }
         };
-        let event = Event::default().json_data(update).ok()?;
-        Some((Ok::<_, Infallible>(event), next))
+        let event = Event::default().json_data(&update).ok()?;
+        Some((
+            Ok::<_, Infallible>(event),
+            (!matches!(update, Refresh::Revoked)).then_some(sub),
+        ))
     });
     (
         [("x-accel-buffering", "no")],

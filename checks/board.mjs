@@ -144,6 +144,8 @@ await run(
 					project,
 					() => claim(nova),
 					() => claim(pico),
+					(schema) =>
+						`SELECT pg_backend_pid() FROM ${schema}.cards WHERE target_id='${project}' AND id='${id}' FOR UPDATE`,
 				);
 				assert.equal(first.status, "committed");
 				assert.equal(second.status, "rejected");
@@ -240,7 +242,7 @@ await run(
 				).toContainText(title);
 				assert.equal(
 					sql(
-						"select stage||':'||owner||':'||version from cards where title='Check offline labels'",
+						"select stage||':'||owner||':'||version from read_cards where title='Check offline labels'",
 					),
 					"done:Pico:8",
 				);

@@ -31,10 +31,10 @@ for i in {1..80}; do
   if pg_isready -q -t 1 -d "$url"; then break; fi
   sleep .25
 done
-psql "$url" -Xq -v ON_ERROR_STOP=1 --single-transaction -c 'CREATE SCHEMA demo; SET LOCAL search_path=demo; SET LOCAL client_min_messages=warning' \
-  -f engine/schema.sql -f examples/drill/schema.sql -f engine/watch.sql
 options="options=-csearch_path%3Ddemo&application_name=kit_tls"
 export C1_DATABASE="$url&$options"
+target/debug/drill --migrate >/dev/null
+psql "$C1_DATABASE" -Xq -v ON_ERROR_STOP=1 --single-transaction -f examples/drill/demo.sql
 target/debug/drill --oracle-db >/dev/null
 for invalid in "${C1_DATABASE/localhost/127.0.0.1}" "$base?sslmode=require&$options"; do
   if C1_DATABASE="$invalid" target/debug/drill --oracle-db >"$tmp/log" 2>&1; then

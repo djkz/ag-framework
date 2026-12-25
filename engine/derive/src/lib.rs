@@ -4,7 +4,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields, Type, parse_macro_input};
 
 /// Opt in to a typed, ordered row index by the existing id field.
-#[proc_macro_derive(Keyed, attributes(calculation))]
+#[proc_macro_derive(Keyed, attributes(calculation, may_be_absent, steps))]
 pub fn keyed(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
     let name = input.ident;
@@ -15,6 +15,35 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
             .find(|f| f.ident.as_ref().is_some_and(|i| i == "id"))
     {
         let ty = &id.ty;
+        let columns = data.fields.iter().map(|f| {
+            let name = &f.ident;
+            let ty = &f.ty;
+            quote!((stringify!(#name),::c1::pg::Brand::of::<#ty>(),::c1::pg::cannot_read::<#ty>))
+        });
+        // An installation may leave this column out of its read view.
+        let defaulted = data
+            .fields
+            .iter()
+            .filter(|f| f.attrs.iter().any(|a| a.path().is_ident("may_be_absent")))
+            .map(|f| &f.ident);
+        let mine = data
+            .fields
+            .iter()
+            .any(|f| f.ident.as_ref().is_some_and(|i| i == "mine"))
+            .then(|| {
+                quote!(
+                    fn mine(&self) -> bool {
+                        self.mine
+                    }
+                )
+            });
+        let step = match input.attrs.iter().find(|a| a.path().is_ident("steps")) {
+            Some(a) => match a.parse_args::<syn::Type>() {
+                Ok(step) => quote!(#step),
+                Err(e) => return e.into_compile_error().into(),
+            },
+            None => quote!(()),
+        };
         let mut methods = vec![];
         let mut rules = vec![];
         for attribute in input
@@ -54,7 +83,13 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
             impl ::c1::Keyed for #name {
                 const CALCULATIONS: &'static [::c1::Calculation] = &[#(#rules),*];
                 type Key = #ty;
+                type Step = #step;
+                #[cfg(not(target_arch="wasm32"))]
+                fn fields() -> Vec<::c1::pg::RowField> { vec![#(#columns),*] }
+                #[cfg(not(target_arch="wasm32"))]
+                fn may_be_absent() -> &'static [&'static str] { &[#(stringify!(#defaulted)),*] }
                 fn key(&self) -> Self::Key { self.id }
+                #mine
             }
             impl #name { #(#methods)* }
         }
@@ -65,9 +100,18 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Actions, attributes(tool))]
+mod actions;
+#[proc_macro_derive(Actions, attributes(actions, edit, form, tool))]
 pub fn actions(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
+    let dispatch = if input.attrs.iter().any(|a| a.path().is_ident("actions")) {
+        match actions::expand(input.clone()) {
+            Ok(tokens) => tokens,
+            Err(e) => return e.into_compile_error().into(),
+        }
+    } else {
+        TokenStream::new()
+    };
     let name = input.ident;
     let Data::Enum(data) = input.data else {
         return syn::Error::new_spanned(name, "Actions requires a command enum")
@@ -96,10 +140,7 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
             Fields::Unit => continue,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => fields.unnamed[0].ty.clone(),
             _ => {
-                return syn::Error::new_spanned(
-                    v.ident,
-                    "Use a unit variant or one payload like Claim(Ticket). Group multiple inputs in a struct",
-                )
+                return syn::Error::new_spanned(v.ident, "Use one typed key for a bound action")
                     .into_compile_error()
                     .into();
             }
@@ -125,39 +166,44 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
             }
         }
     });
-    quote! {
+    let mut expanded: TokenStream = quote! {
         impl ::c1::Actions for #name {
             #exposed
             const NAMES: &'static [&'static str]=&[#(stringify!(#names)),*];
         }
         #(#bindings)*
     }
-    .into()
+    .into();
+    expanded.extend(dispatch);
+    expanded
 }
 
-/// Bind only fields declared as `Rows<T>`. Scalar edits always replace the snapshot.
-#[proc_macro_derive(Replicated, attributes(target_count))]
+/// Bind only fields declared as Rows<T>. Scalar edits always replace the snapshot.
+#[proc_macro_derive(
+    Replicated,
+    attributes(reads, list, preview, requires, detail, target_count)
+)]
 pub fn replicated(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
-    let name = input.ident;
-    let Data::Struct(data) = input.data else {
+    let name = &input.ident;
+    let Data::Struct(data) = &input.data else {
         return syn::Error::new_spanned(name, "Expected a record struct")
             .into_compile_error()
             .into();
     };
+    let mut scalars = vec![];
     let mut fields = vec![];
     let mut types = vec![];
     for field in &data.fields {
         let Some(id) = &field.ident else { continue };
-        let Type::Path(path) = &field.ty else {
+        let last = match &field.ty {
+            Type::Path(t) => t.path.segments.last(),
+            _ => None,
+        };
+        let Some(last) = last.filter(|x| x.ident == "Rows") else {
+            scalars.push(id);
             continue;
         };
-        let Some(last) = path.path.segments.last() else {
-            continue;
-        };
-        if last.ident != "Rows" {
-            continue;
-        }
         if let syn::PathArguments::AngleBracketed(args) = &last.arguments
             && let Some(syn::GenericArgument::Type(row)) = args.args.first()
         {
@@ -194,9 +240,23 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
             }
         });
     }
-
-    quote! {
+    let mut expanded = match store::reads(&input, &fields) {
+        Ok(plan) => plan,
+        Err(e) => return e.into_compile_error().into(),
+    };
+    let replica: TokenStream = quote! {
+        #(impl ::c1::HasRows<#types> for #name {
+            const RELATION: &'static str = stringify!(#fields);
+            fn locate(&self, key: <#types as ::c1::Keyed>::Key) -> Option<(usize, &#types)> {
+                self.#fields.locate(key)
+            }
+            fn put(&mut self, row: #types) -> Option<()> { self.#fields.put(row) }
+        })*
         impl ::c1::Replicated for #name {
+            #[cfg(not(target_arch="wasm32"))]
+            fn row_types() -> Vec<::c1::pg::RowTypes> {
+                vec![#(::c1::pg::RowTypes::of::<#types>(stringify!(#fields))),*]
+            }
             const CALCULATIONS: &'static [(&'static str,&'static [::c1::Calculation])] =
                 &[#((stringify!(#fields), <#types as ::c1::Keyed>::CALCULATIONS)),*];
             const COUNTS: &'static [::c1::TargetCount] = &[#(#counts),*];
@@ -204,6 +264,34 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
             fn check_counts(&self) -> Result<(), &'static str> {
                 #(#checks)*
                 Ok(())
+            }
+            #[cfg(not(target_arch="wasm32"))]
+            fn replace_rows(&mut self, relation:&str, rows: ::serde_json::Value) -> Result<(),String> {
+                match relation {
+                    #(stringify!(#fields) => self.#fields = ::serde_json::from_value(rows).map_err(|e|e.to_string())?,)*
+                    _ => return Err("Unknown refresh relation".into()),
+                }
+                Ok(())
+            }
+            #[cfg(not(target_arch="wasm32"))]
+            fn typed(relation:&str, row: ::serde_json::Value) -> Result<::serde_json::Value,String> {
+                match relation {
+                    #(stringify!(#fields) => ::serde_json::from_value::<#types>(row).and_then(::serde_json::to_value).map_err(|e|e.to_string()),)*
+                    _ => Err("Unknown refresh relation".into()),
+                }
+            }
+            #[cfg(not(target_arch="wasm32"))]
+            fn changes(&self, next:&Self, target:Option<::uuid::Uuid>, edits:&mut Vec<::c1::RowEdit>)->Option<()> {
+                #(if self.#scalars!=next.#scalars{return None})*
+                #(self.#fields.diff(&next.#fields,target,stringify!(#fields),edits)?;)*
+                Some(())
+            }
+            #[cfg(not(target_arch="wasm32"))]
+            fn position(&self, relation:&str, key: ::uuid::Uuid)->Option<usize> {
+                match relation {
+                    #(stringify!(#fields) => self.#fields.position(key),)*
+                    _ => None,
+                }
             }
             fn apply_rows(&mut self,edit: ::c1::RowEdit)->Option<()> {
                 match edit.relation.as_str(){
@@ -213,7 +301,43 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
             }
         }
     }
-    .into()
+    .into();
+    expanded.extend(replica);
+    expanded
+}
+
+mod edits;
+mod form;
+mod store;
+/// Give each marked column its own edit, conflict check and undo.
+#[proc_macro_derive(Edits, attributes(edits, edit))]
+pub fn edits(tokens: TokenStream) -> TokenStream {
+    edits::expand(parse_macro_input!(tokens as DeriveInput))
+        .unwrap_or_else(|e| e.into_compile_error().into())
+}
+#[proc_macro_derive(Editors)]
+pub fn editors(tokens: TokenStream) -> TokenStream {
+    form::editors(parse_macro_input!(tokens as DeriveInput))
+        .unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+#[proc_macro_derive(FormFields, attributes(field))]
+pub fn form_fields(tokens: TokenStream) -> TokenStream {
+    form::expand(parse_macro_input!(tokens as DeriveInput))
+        .unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+/// Match every checked field of a simple insert to its row at the returned key.
+#[proc_macro_derive(Inserted, attributes(inserted))]
+pub fn inserted(tokens: TokenStream) -> TokenStream {
+    store::inserted(parse_macro_input!(tokens as DeriveInput))
+        .unwrap_or_else(|e| e.into_compile_error().into())
+}
+
+#[proc_macro_derive(Versioned, attributes(versioned))]
+pub fn versioned(tokens: TokenStream) -> TokenStream {
+    store::versioned(parse_macro_input!(tokens as DeriveInput))
+        .unwrap_or_else(|e| e.into_compile_error().into())
 }
 
 use syn::{
@@ -296,7 +420,7 @@ impl Parse for Count {
         })
     }
 }
-
+/// Enumerate the actual unit variants. No separate list for the verifier.
 #[proc_macro_derive(Finite)]
 pub fn finite(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);

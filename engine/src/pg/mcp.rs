@@ -76,7 +76,7 @@ impl<C: Wire> Tool<C> {
                 Ok((
                     target,
                     Intent {
-                        id: request,
+                        id: RequestId(request),
                         command: make(input),
                     },
                 ))
@@ -91,7 +91,7 @@ impl<C: Wire> Tool<C> {
                 Ok((
                     target,
                     Intent {
-                        id: request,
+                        id: RequestId(request),
                         command: command.clone(),
                     },
                 ))
@@ -155,7 +155,7 @@ where
                 Value::Object(call.arguments.unwrap_or_default()),
             )
             .map_err(|e| e.to_string())?;
-        let mut report = crate::oracle::explain(model, intent.command, true)?;
+        let mut report = crate::oracle::explain(model, intent.command, true);
         report["tool"] = json!({"name":call.name,"target":target,"request":intent.id});
         Ok(report)
     }
@@ -300,7 +300,7 @@ where
         let value = match request.name.as_ref() {
             "workspaces" => {
                 let _: Empty = serde_json::from_value(args).map_err(invalid)?;
-                let menu = account::workspaces::<M>(token, &who.alias)
+                let menu = account::workspaces_token::<M>(token, &who.alias)
                     .await
                     .map_err(failed)?
                     .ok_or_else(denied)?;
@@ -315,11 +315,11 @@ where
                 let Read { target } = serde_json::from_value(args).map_err(invalid)?;
                 let mut db = connect().await.map_err(failed)?;
                 let tx = db.transaction().await.map_err(|e| failed(e.into()))?;
-                let session = authorize(&tx, token, &who.alias, target, false)
+                let session = authorize_token(&tx, token, &who.alias, target, false)
                     .await
                     .map_err(failed)?
                     .ok_or_else(denied)?;
-                json!(read::<M>(plan, &tx, &session).await.map_err(failed)?)
+                json!(read::<M>(plan, &tx, &session).await.map_err(failed)?.0)
             }
             name => {
                 let (target, intent) = self.0.decode(name, args)?;
@@ -329,7 +329,7 @@ where
                     session: who.session,
                     intent,
                 };
-                let outcome = commit::<M>(plan, token, &who.alias, target, body, true)
+                let outcome = commit_token::<M>(plan, token, &who.alias, target, body, true)
                     .await
                     .map_err(failed)?;
                 let accepted = matches!(outcome, Outcome::Committed { .. });

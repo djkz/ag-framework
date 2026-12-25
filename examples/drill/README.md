@@ -17,11 +17,11 @@ Follow the [toolchain and database setup](../../docs/START.md#run-locally). Run 
 
 Open [Tool desk](http://localhost:5203/) in separate tabs. Log in as `Alice` with password `Alice` in one tab and `Bob` with password `Bob` in another. Choose Downtown in both. Both can review the last drill. Confirm one, then try the other. The winner alone can cancel their own booking. Sign in as `Staff` with password `Staff`. Open **Customers** from the workspace picker to see current reservations and history across all permitted locations. Each booking keeps its own location’s permissions. Review and release the winning reservation there or from the desk queue. The other tab updates automatically after release. North has its own inventory. Use `./kit reminders drill` to run one local inbox delivery pass.
 
-The typed reads require the current [projection views](schema.sql). To keep an older installation intact, use a fresh schema for this version. Run `KIT_SCHEMA=kit_delta ./kit init drill` once, then `KIT_SCHEMA=kit_delta PORT=5206 ./kit run drill`. When upgrading a typed demo to scoped refreshes or changing tables or foreign keys, run `KIT_SCHEMA=kit_delta ./kit watch drill` to refresh [change notifications](../../engine/watch.sql).
+The typed reads require the current [migrations](migrations/0001_drill.sql) and [projection views](views.sql). To keep an older installation intact, use a fresh schema for this version. Run `KIT_SCHEMA=kit_delta ./kit init drill` once, then `KIT_SCHEMA=kit_delta PORT=5206 ./kit run drill`. When upgrading a typed demo to scoped refreshes or changing tables or foreign keys, run `KIT_SCHEMA=kit_delta ./kit watch drill` to refresh [change notifications](../../engine/watch.sql).
 
 ## Change a reservation rule
 
-To hold back one unit, start in [`Stock::available_unit`](src/model.rs). Keep `available()` as the actual stock count. The [row](src/view.rs) already binds `Reserve(InventoryId)` through `form_for(s.id)`. The same rule drives its button and the server decision. Try `./kit change drill` on the unchanged checkout to exercise that edit in a copy.
+To hold back one unit, start in [`Stock::available_unit`](src/model.rs). Keep `available()` as the actual stock count. The [row](src/screen.rs) already binds `Reserve(InventoryId)` through `form_for(s.id)`. The same rule drives its button and the server decision. Try `./kit change drill` on the unchanged checkout to exercise that edit in a copy.
 
 ## Inspect a change
 

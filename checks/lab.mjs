@@ -87,34 +87,38 @@ export async function run(app, checks, workspace) {
 			],
 			{ encoding: "utf8" },
 		).trim();
-	const reset = () =>
-		sql(
-			"drop schema if exists " +
-				schema +
-				" cascade;create schema " +
-				schema +
-				";set search_path to " +
-				schema +
-				";" +
-				readFileSync("engine/schema.sql", "utf8") +
-				readFileSync(source + "/schema.sql", "utf8") +
-				readFileSync("engine/watch.sql", "utf8"),
-		);
-	// Hold the shared row until the two independent command connections queue, in a known order.
-	async function together(target, first, second) {
+	const env = {
+		...process.env,
+		C1_DATABASE: db + "?options=-csearch_path%3D" + schema,
+		PORT: "0",
+		C1_DEMO: "1",
+	};
+	const reset = () => {
+		sql("drop schema if exists " + schema + " cascade");
+		execFileSync("target/debug/" + app, ["--migrate"], {
+			env,
+			stdio: "pipe",
+		});
+		if (existsSync(source + "/demo.sql")) {
+			sql(readFileSync(source + "/demo.sql", "utf8"));
+		}
+	};
+	// Hold the contested lock until the two independent command connections queue, in a known order.
+	async function together(target, first, second, barrier, beforeRelease) {
 		assert.match(target, /^[0-9a-f-]{36}$/);
 		const gate = spawn("psql", args, { stdio: ["pipe", "pipe", "inherit"] });
 		const closed = once(gate, "close");
 		try {
-			gate.stdin.write(
-				"BEGIN; SELECT pg_backend_pid() FROM " +
+			const hold =
+				barrier?.(schema) ??
+				"SELECT CASE WHEN count(*) > 0 THEN pg_backend_pid() END FROM (SELECT 1 FROM " +
 					schema +
-					".targets WHERE id='" +
+					".access WHERE target='" +
 					target +
-					"' FOR UPDATE;\n",
-			);
+					"' FOR NO KEY UPDATE) held";
+			gate.stdin.write("BEGIN; " + hold + ";\n");
 			const pid = Number(
-				(await once(gate.stdout, "data"))[0].toString().trim(),
+				(await once(gate.stdout, "data"))[0].toString().trim().split("|").at(-1),
 			);
 			assert(Number.isInteger(pid) && pid > 0);
 			const blocked = () =>
@@ -129,6 +133,7 @@ export async function run(app, checks, workspace) {
 			await expect.poll(blocked).toBe(1);
 			const b = second();
 			await expect.poll(blocked).toBe(2);
+			if (beforeRelease) await beforeRelease();
 			gate.stdin.end("COMMIT;\n");
 			assert.equal((await closed)[0], 0);
 			return await Promise.all([a, b]);
@@ -137,12 +142,6 @@ export async function run(app, checks, workspace) {
 		}
 	}
 	reset();
-	const env = {
-		...process.env,
-		C1_DATABASE: db + "?options=-csearch_path%3D" + schema,
-		PORT: "0",
-		C1_DEMO: "1",
-	};
 	const catalog = () =>
 		spawnSync("target/debug/" + app, ["--oracle-db"], { env, encoding: "utf8" });
 	const server = spawn("target/debug/" + app, [], {

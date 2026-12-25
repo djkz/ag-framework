@@ -7,25 +7,43 @@ use std::collections::BTreeSet;
 pub enum Relation<A> {
     Detail(&'static str),
     List(&'static str),
-    Owned(&'static str, A),
+    /// The first page is read-only even if the complete model accepts commands.
+    Preview(&'static str, usize),
+    Granted(&'static str, A),
 }
 
 #[derive(Serialize)]
 pub(super) struct Plan {
-    calculations: Vec<ScalarSql>,
+    #[serde(skip)]
+    pub(super) updates: updates::Updates,
     pub(super) counts: &'static [TargetCount],
-    resource: &'static str,
-    views: Vec<String>,
     sources: std::collections::BTreeMap<&'static str, String>,
+    calculations: Vec<ScalarSql>,
+    resource: &'static str,
+    atoms: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    atom_grants: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    schema: &'static [Binding],
+    pub(super) identities: identity::Identities,
+    triggers: &'static [Trigger],
+    views: Vec<String>,
     workspace: &'static str,
     collection: Vec<&'static str>,
     actions: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) command_schema: Option<serde_json::Value>,
+    pub(super) contracts: Vec<Contract>,
     pub(super) relations: serde_json::Value,
-    pub(super) projection: String,
+    pub(super) frame: String,
+    pub(super) details: Vec<String>,
+    pub(super) lists: Vec<(&'static str, String)>,
+    /// The list, its size probe, and the read of its first page.
+    pub(super) preview: Option<(&'static str, String, String)>,
     pub(super) overview: Option<String>,
     pub(super) requires: Option<String>,
 }
-fn identifier(key: &str) -> Result<&str, Error> {
+pub(super) fn identifier(key: &str) -> Result<&str, Error> {
     if key.is_empty()
         || key.len() > 58
         || !key
@@ -35,6 +53,50 @@ fn identifier(key: &str) -> Result<&str, Error> {
         return Err(format!("Invalid projection identifier {key:?}").into());
     }
     Ok(key)
+}
+pub(super) fn atom(atom: &impl Serialize) -> Result<String, Error> {
+    let atom = serde_json::to_value(atom)?;
+    Ok(identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?.to_owned())
+}
+/// The view says whose row it is, so a person can be held to their own.
+pub(super) fn owned<M: Store>(relation: &str) -> bool {
+    returns::<M>(relation, "owner_id")
+}
+/// A row with `only_for` is shown to that person alone, whatever others may
+/// read. Without it the row is shared as usual.
+pub(super) fn addressed<M: Store>(relation: &str) -> bool {
+    returns::<M>(relation, "only_for")
+}
+/// Walk same-workspace FK parents to see whether `relation` lives under a table
+/// that carries `owner_id`. If so, its read view must expose `owner_id` so
+/// actors restricted to `"own"` never receive other people's rows.
+fn owned_ancestor(schema: &[Binding], relation: &str) -> Option<&'static str> {
+    let base = |name: &str| schema.iter().find(|t| !t.view && t.name == name);
+    let mut stack = vec![relation];
+    let mut visited = BTreeSet::new();
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let Some(table) = base(name) else { continue };
+        if table.fields.iter().any(|f| f.name == "owner_id") {
+            return Some(table.name);
+        }
+        for field in table.fields {
+            if let Some(parent) = field.parent {
+                stack.push(parent);
+            }
+        }
+    }
+    None
+}
+
+fn returns<M: Store>(relation: &str, column: &str) -> bool {
+    M::SCHEMA.iter().any(|t| {
+        t.view
+            && t.name.strip_prefix("read_") == Some(relation)
+            && t.fields.iter().any(|f| f.name == column)
+    })
 }
 // Portable formulas take a single already-authorized JSON row. The host only
 // executes the count on ordinary reads. Oracle can check the scalar SQL offline.
@@ -92,53 +154,85 @@ impl TargetCount {
 
 impl Plan {
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
+        let mut preview = None;
+        let mut sources = std::collections::BTreeMap::new();
+        let mut guard_reads = std::collections::BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut missing: BTreeSet<_> = M::ROWS.iter().copied().collect();
-        let mut parts = Vec::new();
-        let mut sources = std::collections::BTreeMap::new();
-        let mut outputs = BTreeSet::new();
-        for c in M::COUNTS {
-            if !outputs.insert((c.into, c.field))
-                || !M::READ
-                    .iter()
-                    .any(|r| matches!(r,Relation::List(n) if *n==c.into))
-                || !M::READ.iter().any(|r| match r {
-                    Relation::Owned(n, atom) => {
-                        *n == c.source && M::COLLECTION.is_none_or(|set| set.requires == *atom)
-                    }
-                    Relation::List(n) => *n == c.source,
-                    _ => false,
-                })
-            {
+        let mut details = Vec::new();
+        let mut lists = Vec::new();
+        let mut updates = updates::Updates::default();
+        let sees = atom(&M::SEES)?;
+        let rows = M::row_types();
+        let grant = "(SELECT $1::uuid AS target,$2::uuid AS actor,$3::text[] AS whole_atoms,$4::text[] AS own_atoms) g";
+        for row in &rows {
+            // The read adds whose row it is, and a row type must ask for it.
+            let owned = owned::<M>(row.relation());
+            if !owned && let Some(ancestor) = owned_ancestor(M::SCHEMA, row.relation()) {
                 return Err(format!(
-                    "Invalid count {}.{}: check mounts, duplicates and collection coverage",
-                    c.into, c.field
+                    "read_{0} is under {ancestor} (which has owner_id), so read_{0} must expose owner_id and its Rust row must declare `mine: bool`",
+                    row.relation()
+                )
+                .into());
+            }
+            let mut extra: Vec<&'static str> = M::COUNTS
+                .iter()
+                .filter(|c| c.into == row.relation())
+                .map(|c| c.field)
+                .collect();
+            if owned {
+                extra.push("mine");
+            }
+            row.covered(M::SCHEMA, &extra)?;
+            if owned != row.has("mine") {
+                return Err(format!(
+                    "read_{0}: a view with owner_id and a row type with `mine` go together",
+                    row.relation()
                 )
                 .into());
             }
         }
         for relation in M::READ {
-            let (name, scope, extra) = match relation {
-                Relation::Detail(name) | Relation::List(name) => {
-                    (*name, "r.owner_id IS NULL".to_string(), "")
+            // Conditions name the row {r}, so one rule scopes a row and its neighbours.
+            let (name, requires) = match relation {
+                Relation::Detail(name) | Relation::List(name) | Relation::Preview(name, _) => {
+                    (*name, None)
                 }
-                Relation::Owned(name, atom) => {
-                    let atom = serde_json::to_value(atom)?;
-                    let key = identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?;
-                    let scope = format!(
-                        "r.owner_id IS NOT NULL AND (r.owner_id=g.actor OR (g.permissions -> '{key}')='true'::jsonb)"
-                    );
-                    (
-                        *name,
-                        scope,
-                        " || jsonb_build_object('mine',r.owner_id=g.actor)",
-                    )
+                Relation::Granted(name, needs) => (*name, Some(atom(needs)?)),
+            };
+            let owned = owned::<M>(name);
+            let reaches = |key: &str| {
+                let whole = format!("'{key}'=ANY(g.whole_atoms)");
+                if owned {
+                    format!("({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor))")
+                } else {
+                    format!("({whole} OR '{key}'=ANY(g.own_atoms))")
                 }
+            };
+            let mut scope = vec![];
+            scope.extend(requires.as_deref().map(reaches));
+            if owned {
+                scope.push(reaches(&sees));
+            }
+            if addressed::<M>(name) {
+                scope.push("({r}.only_for IS NULL OR {r}.only_for=g.actor)".into());
+            }
+            if scope.is_empty() {
+                scope.push("true".into());
+            }
+            let scope = scope.join(" AND ");
+            let extra = if owned {
+                ",(r.owner_id=g.actor) AS mine"
+            } else {
+                ""
             };
             identifier(name)?;
             let view = format!("read_{name}");
             if !seen.insert(view.clone())
-                || matches!(name, "title" | "access" | "actor" | "workspaces")
+                || matches!(
+                    name,
+                    "title" | "access" | "actor" | "actor_id" | "workspaces"
+                )
             {
                 return Err(format!("Reserved or duplicate read {name}").into());
             }
@@ -147,6 +241,11 @@ impl Plan {
             if !matches!(relation, Relation::Detail(_)) {
                 missing.remove(name);
             }
+            let count_fields: Vec<&'static str> = M::COUNTS
+                .iter()
+                .filter(|c| c.into == name)
+                .map(|c| c.field)
+                .collect();
             let counts = M::COUNTS
                 .iter()
                 .filter(|c| c.into == name)
@@ -159,12 +258,70 @@ impl Plan {
                 sources.insert(name, sql.clone());
                 format!("({sql})")
             };
-            let source = format!("FROM {from} r WHERE r.target_id=g.target AND {scope}");
-            let data = format!("(to_jsonb(r) - 'target_id' - 'owner_id' - 'sort_key'){extra}");
-            parts.push(match relation {
-                Relation::Detail(_) => format!("(SELECT {data} {source})"),
-                _ => format!("jsonb_build_object('{name}',(SELECT coalesce(jsonb_agg({data} ORDER BY r.sort_key,r.id),'[]') {source}))"),
-            });
+            let scoped = |r: &str| {
+                format!(
+                    "{from} {r} WHERE {r}.target_id=g.target AND {}",
+                    scope.replace("{r}", r)
+                )
+            };
+            let neighbour = scoped("b");
+            let scoped = scoped("r");
+            let cols = match rows.iter().find(|row| row.relation() == name) {
+                Some(row) => row.columns(M::SCHEMA, &count_fields),
+                None => "r.*".into(),
+            };
+            let select = format!("{cols}{extra}");
+            if M::ROWS.contains(&name) {
+                guard_reads.insert(
+                    name,
+                    format!("SELECT {select} FROM {grant}, {scoped} AND r.id=$5::uuid"),
+                );
+            }
+            if let Relation::Preview(_, size) = relation {
+                if preview.is_some()
+                    || M::COLLECTION.is_some()
+                    || !(1..=100).contains(size)
+                    || !M::ROWS.contains(&name)
+                {
+                    return Err("Expected one read-only preview of 1–100 rows".into());
+                }
+                // Avoid duplicating small books. Share the exact scope, fields and order
+                // with the resident read. The probe stops after ten pages.
+                let check_sql = format!(
+                    "SELECT EXISTS (SELECT 1 FROM {grant}, {scoped} OFFSET {})",
+                    size * 10
+                );
+                let rows_sql = format!(
+                    "SELECT {select} FROM {grant}, {scoped} ORDER BY r.sort_key,r.id LIMIT {size}"
+                );
+                preview = Some((name, check_sql, rows_sql));
+            }
+            match relation {
+                Relation::Detail(_) => {
+                    details.push(format!("SELECT {select} FROM {grant}, {scoped}"));
+                }
+                _ => {
+                    let whole =
+                        format!("SELECT {select} FROM {grant}, {scoped} ORDER BY r.sort_key,r.id");
+                    if M::ROWS.contains(&name) {
+                        // The key just before a row places it without reading the list.
+                        let some = format!(
+                            "SELECT r.id, (SELECT b.id FROM {neighbour} AND (b.sort_key,b.id)<(r.sort_key,r.id)
+                              ORDER BY b.sort_key DESC,b.id DESC LIMIT 1), {select}
+                            FROM {grant}, {scoped} AND r.id=ANY($5::uuid[]) ORDER BY r.sort_key,r.id"
+                        );
+                        updates.reads.insert(
+                            name,
+                            updates::Reads {
+                                whole: whole.clone(),
+                                some,
+                                requires,
+                            },
+                        );
+                    }
+                    lists.push((name, whole));
+                }
+            }
         }
         if !missing.is_empty() {
             return Err(format!(
@@ -174,22 +331,9 @@ impl Plan {
             )
             .into());
         }
-        parts.push(
-            "jsonb_build_object('title',t.title,'actor',u.name,'access',g.permissions)".into(),
-        );
-        let body = format!(
-            "SELECT {} FROM targets t JOIN actors u ON u.id=g.actor WHERE t.id=g.target",
-            parts.join("\n || ")
-        );
-        let projection = format!(
-            "SELECT ({body}) FROM (SELECT $1::uuid AS target, $2::uuid AS actor, $3::jsonb AS permissions) g"
-        );
-        let requires = M::COLLECTION
-            .map(|o| -> Result<String, Error> {
-                let atom = serde_json::to_value(o.requires)?;
-                Ok(identifier(atom.as_str().ok_or("Expected a unit permission atom")?)?.to_owned())
-            })
-            .transpose()?;
+        let frame =
+            "SELECT t.title,u.name FROM targets t JOIN actors u ON u.id=$2 WHERE t.id=$1".into();
+        let requires = M::COLLECTION.map(|o| atom(&o.requires)).transpose()?;
         let collection = M::COLLECTION
             .map(|mount| {
                 mount
@@ -201,48 +345,218 @@ impl Plan {
             })
             .unwrap_or_default();
         // Even a currently excluded workspace can supply the next grant deadline.
-        // One statement snapshots both authority and all relevant stamps.
-        // The third argument is private subscription state, never a client input.
-        let overview = requires.as_ref().map(|atom| format!(
-            "WITH scopes AS MATERIALIZED (
-               SELECT grants.*,
-                 (permissions->'{atom}'='true'::jsonb) IS TRUE AS admitted,
-                 jsonb_build_array(id,actor,permissions,local.stamp::text,shared.stamp::text) AS version
-               FROM ({}) grants
-               LEFT JOIN c1_stamps local ON local.scope=grants.target::text
-               LEFT JOIN c1_stamps shared ON shared.scope='*'
-             )
-             SELECT g.*, CASE WHEN g.admitted AND g.version IS DISTINCT FROM ($3::jsonb -> g.target::text)
-                 THEN ({body}) END AS model
-             FROM scopes g ORDER BY g.title,g.target", workspace_grants()
-        ));
+        let overview = requires
+            .as_ref()
+            .map(|_| format!("{} ORDER BY t.title,t.id", workspace_grants()));
+        let identities = identity::Identities::compile::<M>()?;
+        let mut contracts = M::Command::contracts()
+            .into_iter()
+            .map(|mut contract| {
+                contract.statements = grant::compile::<M>(&contract, &identities, &guard_reads)?;
+                if contract.stepped {
+                    let read = guard_reads.get(contract.relation);
+                    contract.landed = Some(read.ok_or("A row with a status needs a read")?.clone());
+                }
+                Ok(contract)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        grant::ways_in(&contracts, M::TRIGGERS)?;
+        holds::plan(&mut contracts)?;
+        if let Some(shape) = M::command_schema() {
+            for contract in &contracts {
+                grant::stores(M::SCHEMA, &shape, contract)?;
+            }
+        }
+        let atoms = M::ATOMS
+            .iter()
+            .map(atom)
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
-            resource: M::NAME,
-            sources,
+            updates,
             counts: M::COUNTS,
+            sources,
+            atoms,
+            atom_grants: M::atom_grants(),
+            resource: M::NAME,
+            schema: M::SCHEMA,
+            triggers: M::TRIGGERS,
             calculations: calculations::<M>()?,
             workspace: M::SECTION,
             collection,
             actions: M::Command::NAMES,
+            command_schema: M::command_schema(),
+            contracts,
+            identities,
             views: seen.into_iter().collect(),
             relations: serde_json::to_value(M::READ)?,
-            projection,
+            frame,
+            details,
+            lists,
+            preview,
             overview,
             requires,
         })
     }
 
+    /// Whose rows each view reads, from its definition as Postgres stores it.
+    async fn whose(
+        &self,
+        tx: &Db<'_>,
+    ) -> Result<std::collections::BTreeMap<String, whose::Whose>, Error> {
+        let workspaces: whose::Workspaces = tx
+            .query(
+                "SELECT c.relname::text,string_to_array(split_part(encode(t.tgargs,'escape'),'\\000',1),',')
+                 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                 WHERE t.tgname='c1_insert' AND c.relnamespace=current_schema()::regnamespace
+                 UNION ALL SELECT relname::text,ARRAY['target_id'] FROM pg_class
+                 WHERE relkind='v' AND relnamespace=current_schema()::regnamespace",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let views = tx
+            .query(
+                "SELECT relname::text,pg_get_viewdef(oid) FROM pg_class
+                 WHERE relkind='v' AND relnamespace=current_schema()::regnamespace AND relname=ANY($1)",
+                &[&self.views],
+            )
+            .await?;
+        let mut all = std::collections::BTreeMap::new();
+        for row in views {
+            let name: String = row.get(0);
+            let found = whose::read(&name, row.get(1), &workspaces)?;
+            if let Some(view) = found
+                .crossings
+                .iter()
+                .flat_map(|c| &c.sources)
+                .find(|s| s.starts_with("read_"))
+            {
+                return Err(format!(
+                    "{name} reaches another workspace through {view}. Join its tables instead."
+                )
+                .into());
+            }
+            all.insert(name, found);
+        }
+        Ok(all)
+    }
+
     pub(super) async fn catalog(&self) -> Result<(serde_json::Value, bool), Error> {
         let mut db = connect().await?;
         let tx = db.build_transaction().read_only(true).start().await?;
+        let mut shadows = vec![];
+        for count in self.counts {
+            let overlaps: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_attribute
+                     WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped)",
+                    &[&format!("read_{}", count.into), &count.field],
+                )
+                .await?
+                .get(0);
+            if overlaps {
+                shadows.push(updates::CatalogRoute {
+                    root: count.into.into(),
+                    source: Some(count.field.into()),
+                    wake: None,
+                    columns: vec![],
+                    follow: None,
+                    gap: Some("count shadows an existing view column".into()),
+                });
+            }
+        }
+        if !shadows.is_empty() {
+            return Ok((serde_json::json!({ "routes": shadows }), false));
+        }
         let mut roots = self.views.clone();
+        let mut documents = std::collections::BTreeMap::new();
+        for step in self.contracts.iter().flat_map(|c| &c.statements) {
+            for p in &step.parameters {
+                if !documents.contains_key(p.rust)
+                    && let Some(shape) = (p.document)()
+                {
+                    documents.insert(p.rust, shape);
+                }
+            }
+        }
+        let mut properties = properties::inspect(&tx, &self.contracts).await?;
+        for trigger in self.triggers {
+            trigger.check(&tx).await?;
+        }
+        // A trigger can take a name of its own, after the rows.
+        let taken = tx
+            .query(
+                "SELECT c.relname::text,f.proname::text,m[1],t.tgtype&4<>0,t.tgtype&16<>0,
+                   ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attnum=ANY(t.tgattr))
+                 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_proc f ON f.oid=t.tgfoid,
+                 LATERAL regexp_matches(f.prosrc,'c1_hold\\([^,]+,''([^'']+)''\\)','g') m
+                 WHERE c.relnamespace=current_schema()::regnamespace AND NOT t.tgisinternal
+                 ORDER BY 1,2,3",
+                &[],
+            )
+            .await?;
+        for (action, report) in self.contracts.iter().zip(&mut properties) {
+            let edges = self
+                .triggers
+                .iter()
+                .filter(|t| action.statements.iter().any(|s| t.follows(s)))
+                .collect::<Vec<_>>();
+            report["holds"] = serde_json::to_value(&action.holds)?;
+            let mut later = vec![];
+            for row in &taken {
+                let (table, function, name): (String, String, String) =
+                    (row.get(0), row.get(1), row.get(2));
+                let (on_insert, on_update, only): (bool, bool, Vec<String>) =
+                    (row.get(3), row.get(4), row.get(5));
+                let fires = action.statements.iter().any(|s| {
+                    s.table == table
+                        && match s.operation {
+                            "insert" => on_insert,
+                            "update" => {
+                                on_update
+                                    && (only.is_empty()
+                                        || s.columns.iter().any(|c| only.iter().any(|o| o == c)))
+                            }
+                            _ => false,
+                        }
+                });
+                if fires {
+                    later.push([table, function, name]);
+                }
+            }
+            report["holds"]["later"] = serde_json::to_value(later)?;
+            if !edges.is_empty() {
+                report["triggers"] = serde_json::to_value(edges)?;
+            }
+        }
         roots.extend(self.counts.iter().map(|c| c.source.to_owned()));
-        roots.extend(["targets", "signed_in", "access", "timed_grants"].map(String::from));
-        let mut routes = vec![];
+        roots.extend(
+            [
+                "targets",
+                "signed_in",
+                "access",
+                "access_atoms",
+                "timed_grants",
+            ]
+            .map(String::from),
+        );
+        let mut routes: Vec<updates::CatalogRoute> = vec![];
         let mut covered = true;
         for row in tx.query(include_str!("catalog.sql"), &[&roots]).await? {
-            covered &= row.try_get::<_, bool>(1)?;
-            routes.push(row.try_get::<_, serde_json::Value>(0)?);
+            let gap: Option<String> = row.try_get(5)?;
+            covered &= gap.is_none();
+            routes.push(updates::CatalogRoute {
+                root: row.try_get(0)?,
+                source: row.try_get(1)?,
+                wake: row.try_get(2)?,
+                columns: row
+                    .try_get::<_, Option<Vec<String>>>(3)?
+                    .unwrap_or_default(),
+                follow: row.try_get(4)?,
+                gap,
+            });
         }
         // Connect an aggregate to its physical wake path, even when it is
         // independent of the owned read view.
@@ -250,26 +564,112 @@ impl Plan {
             let overlaps: bool = tx
                 .query_one(
                     "SELECT EXISTS (SELECT FROM pg_attribute
-                 WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped)",
+                     WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped)",
                     &[&format!("read_{}", count.into), &count.field],
                 )
                 .await?
                 .get(0);
             if overlaps {
                 covered = false;
-                routes.push(serde_json::json!({"root":count.into,"field": count.field,"gap":"count shadows an existing view column"}));
+                routes.push(updates::CatalogRoute {
+                    root: count.into.into(),
+                    source: Some(count.field.into()),
+                    wake: None,
+                    columns: vec![],
+                    follow: None,
+                    gap: Some("count shadows an existing view column".into()),
+                });
             }
             if !routes
                 .iter()
-                .any(|r| r["root"] == count.source && r["wake"] == count.scope)
+                .any(|r| r.root == count.source && r.wake.as_deref() == Some(count.scope))
             {
                 covered = false;
-                routes.push(serde_json::json!({"root":count.into,"source":count.source,"gap":"count scope does not match the database wake path"}));
+                routes.push(updates::CatalogRoute {
+                    root: count.into.into(),
+                    source: Some(count.source.into()),
+                    wake: None,
+                    columns: vec![],
+                    follow: None,
+                    gap: Some("count scope does not match the database wake path".into()),
+                });
+            } else {
+                routes.push(updates::CatalogRoute {
+                    root: format!("read_{}", count.into),
+                    source: Some(count.source.into()),
+                    wake: Some(count.scope.into()),
+                    columns: vec![count.key.into(), count.filter.into(), count.scope.into()],
+                    follow: Some("list".into()),
+                    gap: None,
+                });
             }
         }
+        let receipt_key = ["actor", "target", "request"];
+        let receipt_ok: bool = tx
+            .query_one(include_str!("receipts.sql"), &[&receipt_key.as_slice()])
+            .await?
+            .get(0);
+        if !receipt_ok {
+            covered = false;
+            routes.push(updates::CatalogRoute {
+                root: "receipts".into(),
+                source: None,
+                wake: None,
+                columns: vec![],
+                follow: None,
+                gap: Some("expected primary key (actor,target,request), actor and target foreign keys, and no projection wake".into()),
+            });
+        }
+        let bindings = if covered {
+            schema::verify(
+                &tx,
+                self.schema,
+                &self.views,
+                &self.contracts,
+                &self.identities,
+            )
+            .await?
+        } else {
+            serde_json::Value::Null
+        };
         // Prepare the real query without executing it or disclosing an actor's rows.
         if covered {
-            tx.prepare(&self.projection).await?;
+            if !self.atoms.is_empty() {
+                let known: BTreeSet<String> = tx
+                    .query("SELECT atom FROM c1_known_atoms", &[])
+                    .await?
+                    .into_iter()
+                    .map(|r| r.get(0))
+                    .collect();
+                for atom in &self.atoms {
+                    if !known.contains(atom) {
+                        return Err(format!(
+                            "Atom `{atom}` is missing from c1_known_atoms. Run ./kit migrate."
+                        )
+                        .into());
+                    }
+                }
+            }
+            tx.prepare(&self.frame).await?;
+            for sql in &self.details {
+                tx.prepare(sql).await?;
+            }
+            for (_, sql) in &self.lists {
+                tx.prepare(sql).await?;
+            }
+            for reads in self.updates.reads.values() {
+                tx.prepare(&reads.some).await?;
+            }
+            for contract in &self.contracts {
+                if let Some(sql) = &contract.landed {
+                    tx.prepare(sql).await?;
+                }
+            }
+            self.updates.register(&routes, &self.whose(&tx).await?)?;
+            if let Some((_, check_sql, rows_sql)) = &self.preview {
+                tx.prepare(check_sql).await?;
+                tx.prepare(rows_sql).await?;
+            }
             if let Some(sql) = &self.overview {
                 tx.prepare(sql).await?;
             }
@@ -278,15 +678,59 @@ impl Plan {
             serde_json::json!({
                 "resource": self.resource, "coverage":"catalog", "routes":routes,
                 "overview_requires":self.requires,
+                "bindings": bindings,"identities":self.identities,"documents":documents,
                 "calculations": self.calculations,
-                "counts":self.counts,
+                "counts": self.counts,
+                "contracts":self.contracts,"properties":properties,
+                "writes":{"triggers":self.triggers,"receipt_key":receipt_key,"actions":self.actions,"key":["target_id","id"]},
                 "reads": {
                     "one": self.workspace,
                     "across": self.collection,
                     "relations": self.relations,
+                    "dependencies":self.updates.report().iter().map(|(source,lists)|
+                        (*source, lists.keys().map(|l| format!("read_{l}")).collect::<Vec<_>>())).collect::<std::collections::BTreeMap<_,_>>(),
+                    // What an open page reads when each table changes.
+                    "changes":self.updates.report(),
                 }
             }),
             covered,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    crate::pg_table!(table accounts {
+        target_id: ("uuid", true, None),
+        id: ("uuid", true, None),
+        owner_id: ("uuid", true, None),
+    });
+    crate::pg_table!(table child_items {
+        target_id: ("uuid", true, None),
+        id: ("uuid", true, None),
+        account_id: ("uuid", true, Some("accounts")),
+    });
+    crate::pg_table!(table grand_items {
+        target_id: ("uuid", true, None),
+        id: ("uuid", true, None),
+        child_id: ("uuid", true, Some("child_items")),
+    });
+    crate::pg_table!(table workspace_items {
+        target_id: ("uuid", true, None),
+        id: ("uuid", true, None),
+    });
+    #[test]
+    fn owned_ancestor_finds_direct_and_transitive_owned_parents() {
+        let schema = &[
+            accounts::BINDING,
+            child_items::BINDING,
+            grand_items::BINDING,
+            workspace_items::BINDING,
+        ];
+        assert_eq!(owned_ancestor(schema, "accounts"), Some("accounts"));
+        assert_eq!(owned_ancestor(schema, "child_items"), Some("accounts"));
+        assert_eq!(owned_ancestor(schema, "grand_items"), Some("accounts"));
+        assert_eq!(owned_ancestor(schema, "workspace_items"), None);
     }
 }

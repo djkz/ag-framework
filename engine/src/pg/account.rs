@@ -60,6 +60,12 @@ pub(super) struct Menu {
     pub overview: Option<&'static str>,
 }
 pub(super) async fn workspaces<M: Screen>(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<Menu>, Error> {
+    workspaces_token::<M>(cookie(headers), name).await
+}
+pub(super) async fn workspaces_token<M: Screen>(
     token: Option<Uuid>,
     name: &str,
 ) -> Result<Option<Menu>, Error> {
@@ -82,7 +88,9 @@ pub(super) async fn workspaces<M: Screen>(
         };
         menu.targets.push((id, row.get("title")));
         if let Some(page) = M::COLLECTION {
-            let grants: Permissions<M::Atom> = serde_json::from_value(row.get("permissions"))?;
+            let whole: Vec<String> = row.get("whole_atoms");
+            let own: Vec<String> = row.get("own_atoms");
+            let grants: Permissions<M::Atom> = permissions_from_atoms(&whole, &own)?;
             if grants.holds(page.requires) {
                 menu.overview = page.views.first().map(|view| view.title);
             }

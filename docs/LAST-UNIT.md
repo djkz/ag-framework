@@ -396,7 +396,7 @@ Try following the paths with the wrong grant. Alice can know a reservation ID an
 
 The TypeScript version used a branded value to carry the result of `availableEquipment`. In Rust the private constructor of `AvailableUnit` gives us the same constraint. The store receives a grant containing the transaction, actor and target scope, and admitted change. A raw inventory ID cannot stand in for an available unit. The server runs the decision again because a value observed in the browser can expire.
 
-## 2. Connect Postgres in [schema.sql](../examples/drill/schema.sql) and [store.rs](../examples/drill/src/store.rs)
+## 2. Connect Postgres in [migrations](../examples/drill/migrations/0001_drill.sql), [views.sql](../examples/drill/views.sql) and [store.rs](../examples/drill/src/store.rs)
 
 Start at login. The [host](../engine/src/pg/account.rs) checks the password and creates a session. That answers who is asking. To answer where they may work, the kit lists only targets with an `access` row for that person. Each row carries the rights for that desk. Alice can reserve at one desk and have no access at another.
 

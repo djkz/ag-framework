@@ -1,5 +1,5 @@
 //! Each target is one project. The same transition runs for browser and MCP.
-use c1::{ActionsFor, Permissions, Policy, Resource, Rows, Screen};
+use c1::{ActionsFor, Effect, Observation, Operation, Permissions, Policy, Resource, Rows, Screen};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,47 +9,96 @@ mod store;
 mod view;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, c1::Replicated)]
+#[reads]
 pub struct Board {
     title: String,
     actor: String,
+    actor_id: Uuid,
     access: Permissions<Atom>,
+    #[list]
     cards: Rows<Card>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Serialize, Deserialize, c1::fsm::Finite)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
+    Read,
     Work,
     Decide,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Stage {
+pub enum Stage {
     Queue,
     Working,
     Question,
     Review,
     Done,
 }
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Entry {
-    author: String,
-    text: String,
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Working => "working",
+            Self::Question => "question",
+            Self::Review => "review",
+            Self::Done => "done",
+        }
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub author: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 #[serde(transparent)]
-pub struct CardId(Uuid);
+pub struct CardId(pub Uuid);
+impl From<Uuid> for CardId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+impl From<CardId> for Uuid {
+    fn from(id: CardId) -> Self {
+        id.0
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl c1::pg::Storage for CardId {
+    type Stored = Uuid;
+    fn to_stored(&self) -> Result<Uuid, c1::pg::Error> {
+        Ok(self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntryId(pub Uuid);
+impl From<Uuid> for EntryId {
+    fn from(id: Uuid) -> Self {
+        Self(id)
+    }
+}
+impl From<EntryId> for Uuid {
+    fn from(id: EntryId) -> Self {
+        id.0
+    }
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
 pub struct Card {
-    id: CardId,
-    version: i32,
-    title: String,
-    stage: Stage,
-    owner: Option<String>,
-    history: Vec<Entry>,
+    pub id: CardId,
+    pub version: i32,
+    pub title: String,
+    pub stage: Stage,
+    pub assignee_id: Option<Uuid>,
+    pub owner: Option<String>,
+    pub history: Vec<Entry>,
 }
 
 // Agents carry the card revision they actually saw. A delayed answer cannot
@@ -58,45 +107,72 @@ pub struct Card {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct Ticket {
-    id: CardId,
-    version: i32,
+    pub id: CardId,
+    pub version: i32,
 }
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct CreateTask(pub String);
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Question(Ticket);
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct AnswerYes(pub Ticket);
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Review(Ticket);
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct AnswerNo(pub Ticket);
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct ApproveCard(pub Ticket);
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct ReturnCard(pub Ticket);
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
-enum Update {
+pub enum Update {
     Progress,
     Ask,
     Handoff,
     Submit,
 }
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 pub struct Report {
-    ticket: Ticket,
-    kind: Update,
-    text: String,
+    pub ticket: Ticket,
+    pub kind: Update,
+    pub text: String,
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
 #[serde(rename_all = "snake_case")]
+#[actions(Board)]
 pub enum Action {
     #[tool("Add a task to the queue. Supply a title.")]
-    Create(String),
+    Create(CreateTask),
     #[tool("Claim a queued task at its current version.")]
     Claim(Ticket),
     #[tool("Post progress, ask a yes/no question, hand off or submit work for review.")]
     Report(Report),
-    Yes(Question),
-    No(Question),
-    Approve(Review),
-    Return(Review),
+    Yes(AnswerYes),
+    No(AnswerNo),
+    Approve(ApproveCard),
+    Return(ReturnCard),
 }
-#[derive(Clone, Serialize, Deserialize)]
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
     Denied,
@@ -104,9 +180,19 @@ pub enum Refusal {
     NotOwner,
     InvalidText,
 }
-pub enum Change {
-    New(String),
-    Replace(Card),
+
+pub struct NewCard {
+    pub title: String,
+}
+
+pub struct CardMove {
+    pub id: CardId,
+    pub version: i32,
+    pub stage: Stage,
+    pub set_actor_owner: bool,
+    pub clear_owner: bool,
+    pub note: String,
+    pub position: i32,
 }
 
 fn text(input: &str, limit: usize) -> Result<String, Refusal> {
@@ -117,9 +203,167 @@ fn text(input: &str, limit: usize) -> Result<String, Refusal> {
     Ok(value.to_owned())
 }
 
-// Self::bind below selects the derived commands for each payload type.
-// A Review, for example, supplies both Approve and Return.
-// Report is separate because the caller supplies the update and its text.
+fn check_card(card: &Card, ticket: Ticket, expected: Stage) -> Result<i32, Refusal> {
+    if card.version != ticket.version || card.stage != expected {
+        return Err(Refusal::Changed);
+    }
+    let _ = card.version.checked_add(1).ok_or(Refusal::Changed)?;
+    i32::try_from(card.history.len() + 1).map_err(|_| Refusal::Changed)
+}
+
+impl Operation<Board> for CreateTask {
+    type Change = NewCard;
+    fn bind(&self) -> c1::Action<'_, Board, NewCard> {
+        let raw = self.0.as_str();
+        c1::Action::create("Add task", Policy::Covers(&[Atom::Work]), move || {
+            Ok(NewCard {
+                title: text(raw, 120)?,
+            })
+        })
+    }
+}
+
+impl Effect<Board> for NewCard {
+    type Row = Card;
+    fn observe(&self, model: &Board, receipt: CardId) -> Observation {
+        match model.cards.get(receipt) {
+            Some(c) if c.title == self.title => Observation::Applied,
+            Some(_) => Observation::Mismatch,
+            None => Observation::Waiting,
+        }
+    }
+}
+
+impl Operation<Board> for Ticket {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        let ticket = *self;
+        c1::Action::on_row(
+            ticket.id,
+            "Claim",
+            Policy::Covers(&[Atom::Work]),
+            move |card: &Card| {
+                let position = check_card(card, ticket, Stage::Queue)?;
+                Ok(CardMove {
+                    id: card.id,
+                    version: card.version,
+                    stage: Stage::Working,
+                    set_actor_owner: true,
+                    clear_owner: false,
+                    note: "Claimed".to_owned(),
+                    position,
+                })
+            },
+        )
+    }
+}
+
+impl Operation<Board> for Report {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        let ticket = self.ticket;
+        let kind = self.kind;
+        let raw = self.text.as_str();
+        c1::Action::on_row_as(
+            ticket.id,
+            "Report",
+            Policy::Covers(&[Atom::Work]),
+            move |card: &Card, actor: Uuid| {
+                let position = check_card(card, ticket, Stage::Working)?;
+                if card.assignee_id != Some(actor) {
+                    return Err(Refusal::NotOwner);
+                }
+                let note = text(raw, 800)?;
+                let (stage, clear_owner, note) = match kind {
+                    Update::Progress => (Stage::Working, false, note),
+                    Update::Ask => (Stage::Question, false, note),
+                    Update::Handoff => (Stage::Queue, true, format!("Handoff · {note}")),
+                    Update::Submit => (Stage::Review, false, note),
+                };
+                Ok(CardMove {
+                    id: card.id,
+                    version: card.version,
+                    stage,
+                    set_actor_owner: false,
+                    clear_owner,
+                    note,
+                    position,
+                })
+            },
+        )
+    }
+}
+
+fn decide_move<'a>(
+    ticket: Ticket,
+    label: &'static str,
+    from: Stage,
+    to: Stage,
+    note: &'static str,
+) -> c1::Action<'a, Board, CardMove> {
+    c1::Action::on_row(
+        ticket.id,
+        label,
+        Policy::Covers(&[Atom::Decide]),
+        move |card: &Card| {
+            let position = check_card(card, ticket, from)?;
+            Ok(CardMove {
+                id: card.id,
+                version: card.version,
+                stage: to,
+                set_actor_owner: false,
+                clear_owner: false,
+                note: note.to_owned(),
+                position,
+            })
+        },
+    )
+}
+
+impl Operation<Board> for AnswerYes {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        decide_move(self.0, "Yes", Stage::Question, Stage::Working, "Yes")
+    }
+}
+
+impl Operation<Board> for AnswerNo {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        decide_move(self.0, "No", Stage::Question, Stage::Working, "No")
+    }
+}
+
+impl Operation<Board> for ApproveCard {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        decide_move(self.0, "Approve", Stage::Review, Stage::Done, "Approved")
+    }
+}
+
+impl Operation<Board> for ReturnCard {
+    type Change = CardMove;
+    fn bind(&self) -> c1::Action<'_, Board, CardMove> {
+        decide_move(
+            self.0,
+            "Send back",
+            Stage::Review,
+            Stage::Working,
+            "Changes requested",
+        )
+    }
+}
+
+impl Effect<Board> for CardMove {
+    type Row = Card;
+    fn observe(&self, model: &Board, receipt: CardId) -> Observation {
+        let Some(card) = model.cards.get(receipt) else {
+            return Observation::Waiting;
+        };
+        c1::revision(self.version, card.version, card.stage == self.stage)
+    }
+}
+
 impl ActionsFor<&Card> for Action {
     fn bind(card: &Card) -> Vec<Self> {
         let ticket = Ticket {
@@ -127,34 +371,32 @@ impl ActionsFor<&Card> for Action {
             version: card.version,
         };
         match card.stage {
-            Stage::Queue => Self::bind(ticket),
-            Stage::Question => Self::bind(Question(ticket)),
-            Stage::Review => Self::bind(Review(ticket)),
+            Stage::Queue => vec![Self::Claim(ticket)],
+            Stage::Question => vec![Self::Yes(AnswerYes(ticket)), Self::No(AnswerNo(ticket))],
+            Stage::Review => vec![
+                Self::Approve(ApproveCard(ticket)),
+                Self::Return(ReturnCard(ticket)),
+            ],
             Stage::Working | Stage::Done => vec![],
         }
     }
 }
 
 impl Board {
-    fn current(&self, action: &Action) -> Result<&Card, Refusal> {
+    fn card_for(&self, action: &Action) -> Option<&Card> {
         use Action::*;
         let ticket = match action {
-            Create(_) => return Err(Refusal::Changed),
+            Create(_) => return None,
             Claim(t) => *t,
             Report(r) => r.ticket,
-            Yes(q) | No(q) => q.0,
-            Approve(r) | Return(r) => r.0,
+            Yes(q) => q.0,
+            No(q) => q.0,
+            Approve(r) => r.0,
+            Return(r) => r.0,
         };
-        let card = self
-            .cards
+        self.cards
             .get(ticket.id)
             .filter(|card| card.version == ticket.version)
-            .ok_or(Refusal::Changed)?;
-        let applicable = match action {
-            Report(_) => card.stage == Stage::Working,
-            _ => Action::bind(card).contains(action),
-        };
-        applicable.then_some(card).ok_or(Refusal::Changed)
     }
 }
 
@@ -165,55 +407,13 @@ impl Resource for Board {
     type Command = Action;
     type Change = Change;
     const DENIED: Refusal = Refusal::Denied;
+    const SEES: Atom = Atom::Read;
+    const ATOMS: &'static [Atom] = <Atom as c1::fsm::Finite>::ALL;
     fn permissions(&self) -> &Permissions<Atom> {
         &self.access
     }
-    fn policy(&self, a: &Action) -> Policy<Atom> {
-        use Action::*;
-        Policy::Target(match a {
-            Create(_) | Claim(_) | Report(_) => Atom::Work,
-            Yes(_) | No(_) | Approve(_) | Return(_) => Atom::Decide,
-        })
-    }
-    fn transition(&self, action: &Action) -> Result<Change, Refusal> {
-        use Action::*;
-        use Stage::*;
-        let current = || self.current(action).cloned();
-        let (mut card, next, note) = match action {
-            Create(title) => return Ok(Change::New(text(title, 120)?)),
-            Claim(_) => {
-                let mut card = current()?;
-                card.owner = Some(self.actor.clone());
-                (card, Working, "Claimed".to_owned())
-            }
-            Report(update) => {
-                let mut card = current()?;
-                if card.owner.as_ref() != Some(&self.actor) {
-                    return Err(Refusal::NotOwner);
-                }
-                let note = text(&update.text, 800)?;
-                match update.kind {
-                    Update::Progress => (card, Working, note),
-                    Update::Ask => (card, Question, note),
-                    Update::Handoff => {
-                        card.owner = None;
-                        (card, Queue, format!("Handoff · {note}"))
-                    }
-                    Update::Submit => (card, Review, note),
-                }
-            }
-            Yes(_) => (current()?, Working, "Yes".into()),
-            No(_) => (current()?, Working, "No".into()),
-            Approve(_) => (current()?, Done, "Approved".into()),
-            Return(_) => (current()?, Working, "Changes requested".into()),
-        };
-        card.stage = next;
-        card.version = card.version.checked_add(1).ok_or(Refusal::Changed)?;
-        card.history.push(Entry {
-            author: self.actor.clone(),
-            text: note,
-        });
-        Ok(Change::Replace(card))
+    fn actor_id(&self) -> Option<Uuid> {
+        Some(self.actor_id)
     }
 }
 
@@ -235,7 +435,6 @@ impl Card {
 
 impl Screen for Board {
     const SECTION: &'static str = "Kanban for agents";
-    const CSS: &'static str = include_str!("style.css");
     fn page(&self) -> c1::Page<c1::Form<Action>> {
         let mut page = c1::Page::new(&self.title).intro(&self.actor);
         for (stage, name) in [
@@ -255,26 +454,12 @@ impl Screen for Board {
         page
     }
     fn context(&self, action: &Action) -> String {
-        self.current(action)
-            .ok()
+        self.card_for(action)
             .map(|c| {
                 let last = c.history.last().map_or("", |e| e.text.as_str());
                 format!("{} · {} · {}", self.title, c.title, last)
             })
             .unwrap_or_else(|| self.title.clone())
-    }
-    fn label(&self, action: &Action) -> String {
-        use Action::*;
-        match action {
-            Create(_) => "Add task",
-            Claim(_) => "Claim",
-            Report(_) => "Report",
-            Yes(_) => "Yes",
-            No(_) => "No",
-            Approve(_) => "Approve",
-            Return(_) => "Send back",
-        }
-        .into()
     }
     fn hide(r: &Refusal) -> bool {
         matches!(r, Refusal::Denied)

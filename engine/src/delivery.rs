@@ -1,66 +1,56 @@
-//! Single-flight protocol. Pending is a value that can survive a page reload.
-use super::*;
+//! Single-flight delivery. The outbox carries data. These finite states
+//! govern admission, including replies for the wrong in-flight request.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::fsm;
+use crate::fsm::{Finite, Region, Step};
 
-#[derive(Clone)]
-pub enum Flight<C> {
+#[derive(Clone, Copy, PartialEq, Eq, Finite, serde::Deserialize)]
+pub enum Sender {
     Idle,
-    Sending(Intent<C>),
-    Uncertain(Intent<C>),
+    Sending,
+    Uncertain,
 }
-
-impl<C: Clone> Flight<C> {
-    pub fn begin(&mut self, command: C) -> Option<Intent<C>> {
-        if !matches!(self, Self::Idle) {
-            return None;
+#[derive(Clone, Copy, PartialEq, Eq, Finite, serde::Deserialize)]
+pub enum Delivery {
+    Begin,
+    Retry,
+    Reply,
+    Lost,
+    Stale,
+}
+impl Region<Delivery> for Sender {
+    fn react(self, event: Delivery) -> Step<Self> {
+        use {Delivery::*, Sender::*, Step::*};
+        match (self, event) {
+            (Idle, Begin) | (Uncertain, Retry) => To(Sending),
+            (Sending, Lost) => To(Uncertain),
+            (Sending, Reply) => To(Idle),
+            (_, Stale) => To(self),
+            _ => Refuse,
         }
-        let intent = Intent {
-            id: Uuid::new_v4(),
-            command,
-        };
-        *self = Self::Sending(intent.clone());
-        Some(intent)
-    }
-    pub fn retry(&mut self) -> Option<Intent<C>> {
-        let Self::Uncertain(intent) = self else {
-            return None;
-        };
-        let next = intent.clone();
-        *self = Self::Sending(next.clone());
-        Some(next)
-    }
-    pub fn resolve(&mut self, expected: Uuid, reply: Option<Uuid>) -> bool {
-        let Self::Sending(intent) = self else {
-            return false;
-        };
-        if intent.id != expected {
-            return false;
-        }
-        if Some(expected) != reply {
-            *self = Self::Uncertain(intent.clone());
-            return false;
-        }
-        *self = Self::Idle;
-        true
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_lost_reply_can_only_retry_the_original() {
-        let mut f = Flight::Idle;
-        let first = f.begin(1).unwrap();
-        assert!(f.begin(2).is_none());
-        assert!(!f.resolve(first.id, None));
-        assert!(f.begin(3).is_none());
-        let retry = f.retry().unwrap();
-        assert_eq!((first.id, first.command), (retry.id, retry.command));
-        assert!(!f.resolve(first.id, Some(Uuid::new_v4())));
-        assert!(f.retry().is_some());
-        assert!(f.resolve(first.id, Some(first.id)));
-        let second = f.begin(2).unwrap();
-        assert!(!f.resolve(first.id, Some(first.id)));
-        assert!(f.resolve(second.id, Some(second.id)));
-    }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proof() -> Result<fsm::Report, String> {
+    use {Delivery::*, Sender::*};
+    fsm::Proof::new("Delivery", (Idle,))
+        .law("One request at a time", Begin, Idle, Sending)
+        .law("Only a lost answer allows retry", Retry, Uncertain, Sending)
+        .law(
+            "Missing or mismatched answer keeps the request",
+            Lost,
+            Sending,
+            Uncertain,
+        )
+        .law("Matching answer settles the request", Reply, Sending, Idle)
+        .law("A late callback changes nothing", Stale, (), ())
+        .check()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settlement {
+    Stale,
+    Matched,
+    Uncertain,
 }

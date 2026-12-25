@@ -9,10 +9,11 @@ crate-type=["cdylib","rlib"]
 [dependencies]
 c1={path="../../engine", features=["mcp"]}
 serde.workspace=true
+serde_json.workspace=true
 uuid.workspace=true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio-postgres.workspace=true
-schemars = {version="1",features=["uuid1"]}
+schemars.workspace=true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 leptos = { version="0.8", features=["csr"] }
 wasm-bindgen="=0.2.130"

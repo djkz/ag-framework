@@ -4,9 +4,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 pub trait Keyed {
     type Key: Copy + Ord;
+    /// What can happen to a row that has a status. An action on such a row
+    /// names its step, and `Steps` says whether the row is open to it.
+    type Step: 'static;
     #[doc(hidden)]
     const CALCULATIONS: &'static [crate::Calculation] = &[];
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fields() -> Vec<crate::pg::RowField> {
+        vec![]
+    }
+    /// Columns a book may lack. Any other must come from the read view.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn may_be_absent() -> &'static [&'static str] {
+        &[]
+    }
     fn key(&self) -> Self::Key;
+    /// Whose row it is, for a view that says so. Rows without an owner belong
+    /// to the workspace, and only a permission over all of it covers them.
+    fn mine(&self) -> bool {
+        false
+    }
 }
 
 /// A row may contribute to a named group. Only row-local facts belong here.
@@ -78,11 +97,40 @@ impl<T: Keyed, I: Membership<T>> Rows<T, I> {
             }))
         })
     }
+    #[doc(hidden)]
+    pub fn locate(&self, key: T::Key) -> Option<(usize, &T)> {
+        let i = *self.0.keys.get(&key)?;
+        Some((i, &self.0.rows[i / BLOCK][i % BLOCK]))
+    }
     pub fn get(&self, key: T::Key) -> Option<&T> {
-        self.0
-            .keys
-            .get(&key)
-            .map(|i| &self.0.rows[*i / BLOCK][*i % BLOCK])
+        self.locate(key).map(|(_, row)| row)
+    }
+    /// Same position, same key. Other blocks and the index stay shared.
+    #[doc(hidden)]
+    pub fn put(&mut self, row: T) -> Option<()>
+    where
+        T: Clone,
+    {
+        let (at, old) = self.locate(row.key())?;
+        let mut counts = self.0.counts.clone();
+        if let Some(group) = I::group(old) {
+            let count = counts.get_mut(&group)?;
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&group);
+            }
+        }
+        if let Some(group) = I::group(&row) {
+            *counts.entry(group).or_default() += 1;
+        }
+        let mut rows = self.0.rows.clone();
+        Arc::make_mut(&mut rows[at / BLOCK])[at % BLOCK] = row;
+        *self = Self(Arc::new(Index {
+            rows,
+            keys: self.0.keys.clone(),
+            counts,
+        }));
+        Some(())
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.into_iter()
@@ -126,6 +174,74 @@ impl<'a, T: Keyed, I: Membership<T>> IntoIterator for &'a Rows<T, I> {
         self.0.rows.iter().flat_map(AsRef::as_ref)
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Keyed, I: Membership<T>> Rows<T, I> {
+    #[doc(hidden)]
+    pub fn position(&self, key: uuid::Uuid) -> Option<usize>
+    where
+        T::Key: serde::de::DeserializeOwned,
+    {
+        let key = serde_json::from_value(serde_json::json!(key)).ok()?;
+        self.0.keys.get(&key).copied()
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Keyed + PartialEq + Serialize, I: Membership<T>> Rows<T, I>
+where
+    T::Key: Serialize,
+{
+    /// Use the existing identity index. A changed relative order among unchanged
+    /// records needs a new snapshot, since a patch only positions touched rows.
+    #[doc(hidden)]
+    pub fn diff(
+        &self,
+        next: &Self,
+        target: Option<uuid::Uuid>,
+        relation: &str,
+        edits: &mut Vec<RowEdit>,
+    ) -> Option<()> {
+        if Arc::ptr_eq(&self.0, &next.0) {
+            return Some(());
+        }
+        let mut put = vec![];
+        let mut remove = vec![];
+        let aligned = self.0.keys.len() == next.0.keys.len()
+            && self.iter().zip(next).all(|(a, b)| a.key() == b.key());
+        if aligned {
+            for (i, (a, b)) in self.iter().zip(next).enumerate() {
+                if a != b {
+                    put.push((i, serde_json::to_value(b).ok()?))
+                }
+            }
+        } else {
+            for key in self.0.keys.keys().filter(|k| !next.0.keys.contains_key(k)) {
+                remove.push(serde_json::to_value(key).ok()?.as_str()?.to_owned());
+            }
+            let mut last = None;
+            for (i, b) in next.iter().enumerate() {
+                if self.get(b.key()) == Some(b) {
+                    let at = self.0.keys[&b.key()];
+                    if last.is_some_and(|previous| previous >= at) {
+                        return None;
+                    }
+                    last = Some(at);
+                } else {
+                    put.push((i, serde_json::to_value(b).ok()?));
+                }
+            }
+        }
+        if !put.is_empty() || !remove.is_empty() {
+            edits.push(RowEdit {
+                target,
+                relation: relation.to_owned(),
+                remove,
+                put,
+            });
+        }
+        Some(())
+    }
+}
+
 impl RowEdit {
     /// Generated bindings pass the appropriate typed collection. Stage all
     /// replacements against one base, then publish the new index atomically.
