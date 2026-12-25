@@ -455,9 +455,14 @@ where
         }
         Some("--migrate") => {
             let done = tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let atoms: Vec<String> = M::ATOMS
+                let grants = M::atom_grants();
+                let atoms: Vec<(String, String)> = M::ATOMS
                     .iter()
-                    .map(reader::atom)
+                    .map(|a| {
+                        let name = reader::atom(a)?;
+                        let rule = grants.get(&name).cloned().unwrap_or_default();
+                        Ok::<_, Error>((name, rule))
+                    })
                     .collect::<Result<_, _>>()?;
                 let done = migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await?;
                 for unread in super::aside::stored::<M>().await? {

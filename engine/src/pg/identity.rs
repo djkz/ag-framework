@@ -58,12 +58,91 @@ pub fn cannot_read<T: serde::de::DeserializeOwned>(sample: serde_json::Value) ->
     // "invalid value" is a rule of the domain. "invalid type" is the wrong column.
     serde_json::from_value::<T>(sample).is_err_and(|e| e.to_string().starts_with("invalid type"))
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StepGraph {
+    pub steps: Vec<String>,
+    pub standings: Vec<String>,
+    pub edges: BTreeMap<String, Vec<(Option<String>, String)>>,
+}
+impl StepGraph {
+    pub fn of<T>() -> Self
+    where
+        T: crate::Transitions,
+        T::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize,
+    {
+        let label = |v: serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+        let standings = <T::Standing as crate::fsm::Finite>::ALL
+            .iter()
+            .map(|s| label(serde_json::to_value(s).unwrap()))
+            .collect();
+        let mut steps = vec![];
+        let mut edges = BTreeMap::new();
+        for &step in <T::Step as crate::fsm::Finite>::ALL {
+            let name = label(serde_json::to_value(step).unwrap());
+            let list = T::transitions(step)
+                .iter()
+                .map(|(from, to)| {
+                    (
+                        from.map(|s| label(serde_json::to_value(s).unwrap())),
+                        label(serde_json::to_value(to).unwrap()),
+                    )
+                })
+                .collect();
+            steps.push(name.clone());
+            edges.insert(name, list);
+        }
+        Self {
+            steps,
+            standings,
+            edges,
+        }
+    }
+    /// Every declared step must allow at least one transition and be wired to
+    /// at least one command. Every stepped command must name at least one step.
+    pub fn verify(&self, relation: &str, commands: &[(&str, &[String])]) -> Result<(), Error> {
+        let mut wired = BTreeSet::new();
+        for (action, steps) in commands {
+            if steps.is_empty() {
+                return Err(format!(
+                    "{action} targets stepped relation `{relation}` without declaring Operation::STEPS"
+                )
+                .into());
+            }
+            for step in *steps {
+                if !self.edges.contains_key(step) {
+                    return Err(
+                        format!("{action} names unknown step `{step}` on `{relation}`").into(),
+                    );
+                }
+                wired.insert(step.as_str());
+            }
+        }
+        for step in &self.steps {
+            let list = self.edges.get(step).map(Vec::as_slice).unwrap_or(&[]);
+            if list.is_empty() {
+                return Err(format!(
+                    "{relation}: step `{step}` has no transitions (no standing allows it and it leads to no standing)"
+                )
+                .into());
+            }
+            if !wired.contains(step.as_str()) {
+                return Err(format!(
+                    "{relation}: step `{step}` is not declared by any command's Operation::STEPS"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub struct RowTypes {
     relation: Name,
     key: Brand,
     fields: Vec<RowField>,
     may_be_absent: &'static [Name],
+    steps: Option<StepGraph>,
 }
 impl RowTypes {
     pub fn of<T: Keyed<Key: 'static>>(relation: Name) -> Self {
@@ -72,7 +151,11 @@ impl RowTypes {
             key: Brand::of::<T::Key>(),
             fields: T::fields(),
             may_be_absent: T::may_be_absent(),
+            steps: T::step_graph(),
         }
+    }
+    pub(super) fn step_graph(&self) -> Option<&StepGraph> {
+        self.steps.as_ref()
     }
     pub(super) fn has(&self, field: Name) -> bool {
         self.fields.iter().any(|(name, ..)| *name == field)
@@ -637,5 +720,58 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("invoices.order_id"));
+    }
+    #[test]
+    fn step_graph_rejects_empty_transitions_unwired_steps_and_empty_commands() {
+        let mut edges = BTreeMap::new();
+        edges.insert(
+            "open".into(),
+            vec![
+                (None, "draft".into()),
+                (Some("draft".into()), "open".into()),
+            ],
+        );
+        edges.insert("cancel".into(), vec![]);
+        let graph = StepGraph {
+            steps: vec!["open".into(), "cancel".into()],
+            standings: vec!["draft".into(), "open".into(), "cancelled".into()],
+            edges,
+        };
+        let open = vec!["open".into()];
+        let cancel = vec!["cancel".into()];
+        let empty: Vec<String> = vec![];
+        // Empty transitions rejected even if wired to a command.
+        assert!(
+            graph
+                .verify("deals", &[("Open", &open), ("Cancel", &cancel)])
+                .unwrap_err()
+                .to_string()
+                .contains("no transitions")
+        );
+        // With transitions added, an unwired step is still rejected.
+        let mut wired = graph.clone();
+        wired.edges.insert(
+            "cancel".into(),
+            vec![(Some("open".into()), "cancelled".into())],
+        );
+        assert!(
+            wired
+                .verify("deals", &[("Open", &open)])
+                .unwrap_err()
+                .to_string()
+                .contains("not declared by any command")
+        );
+        // A stepped command without Operation::STEPS is rejected.
+        assert!(
+            wired
+                .verify("deals", &[("Open", &open), ("Cancel", &empty)])
+                .unwrap_err()
+                .to_string()
+                .contains("Operation::STEPS")
+        );
+        // Complete graph passes.
+        wired
+            .verify("deals", &[("Open", &open), ("Cancel", &cancel)])
+            .unwrap();
     }
 }

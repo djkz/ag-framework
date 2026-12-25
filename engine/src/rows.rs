@@ -6,9 +6,14 @@ pub trait Keyed {
     type Key: Copy + Ord;
     /// What can happen to a row that has a status. An action on such a row
     /// names its step, and `Steps` says whether the row is open to it.
-    type Step: 'static;
+    type Step: Serialize + 'static;
     #[doc(hidden)]
     const CALCULATIONS: &'static [crate::Calculation] = &[];
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn step_graph() -> Option<crate::pg::StepGraph> {
+        None
+    }
     #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
     fn fields() -> Vec<crate::pg::RowField> {

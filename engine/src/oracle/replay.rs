@@ -74,16 +74,23 @@ struct Delivery {
     retry: Answer<Value, Value>,
 }
 impl Delivery {
-    fn verify(self) -> Result<(Value, Uuid), String> {
+    fn verify(self) -> Result<(Value, Uuid, Option<i32>), String> {
         if self.first.id != self.request || self.retry.id != self.request {
             return Err("Receipt answered a different request".into());
         }
         match (self.first.outcome, self.retry.outcome) {
-            (Outcome::Committed { receipt: a, .. }, Outcome::Committed { receipt: b, .. })
-                if a == b =>
-            {
-                Ok((self.command, a))
-            }
+            (
+                Outcome::Committed {
+                    receipt: a,
+                    version: va,
+                    ..
+                },
+                Outcome::Committed {
+                    receipt: b,
+                    version: vb,
+                    ..
+                },
+            ) if a == b && va == vb => Ok((self.command, a, va)),
             (Outcome::Committed { .. }, _) => {
                 Err("Retry did not return the original committed receipt".into())
             }
@@ -116,7 +123,7 @@ pub(crate) fn replay<M: Screen>() -> Result<Value, String> {
         return Err("No changes supplied".into());
     }
     let expected = if let Some(delivery) = delivery {
-        let (raw, receipt) = delivery.verify()?;
+        let (raw, receipt, version) = delivery.verify()?;
         let Projection::One(model) = &data.model else {
             return Err("Delivery replay needs a single source workspace".into());
         };
@@ -124,10 +131,13 @@ pub(crate) fn replay<M: Screen>() -> Result<Value, String> {
         if !model.page().forms().any(|(_, form)| form.matches(&command)) {
             return Err("Command was not bound to the original page".into());
         }
-        let change = command
+        let mut change = command
             .action()
             .propose(model)
             .map_err(|_| "Command was not allowed in the original snapshot")?;
+        if let Some(version) = version {
+            M::Command::wrote(&mut change, version);
+        }
         if M::Command::observe(&change, model, receipt) != crate::Observation::Waiting {
             return Err("Receipt did not start from an uncommitted change".into());
         }

@@ -16,7 +16,7 @@ pub use followup::{After, Trigger};
 mod forms;
 mod properties;
 mod schema;
-pub use schema::{Binding, Column, Physical, Query, Writable, generate};
+pub use schema::{Binding, Column, EnumBinding, Physical, Query, Writable, generate};
 mod migrate;
 pub use migrate::Migration;
 mod reader;
@@ -32,7 +32,7 @@ struct Scope {
     pub target: Uuid,
 }
 mod identity;
-pub use identity::{Brand, Key, ReceiptCheck, RowField, RowTypes, cannot_read};
+pub use identity::{Brand, Key, ReceiptCheck, RowField, RowTypes, StepGraph, cannot_read};
 mod grant;
 mod holds;
 #[cfg(debug_assertions)]
@@ -67,7 +67,12 @@ pub trait Store: Resource {
     fn keys() -> Vec<Key> {
         Vec::new()
     }
-    /// Optional per-atom grant rule metadata surfaced in `--plan` and ontology.
+    /// Postgres ENUM types owned by this app, matched 1-for-1 against `pg_enum`.
+    fn enums() -> Vec<EnumBinding> {
+        Vec::new()
+    }
+    /// Optional per-atom grant rule metadata surfaced in `--plan`, synced to
+    /// `c1_known_atoms(atom, rule)` by `./kit migrate`, and verified at startup.
     fn atom_grants() -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }

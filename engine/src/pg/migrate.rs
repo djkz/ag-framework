@@ -18,7 +18,7 @@ macro_rules! migrations {
     };
 }
 
-const ENGINE: &[Migration] = crate::migrations!["0001_engine"];
+const ENGINE: &[Migration] = crate::migrations!["0001_engine", "0002_atom_rules"];
 /// Views and update triggers follow from the tables. They are removed before a
 /// change and installed after it, so no file has to work around them.
 const DERIVED: &str = "derived";
@@ -157,7 +157,7 @@ pub(super) async fn current(app: &'static [Migration], views: &str) -> Result<()
 pub(super) async fn run(
     app: &'static [Migration],
     views: &str,
-    atoms: &[String],
+    atoms: &[(String, String)],
 ) -> Result<Vec<String>, Error> {
     let mut db = connect().await?;
     let path: String = db.query_one("SHOW search_path", &[]).await?.get(0);
@@ -188,7 +188,7 @@ async fn locked(
     schema: &str,
     app: &'static [Migration],
     views: &str,
-    atoms: &[String],
+    atoms: &[(String, String)],
 ) -> Result<Vec<String>, Error> {
     let known = known(db, app).await?;
     let mut done = vec![];
@@ -237,9 +237,14 @@ async fn locked(
     }
     let tx = db.transaction().await?;
     if !atoms.is_empty() {
+        let names: Vec<&str> = atoms.iter().map(|(a, _)| a.as_str()).collect();
+        let rules: Vec<&str> = atoms.iter().map(|(_, r)| r.as_str()).collect();
         tx.execute(
-            "INSERT INTO c1_known_atoms(atom) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
-            &[&atoms],
+            "INSERT INTO c1_known_atoms(atom, rule)
+             SELECT a, r FROM unnest($1::text[], $2::text[]) AS t(a, r)
+             ON CONFLICT(atom) DO UPDATE SET rule = excluded.rule
+             WHERE c1_known_atoms.rule IS DISTINCT FROM excluded.rule",
+            &[&names, &rules],
         )
         .await?;
     }

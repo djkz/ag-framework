@@ -198,24 +198,63 @@ impl<'b, M> Stand<'b, M> {
     }
 }
 
-/// A row with a status. It answers once for every command that makes or changes
-/// it: on the page, and again under the lock.
-pub trait Steps<M: Resource>: Keyed {
+/// The closed transition graph of a row with a status. Declared once per row
+/// type, checked statically at plan compile time and on every landing write.
+pub trait Transitions: Keyed
+where
+    Self::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize,
+{
+    type Standing: Copy + PartialEq + crate::fsm::Finite + serde::Serialize;
+    /// Every `(from, to)` standing edge that `step` may perform.
+    /// `None` as `from` creates a new row; `Some(s)` changes an existing row
+    /// standing at `s` (including self-loops `(Some(s), s)`).
+    fn transitions(step: Self::Step) -> &'static [(Option<Self::Standing>, Self::Standing)];
+    fn standing(&self) -> Self::Standing;
+}
+
+/// A row with a status. Its transition graph answers once for every command
+/// that makes or changes it: on the page, under the lock, and on landing.
+pub trait Steps<M: Resource>: Transitions
+where
+    Self::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom>,
+{
     /// The row it belongs to.
     type Under: Keyed;
-    type Standing: Copy + PartialEq;
+    /// Parent-level gate checked before any step on this row.
+    fn open_under(_under: &Self::Under, _step: Self::Step) -> Result<(), M::Refusal> {
+        Ok(())
+    }
+    /// Optional row-level gate checked alongside the transition table.
+    fn open_row(&self, _step: Self::Step) -> Result<(), M::Refusal> {
+        Ok(())
+    }
+    /// Refusal when an existing row's standing has no outgoing edge for a step.
+    fn closed(standing: Self::Standing) -> M::Refusal;
     /// May this step be taken here? `at` is None for a row that is still to be
     /// made. `DENIED` takes the control away. Any other reason keeps an edit that
     /// is already open and says why it cannot be sent.
-    fn open(at: Option<&Self>, under: &Self::Under, step: Self::Step) -> Result<(), M::Refusal>;
-    fn standing(&self) -> Self::Standing;
-    /// The steps that lead to this standing. A save that leaves a row here has to
-    /// have asked for one of them, so no command can skip what the step asks.
-    fn reached_by(standing: Self::Standing) -> &'static [Self::Step];
+    fn open(at: Option<&Self>, under: &Self::Under, step: Self::Step) -> Result<(), M::Refusal> {
+        Self::open_under(under, step)?;
+        if let Some(row) = at {
+            row.open_row(step)?;
+        }
+        let from = at.map(Self::standing);
+        if Self::transitions(step).iter().any(|&(f, _)| f == from) {
+            Ok(())
+        } else {
+            Err(match from {
+                Some(standing) => Self::closed(standing),
+                None => M::DENIED,
+            })
+        }
+    }
 }
 /// What the facts behind a command say about a step, such as the terms agreed
 /// with one customer.
-pub trait Asks<M: Resource, T: Steps<M>> {
+pub trait Asks<M: Resource, T: Steps<M>>
+where
+    T::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom>,
+{
     fn may(&self, under: &T::Under, step: T::Step) -> Result<(), M::Refusal>;
 }
 
@@ -293,11 +332,15 @@ impl<M: Resource, C> WithFacts<M, M::Change> for Mapped<'_, M, C> {
 }
 
 /// The first step that is not open here, if any.
-fn steps_open<'a, M: Resource, C, B: Steps<M, Step: Copy>>(
+fn steps_open<'a, M: Resource, C, B>(
     at: Option<&B>,
     under: &B::Under,
     steps: &[B::Step],
-) -> Option<Next<'a, M, C>> {
+) -> Option<Next<'a, M, C>>
+where
+    B: Steps<M>,
+    B::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom>,
+{
     let reason = steps.iter().find_map(|&s| B::open(at, under, s).err())?;
     Some(match reason == M::DENIED {
         true => Next::Done(Err(reason)),
@@ -563,7 +606,6 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
     pub fn on_step_with<A, B, I>(
         parent: A::Key,
         row: B::Key,
-        steps: &'static [B::Step],
         label: &'static str,
         policy: Policy<M::Atom>,
         command: &'a I,
@@ -572,11 +614,17 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
     where
         A: Wire + Keyed<Key: Into<uuid::Uuid> + Send + 'static, Step = ()> + Send,
         B: Wire + Keyed<Key: Into<uuid::Uuid> + Send + 'static> + Steps<M, Under = A> + Send,
-        B::Step: Copy + Into<M::Atom> + Send + Sync,
+        B::Step:
+            Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom> + Send + Sync,
         M: HasRows<A> + HasRows<B>,
         I: Load<M, Change = C, Facts: Asks<M, B>>,
         C: Checks<M, (FactSet<I::Facts>, A, B)> + crate::Effect<M, Row = B>,
     {
+        let steps = command.steps();
+        debug_assert!(
+            !steps.is_empty() && steps.iter().all(|s| I::STEPS.contains(s)),
+            "Operation::steps() must be a non-empty subset of Operation::STEPS"
+        );
         let keys = vec![RowKey::of::<M, A>(parent), RowKey::of::<M, B>(row)];
         Self::over(keys, label, policy, move |stand, _| {
             let a = stand.row::<A>(parent)?.into_owned();
@@ -609,7 +657,6 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
     /// ```
     pub fn begin_with<A, B, I>(
         parent: A::Key,
-        steps: &'static [B::Step],
         label: &'static str,
         policy: Policy<M::Atom>,
         command: &'a I,
@@ -618,11 +665,17 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
     where
         A: Wire + Keyed<Key: Into<uuid::Uuid> + Send + 'static, Step = ()> + Send,
         B: Wire + Steps<M, Under = A>,
-        B::Step: Copy + Into<M::Atom> + Send + Sync,
+        B::Step:
+            Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom> + Send + Sync,
         M: HasRows<A> + HasRows<B>,
         I: Load<M, Change = C, Facts: Asks<M, B>>,
         C: Checks<M, (FactSet<I::Facts>, A)> + crate::Effect<M, Row = B>,
     {
+        let steps = command.steps();
+        debug_assert!(
+            !steps.is_empty() && steps.iter().all(|s| I::STEPS.contains(s)),
+            "Operation::steps() must be a non-empty subset of Operation::STEPS"
+        );
         let keys = vec![RowKey::of::<M, A>(parent)];
         Self::over(keys, label, policy, move |stand, _| {
             let a = stand.row::<A>(parent)?.into_owned();
@@ -635,28 +688,31 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
         })
         .taking::<B>(steps)
     }
-    /// The person needs the right to each step, and the saved row has to stand
-    /// where one of them leads.
+    /// The person needs the right to each step, and the saved row must land on
+    /// an exact `(was, now)` edge declared for one of those steps.
     fn taking<B>(mut self, steps: &'static [B::Step]) -> Self
     where
         B: Wire + Steps<M>,
-        B::Step: Copy + Into<M::Atom>,
+        B::Step: Copy + PartialEq + crate::fsm::Finite + serde::Serialize + Into<M::Atom> + Sync,
     {
         self.policy.steps = steps.iter().map(|&s| s.into()).collect();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let named = self.policy.steps.clone();
             self.landing = Some(Box::new(move |was, now| {
                 let read = |v| serde_json::from_value::<B>(v).map_err(|e| e.to_string());
                 let was = was.map(read).transpose()?.map(|row| row.standing());
                 let now = read(now)?.standing();
-                let leads: Vec<M::Atom> = B::reached_by(now).iter().map(|&s| s.into()).collect();
-                if was == Some(now) || leads.iter().any(|a| named.contains(a)) {
+                if steps
+                    .iter()
+                    .any(|&s| B::transitions(s).contains(&(was, now)))
+                {
                     return Ok(());
                 }
-                let leads = serde_json::to_string(&leads).unwrap_or_default();
+                let was = serde_json::to_string(&was).unwrap_or_default();
+                let now = serde_json::to_string(&now).unwrap_or_default();
+                let named = serde_json::to_string(steps).unwrap_or_default();
                 Err(format!(
-                    "leaves the row in a standing it did not ask for. Name a step that leads there: {leads}"
+                    "leaves the row at {was} -> {now}, which is not declared for steps {named}"
                 ))
             }));
         }

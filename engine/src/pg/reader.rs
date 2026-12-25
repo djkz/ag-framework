@@ -23,6 +23,10 @@ pub(super) struct Plan {
     atoms: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     atom_grants: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    step_graphs: std::collections::BTreeMap<&'static str, StepGraph>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enums: Vec<EnumBinding>,
     #[serde(skip)]
     schema: &'static [Binding],
     pub(super) identities: identity::Identities,
@@ -367,16 +371,51 @@ impl Plan {
                 grant::stores(M::SCHEMA, &shape, contract)?;
             }
         }
+        let mut step_graphs = std::collections::BTreeMap::new();
+        for row in &rows {
+            if let Some(graph) = row.step_graph() {
+                let relation = row.relation();
+                let commands: Vec<(&str, &[String])> = contracts
+                    .iter()
+                    .filter(|c| c.relation == relation)
+                    .map(|c| (c.action, c.steps.as_slice()))
+                    .collect();
+                graph.verify(relation, &commands)?;
+                step_graphs.insert(relation, graph.clone());
+            }
+        }
+        let enums = M::enums();
+        let mut seen_enums = BTreeSet::new();
+        for binding in &enums {
+            identifier(binding.sql)?;
+            if !seen_enums.insert(binding.sql) {
+                return Err(
+                    format!("Duplicate Store::enums() binding for `{}`", binding.sql).into(),
+                );
+            }
+        }
         let atoms = M::ATOMS
             .iter()
             .map(atom)
             .collect::<Result<Vec<_>, Error>>()?;
+        let atom_grants = M::atom_grants();
+        if !atom_grants.is_empty() {
+            for atom in &atoms {
+                if !atom_grants.contains_key(atom) {
+                    return Err(
+                        format!("Atom `{atom}` is missing from Store::atom_grants()").into(),
+                    );
+                }
+            }
+        }
         Ok(Self {
             updates,
             counts: M::COUNTS,
             sources,
             atoms,
-            atom_grants: M::atom_grants(),
+            atom_grants,
+            step_graphs,
+            enums,
             resource: M::NAME,
             schema: M::SCHEMA,
             triggers: M::TRIGGERS,
@@ -634,17 +673,26 @@ impl Plan {
         };
         // Prepare the real query without executing it or disclosing an actor's rows.
         if covered {
+            schema::verify_enums(&tx, &self.enums).await?;
             if !self.atoms.is_empty() {
-                let known: BTreeSet<String> = tx
-                    .query("SELECT atom FROM c1_known_atoms", &[])
+                let known: std::collections::BTreeMap<String, String> = tx
+                    .query("SELECT atom, rule FROM c1_known_atoms", &[])
                     .await?
                     .into_iter()
-                    .map(|r| r.get(0))
+                    .map(|r| (r.get(0), r.get(1)))
                     .collect();
                 for atom in &self.atoms {
-                    if !known.contains(atom) {
+                    let Some(db_rule) = known.get(atom) else {
                         return Err(format!(
                             "Atom `{atom}` is missing from c1_known_atoms. Run ./kit migrate."
+                        )
+                        .into());
+                    };
+                    if let Some(expected) = self.atom_grants.get(atom)
+                        && db_rule != expected
+                    {
+                        return Err(format!(
+                            "Atom `{atom}` rule in c1_known_atoms ({db_rule:?}) differs from Store::atom_grants() ({expected:?}). Run ./kit migrate."
                         )
                         .into());
                     }

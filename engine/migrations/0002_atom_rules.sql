@@ -1,0 +1,1 @@
+ALTER TABLE c1_known_atoms ADD COLUMN IF NOT EXISTS rule text NOT NULL DEFAULT '';

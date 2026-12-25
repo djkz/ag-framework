@@ -37,12 +37,20 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
                     }
                 )
             });
-        let step = match input.attrs.iter().find(|a| a.path().is_ident("steps")) {
+        let (step, step_graph) = match input.attrs.iter().find(|a| a.path().is_ident("steps")) {
             Some(a) => match a.parse_args::<syn::Type>() {
-                Ok(step) => quote!(#step),
+                Ok(step) => (
+                    quote!(#step),
+                    quote! {
+                        #[cfg(not(target_arch="wasm32"))]
+                        fn step_graph() -> Option<::c1::pg::StepGraph> {
+                            Some(::c1::pg::StepGraph::of::<Self>())
+                        }
+                    },
+                ),
                 Err(e) => return e.into_compile_error().into(),
             },
-            None => quote!(()),
+            None => (quote!(()), quote!()),
         };
         let mut methods = vec![];
         let mut rules = vec![];
@@ -84,6 +92,7 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
                 const CALCULATIONS: &'static [::c1::Calculation] = &[#(#rules),*];
                 type Key = #ty;
                 type Step = #step;
+                #step_graph
                 #[cfg(not(target_arch="wasm32"))]
                 fn fields() -> Vec<::c1::pg::RowField> { vec![#(#columns),*] }
                 #[cfg(not(target_arch="wasm32"))]

@@ -3,6 +3,90 @@ use super::{Db, Error, connect, reader::identifier};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// Maps a Postgres `ENUM` type in the app's schema to a finite Rust enum so
+/// `./kit db-check` and startup refuse any drift in either direction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EnumBinding {
+    pub sql: &'static str,
+    pub labels: Vec<String>,
+}
+impl EnumBinding {
+    pub fn of<E: crate::fsm::Finite + serde::Serialize>(sql: &'static str) -> Self {
+        let labels = E::ALL
+            .iter()
+            .map(|v| {
+                serde_json::to_value(v)
+                    .ok()
+                    .and_then(|j| j.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self { sql, labels }
+    }
+}
+
+pub(super) fn check_enum_parity(
+    actual: &BTreeMap<String, Vec<String>>,
+    declared: &[EnumBinding],
+) -> Result<(), Error> {
+    use std::collections::BTreeSet;
+    let mut expected: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    expected.insert("c1_reach", vec!["own", "whole"]);
+    for binding in declared {
+        if expected
+            .insert(
+                binding.sql,
+                binding.labels.iter().map(String::as_str).collect(),
+            )
+            .is_some()
+        {
+            return Err(format!("Duplicate Store::enums() binding for `{}`", binding.sql).into());
+        }
+    }
+    for (sql, want) in &expected {
+        let Some(have) = actual.get(*sql) else {
+            return Err(format!("Postgres enum `{sql}` does not exist in this schema").into());
+        };
+        let want_set: BTreeSet<&str> = want.iter().copied().collect();
+        let have_set: BTreeSet<&str> = have.iter().map(String::as_str).collect();
+        let missing: Vec<&str> = want_set.difference(&have_set).copied().collect();
+        let extra: Vec<&str> = have_set.difference(&want_set).copied().collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            return Err(format!(
+                "Postgres enum `{sql}` disagrees with Rust enum (missing in DB: {missing:?}, extra in DB: {extra:?})"
+            )
+            .into());
+        }
+    }
+    for name in actual.keys() {
+        if !expected.contains_key(name.as_str()) {
+            return Err(
+                format!("Postgres enum `{name}` has no Rust binding in Store::enums()").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn verify_enums(tx: &Db<'_>, declared: &[EnumBinding]) -> Result<(), Error> {
+    let mut actual = BTreeMap::new();
+    for row in tx
+        .query(
+            "SELECT t.typname::text, array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
+             FROM pg_type t JOIN pg_enum e ON e.enumtypid=t.oid
+             WHERE t.typnamespace=current_schema()::regnamespace
+             GROUP BY t.typname ORDER BY t.typname",
+            &[],
+        )
+        .await?
+    {
+        let name: String = row.try_get(0)?;
+        let labels: Vec<String> = row.try_get(1)?;
+        actual.insert(name, labels);
+    }
+    check_enum_parity(&actual, declared)
+}
+
 #[derive(serde::Serialize, Debug, PartialEq)]
 pub struct Physical<S> {
     pub name: S,
@@ -492,5 +576,53 @@ mod tests {
         );
         step.parameters = vec![Parameter::of::<Vec<uuid::Uuid>>("ids")];
         check_parameters(&[items::BINDING], &step).unwrap();
+    }
+    #[test]
+    fn pg_enum_parity_catches_missing_extra_and_unbound_enums() {
+        #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, crate::fsm::Finite)]
+        #[serde(rename_all = "snake_case")]
+        enum DemoStep {
+            Open,
+            Cancel,
+        }
+        let mut actual = BTreeMap::new();
+        actual.insert("c1_reach".into(), vec!["own".into(), "whole".into()]);
+        actual.insert("demo_step".into(), vec!["open".into(), "cancel".into()]);
+        let binding = EnumBinding::of::<DemoStep>("demo_step");
+
+        // Unbound PG enum fails.
+        assert!(
+            check_enum_parity(&actual, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("no Rust binding")
+        );
+        // Matching enum passes.
+        check_enum_parity(&actual, std::slice::from_ref(&binding)).unwrap();
+
+        // Missing label in Postgres fails.
+        let mut missing = actual.clone();
+        missing.insert("demo_step".into(), vec!["open".into()]);
+        let err = check_enum_parity(&missing, std::slice::from_ref(&binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing in DB") && err.contains("cancel"),
+            "{err}"
+        );
+
+        // Extra label in Postgres fails.
+        let mut extra = actual.clone();
+        extra.insert(
+            "demo_step".into(),
+            vec!["open".into(), "cancel".into(), "stale".into()],
+        );
+        let err = check_enum_parity(&extra, std::slice::from_ref(&binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("extra in DB") && err.contains("stale"),
+            "{err}"
+        );
     }
 }

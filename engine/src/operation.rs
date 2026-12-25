@@ -11,6 +11,13 @@ use uuid::Uuid;
 
 pub trait Operation<M: Resource>: Sized {
     type Change: Effect<M>;
+    /// Maximum set of steps this command may take on a stepped row. Required for
+    /// every command targeting a `#[steps(...)]` row and verified statically.
+    const STEPS: &'static [<<Self::Change as Effect<M>>::Row as Keyed>::Step] = &[];
+    /// Active steps for this command instance (must be a subset of `Self::STEPS`).
+    fn steps(&self) -> &'static [<<Self::Change as Effect<M>>::Row as Keyed>::Step] {
+        Self::STEPS
+    }
     /// Opt into Current when confirming a prefilled answer is itself an action.
     const SUBMIT: crate::form::Submit = crate::form::Submit::Changed;
     #[cfg(not(target_arch = "wasm32"))]
@@ -287,6 +294,10 @@ pub struct Contract {
     /// Its rows have a status, so a command that makes or changes one names a step.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) stepped: bool,
+    /// Steps declared on this command when targeting a stepped row.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
     /// Reads the row back once it is saved, to see where it stands.
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
@@ -363,6 +374,21 @@ impl Contract {
         T::Change: Persist<M>,
     {
         use std::any::type_name;
+        let stepped = std::any::TypeId::of::<<<T::Change as Effect<M>>::Row as Keyed>::Step>()
+            != std::any::TypeId::of::<()>();
+        let steps = if stepped {
+            T::STEPS
+                .iter()
+                .map(|step| {
+                    serde_json::to_value(step)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         Self {
             action,
             submit: T::SUBMIT,
@@ -374,8 +400,8 @@ impl Contract {
             receipt: type_name::<<<T::Change as Effect<M>>::Row as Keyed>::Key>(),
             result: type_name::<<T::Change as Effect<M>>::Row>(),
             relation: <M as HasRows<<T::Change as Effect<M>>::Row>>::RELATION,
-            stepped: std::any::TypeId::of::<<<T::Change as Effect<M>>::Row as Keyed>::Step>()
-                != std::any::TypeId::of::<()>(),
+            stepped,
+            steps,
             landed: None,
             receipt_check: <T::Change as Effect<M>>::RECEIPT_CHECK,
             field,

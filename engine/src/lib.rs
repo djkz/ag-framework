@@ -22,7 +22,7 @@ pub use operation::{
     Checked, Contract, Dispatch, DraftBinding, Effect, Field, Inputs, Operation, RowVersion, Was,
 };
 mod policy;
-pub use policy::{Action, Asks, Permissions, Policy, Reach, Steps};
+pub use policy::{Action, Asks, Permissions, Policy, Reach, Steps, Transitions};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoAction {}
