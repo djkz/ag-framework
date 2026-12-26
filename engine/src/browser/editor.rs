@@ -388,7 +388,17 @@ impl<M: Screen> Controls<M> {
     ) -> Option<CommandForm<M>> {
         let app = self.0;
         let bound = match current {
-            Some(cmd) if on_page(&cmd) => Some(self.bind(None, None, cmd)?),
+            Some(cmd) if on_page(&cmd) => {
+                #[cfg(feature = "check-mounts")]
+                if cmd.submission() != crate::form::Submit::Current {
+                    wasm_bindgen::throw_str(&format!(
+                        "{}: exact controls.action({}) requires const SUBMIT = Submit::Current",
+                        M::NAME,
+                        cmd.name()
+                    ));
+                }
+                Some(self.bind(None, None, cmd)?)
+            }
             Some(_) => return None,
             None => None,
         };
@@ -437,9 +447,31 @@ impl<M: Screen> Controls<M> {
             app,
             exact: true,
             same_record: None,
-            initial: StoredValue::new(initial),
+            initial: {
+                #[cfg(feature = "check-mounts")]
+                if initial.submission() != crate::form::Submit::Current {
+                    wasm_bindgen::throw_str(&format!(
+                        "{}: exact controls.action({}) requires const SUBMIT = Submit::Current",
+                        M::NAME,
+                        initial.name()
+                    ));
+                }
+                StoredValue::new(initial)
+            },
             blocked: None,
         })
+    }
+    /// Submit a one-shot command (such as claiming a freshly staged blob) directly
+    /// through the live replica outbox without opening an interactive `Draft`.
+    /// Returns `true` if accepted into the outbox.
+    pub fn submit_command(self, command: M::Command) -> bool {
+        let Some(target) = self.0.target else {
+            return false;
+        };
+        !matches!(
+            self.0.submit(At { target, command }, false),
+            super::replica::Submitted::No
+        )
     }
 }
 impl<M: Screen> CommandForm<M> {

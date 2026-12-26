@@ -209,6 +209,7 @@ impl Guard {
             requires: None,
             absent: None,
             scope: "guard",
+            across: None,
             returning: None,
             owner: None,
             key: "id",
@@ -349,11 +350,35 @@ pub(super) fn stores(
     Ok(())
 }
 
+fn record_across_targets(
+    contract: &Contract,
+    table: &str,
+    row_json: &Value,
+    out: &mut Vec<(&'static str, &'static str, Uuid)>,
+) {
+    let base = table.strip_prefix("read_").unwrap_or(table);
+    for stmt in &contract.statements {
+        if let Some((ct, cc)) = stmt.across
+            && ct == base
+            && let Some(id) = row_json
+                .get(cc)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Uuid>().ok())
+        {
+            let entry = (ct, cc, id);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+}
+
 pub(super) async fn locked(
     db: &Db<'_>,
     session: &Session,
     contract: &Contract,
     keys: &[crate::policy::RowKey],
+    across_targets: &mut Vec<(&'static str, &'static str, Uuid)>,
 ) -> Result<Option<Vec<Value>>, Error> {
     let guards = contract
         .statements
@@ -390,7 +415,11 @@ pub(super) async fn locked(
         #[cfg(debug_assertions)]
         super::trace::statement(plan, &result);
         match result? {
-            Some(row) => rows.push(codec::row_to_json(&row, 0)?),
+            Some(row) => {
+                let json = codec::row_to_json(&row, 0)?;
+                record_across_targets(contract, plan.table, &json, across_targets);
+                rows.push(json);
+            }
             // Without the first there is nothing to stand on.
             None if rows.is_empty() => return Ok(None),
             None => rows.push(Value::Null),
@@ -437,14 +466,15 @@ pub(super) fn compile<M: Store>(
             )
             .into());
         }
-        let sees = match spec.probe() && reader::owned::<M>(spec.view()) {
+        let sees = match !spec.is_across() && spec.probe() && reader::owned::<M>(spec.view()) {
             true => Some(reader::atom(&M::SEES)?),
             false => None,
         };
         // The table alone cannot say that a row is for somebody else.
         let table = spec.table();
-        let addressed =
-            spec.probe() && reader::addressed::<M>(table.strip_prefix("read_").unwrap_or(table));
+        let addressed = !spec.is_across()
+            && spec.probe()
+            && reader::addressed::<M>(table.strip_prefix("read_").unwrap_or(table));
         if addressed && spec.view().is_empty() {
             let step = format!("{}.{name}", action.action);
             return Err(
@@ -474,6 +504,75 @@ pub(super) fn compile<M: Store>(
         sql.step = name;
         sql.parameters = parameters;
         sql.over = over;
+        if let Some((crossing_table, crossing_col)) = sql.across {
+            if M::SCHEMA.is_empty() {
+                return Err(format!(
+                    "{}.{}: .across({crossing_table}.{crossing_col}) requires Store::SCHEMA",
+                    action.action, name
+                )
+                .into());
+            }
+            let cross = M::SCHEMA
+                .iter()
+                .find(|t| !t.view && t.name == crossing_table)
+                .ok_or_else(|| {
+                    format!(
+                        "{}.{}: .across({crossing_table}.{crossing_col}) references unknown base table {crossing_table}",
+                        action.action, name
+                    )
+                })?;
+            let col = cross
+                .fields
+                .iter()
+                .find(|f| f.name == crossing_col)
+                .ok_or_else(|| {
+                    format!(
+                        "{}.{}: .across({crossing_table}.{crossing_col}) references unknown column",
+                        action.action, name
+                    )
+                })?;
+            if col.parent != Some("targets") {
+                return Err(format!(
+                    "{}.{}: .across({crossing_table}.{crossing_col}) requires a foreign key to targets(id)",
+                    action.action, name
+                )
+                .into());
+            }
+            let locked_crossing = steps.iter().any(|prior| {
+                prior.across.is_none()
+                    && matches!(prior.operation, "lock" | "lock_many" | "lock_under")
+                    && prior.table.strip_prefix("read_").unwrap_or(prior.table) == crossing_table
+                    && prior.columns.contains(&crossing_col)
+            });
+            if !locked_crossing {
+                return Err(format!(
+                    "{}.{}: .across({crossing_table}.{crossing_col}) requires locking {crossing_table} (projecting {crossing_col}) in this workspace first",
+                    action.action, name
+                )
+                .into());
+            }
+            if sql.numbered.is_some() || matches!(sql.operation, "insert" | "exists") {
+                return Err(format!(
+                    "{}.{}: .across({crossing_table}.{crossing_col}) supports only lock/lock_many/lock_under/update (target-scoped name holds required for insert/exists/AfterMax)",
+                    action.action, name
+                )
+                .into());
+            }
+            if sql.operation == "update" {
+                let locked_target_row = steps.iter().any(|prior| {
+                    prior.across == Some((crossing_table, crossing_col))
+                        && matches!(prior.operation, "lock" | "lock_many" | "lock_under")
+                        && prior.table == sql.table
+                });
+                if !locked_target_row {
+                    return Err(format!(
+                        "{}.{}: update().across({crossing_table}.{crossing_col}) on {} requires locking {} with the same .across() first",
+                        action.action, name, sql.table, sql.table
+                    )
+                    .into());
+                }
+            }
+        }
         schema::bind::<M>(&sql).map_err(|e| format!("{}.{}: {e}", action.action, name))?;
         if !M::SCHEMA.is_empty() {
             identities
@@ -498,7 +597,10 @@ pub(super) fn compile<M: Store>(
     // A write under a parent stands on that parent, or created it just before.
     // Only a row an action stands on is asked whose it is. Another row that shares
     // its key, such as the account's selling terms, says nothing about that.
-    for s in steps.iter().filter(|s| !M::SCHEMA.is_empty() && !s.probe()) {
+    for s in steps
+        .iter()
+        .filter(|s| !M::SCHEMA.is_empty() && !s.probe() && s.across.is_none())
+    {
         for p in &s.parameters {
             let key = p.name;
             if s.owner != Some(key) && !under_an_owner(M::SCHEMA, s.table, key) {
@@ -536,6 +638,8 @@ pub(super) fn compile<M: Store>(
 pub struct Admission<'a, 'db> {
     pub(super) db: &'a Db<'db>,
     pub(super) guards: Vec<crate::policy::RowKey>,
+    pub(super) scoped_guards: Vec<(Uuid, crate::policy::RowKey)>,
+    pub(super) across_targets: Vec<(&'static str, &'static str, Uuid)>,
     pub(super) scope: &'a Scope,
     pub(super) contract: &'a Contract,
 }
@@ -574,25 +678,36 @@ impl Admission<'_, '_> {
             .receipt())
     }
 }
-/// A key of a type the action holds must be one of the rows it holds.
+/// A key of a type the action holds in `target` must be one of the rows it holds in `target`.
 fn same_rows(
     plan: &Compiled,
     values: &Value,
-    guards: &[crate::policy::RowKey],
+    target: Uuid,
+    guards: &[(Uuid, crate::policy::RowKey)],
 ) -> Result<(), Error> {
     for param in &plan.parameters {
         if plan.child_of.is_some_and(|(_, field)| field == param.name) {
             // check() already matched this key to a fresh insert.
             continue;
         }
-        let keys: Vec<_> = guards
-            .iter()
-            .filter(|key| key.brand.accepts(param.type_id))
-            .collect();
-        if keys.is_empty() {
+        if plan.across.is_some() && param.name == "across_target" {
             continue;
         }
-        let allowed = |v: &Value| keys.iter().any(|key| *v == serde_json::json!(key.id));
+        let keys: Vec<_> = guards
+            .iter()
+            .filter(|(t, key)| *t == target && key.brand.accepts(param.type_id))
+            .collect();
+        if keys.is_empty() {
+            if plan.across.is_some() && plan.operation == "update" && param.name == "id" {
+                return Err(format!(
+                    "{}.{} requires a locked row in target workspace before .across() update",
+                    plan.table, param.name
+                )
+                .into());
+            }
+            continue;
+        }
+        let allowed = |v: &Value| keys.iter().any(|(_, key)| *v == serde_json::json!(key.id));
         let ok = if param.many {
             values[param.name]
                 .as_array()
@@ -619,7 +734,8 @@ fn same_rows(
 /// ```
 pub struct Probe<'a, 'db, M, C> {
     admission: &'a Admission<'a, 'db>,
-    keys: Vec<crate::policy::RowKey>,
+    keys: Vec<(Uuid, crate::policy::RowKey)>,
+    across_targets: Vec<(&'static str, &'static str, Uuid)>,
     probed: bool,
     missed: bool,
     marker: std::marker::PhantomData<(M, C)>,
@@ -647,16 +763,20 @@ impl Admission<'_, '_> {
             missed: false,
             admission: self,
             keys: Default::default(),
+            across_targets: Default::default(),
             marker: std::marker::PhantomData,
         };
         let facts = input.load(&mut probe).await?;
         let Probe {
             keys,
+            across_targets,
             probed,
             missed,
             ..
         } = probe;
-        self.guards.extend(keys);
+        self.guards.extend(keys.iter().map(|(_, k)| *k));
+        self.scoped_guards.extend(keys);
+        self.across_targets.extend(across_targets);
         Ok((facts, missed || !probed))
     }
     fn statement<K: 'static>(
@@ -677,18 +797,52 @@ impl Admission<'_, '_> {
         plan.check_output::<K>()?;
         Ok(plan)
     }
+    fn resolve_target<'a>(
+        &'a self,
+        plan: &Compiled,
+        values: &Value,
+        params: &'a std::collections::BTreeMap<&'static str, PgValue>,
+        extra_across: &[(&'static str, &'static str, Uuid)],
+    ) -> Result<(Uuid, &'a (dyn ToSql + Sync)), Error> {
+        if let Some((ct, cc)) = plan.across {
+            let target = serde_json::from_value::<Uuid>(values["across_target"].clone())?;
+            let allowed = self.across_targets.contains(&(ct, cc, target))
+                || extra_across.contains(&(ct, cc, target));
+            if !allowed {
+                return Err(format!(
+                    "{}.{}: across_target does not match any locked {ct}.{cc}",
+                    plan.table, plan.step
+                )
+                .into());
+            }
+            let arg = params
+                .get("across_target")
+                .ok_or_else(|| {
+                    format!(
+                        "Missing parameter across_target for {}.{}",
+                        plan.table, plan.step
+                    )
+                })?
+                .as_ref();
+            Ok((target, arg))
+        } else {
+            Ok((self.scope.target, &self.scope.target))
+        }
+    }
     async fn execute(
         &self,
         values: Value,
         params: &std::collections::BTreeMap<&'static str, PgValue>,
         plan: &Compiled,
         issued: &[(&'static str, Uuid)],
+        extra_across: &[(&'static str, &'static str, Uuid)],
     ) -> Result<Option<tokio_postgres::Row>, Error> {
         let auth = self;
         plan.check(&values, issued)?;
-        same_rows(plan, &values, &auth.guards)?;
+        let (target_uuid, target_arg) = auth.resolve_target(plan, &values, params, extra_across)?;
+        same_rows(plan, &values, target_uuid, &auth.scoped_guards)?;
         for (hold, names) in &plan.hold {
-            let mut args: Vec<&(dyn ToSql + Sync)> = vec![&auth.scope.target];
+            let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
             for name in names {
                 let param = params.get(name).ok_or_else(|| {
                     format!("Missing parameter {name} for hold on {}", plan.table)
@@ -697,7 +851,7 @@ impl Admission<'_, '_> {
             }
             auth.db.execute(hold, &args).await?;
         }
-        let mut args: Vec<&(dyn ToSql + Sync)> = vec![&auth.scope.target];
+        let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
         for name in &plan.bindings {
             let param = params.get(name).ok_or_else(|| {
                 format!("Missing parameter {name} for {}.{}", plan.table, plan.step)
@@ -726,12 +880,14 @@ impl Admission<'_, '_> {
         params: &std::collections::BTreeMap<&'static str, PgValue>,
         plan: &Compiled,
         issued: &[(&'static str, Uuid)],
+        extra_across: &[(&'static str, &'static str, Uuid)],
     ) -> Result<Vec<tokio_postgres::Row>, Error> {
         let auth = self;
         plan.check(&values, issued)?;
-        same_rows(plan, &values, &auth.guards)?;
+        let (target_uuid, target_arg) = auth.resolve_target(plan, &values, params, extra_across)?;
+        same_rows(plan, &values, target_uuid, &auth.scoped_guards)?;
         for (hold, names) in &plan.hold {
-            let mut args: Vec<&(dyn ToSql + Sync)> = vec![&auth.scope.target];
+            let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
             for name in names {
                 let param = params.get(name).ok_or_else(|| {
                     format!("Missing parameter {name} for hold on {}", plan.table)
@@ -740,7 +896,7 @@ impl Admission<'_, '_> {
             }
             auth.db.execute(hold, &args).await?;
         }
-        let mut args: Vec<&(dyn ToSql + Sync)> = vec![&auth.scope.target];
+        let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
         for name in &plan.bindings {
             let param = params.get(name).ok_or_else(|| {
                 format!("Missing parameter {name} for {}.{}", plan.table, plan.step)
@@ -796,21 +952,42 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
         let id = serde_json::from_value::<Uuid>(values["id"].clone())?;
-        let Some(row) = self.admission.execute(values, &params, plan, &[]).await? else {
+        let target_uuid = if plan.across.is_some() {
+            serde_json::from_value::<Uuid>(values["across_target"].clone())?
+        } else {
+            self.admission.scope.target
+        };
+        let Some(row) = self
+            .admission
+            .execute(values, &params, plan, &[], &self.across_targets)
+            .await?
+        else {
             self.probed = true;
             self.missed = true;
             return Ok(None);
         };
-        let row: T = serde_json::from_value(codec::row_to_json(&row, 0)?)?;
+        let json = codec::row_to_json(&row, 0)?;
+        if plan.across.is_none() {
+            record_across_targets(
+                self.admission.contract,
+                plan.table,
+                &json,
+                &mut self.across_targets,
+            );
+        }
+        let row: T = serde_json::from_value(json)?;
         if row.key().into() != id {
             return Err("Locked row identity mismatch".into());
         }
         self.probed = true;
-        self.keys.push(crate::policy::RowKey {
-            id,
-            relation: plan.table,
-            brand: Brand::of::<T::Key>(),
-        });
+        self.keys.push((
+            target_uuid,
+            crate::policy::RowKey {
+                id,
+                relation: plan.table,
+                brand: Brand::of::<T::Key>(),
+            },
+        ));
         Ok(Some(row))
     }
     /// Lock every requested row by ID in canonical `id` order. A missing or
@@ -824,17 +1001,31 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
+        let target_uuid = if plan.across.is_some() {
+            serde_json::from_value::<Uuid>(values["across_target"].clone())?
+        } else {
+            self.admission.scope.target
+        };
         let requested: std::collections::BTreeSet<Uuid> =
             serde_json::from_value::<Vec<Uuid>>(values["ids"].clone())?
                 .into_iter()
                 .collect();
         let raw_rows = self
             .admission
-            .execute_many(values, &params, plan, &[])
+            .execute_many(values, &params, plan, &[], &self.across_targets)
             .await?;
         let mut rows = Vec::with_capacity(raw_rows.len());
         for raw in &raw_rows {
-            rows.push(serde_json::from_value::<T>(codec::row_to_json(raw, 0)?)?);
+            let json = codec::row_to_json(raw, 0)?;
+            if plan.across.is_none() {
+                record_across_targets(
+                    self.admission.contract,
+                    plan.table,
+                    &json,
+                    &mut self.across_targets,
+                );
+            }
+            rows.push(serde_json::from_value::<T>(json)?);
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &rows {
@@ -842,11 +1033,14 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
             if !requested.contains(&id) || !seen.insert(id) {
                 return Err("Locked row identity mismatch".into());
             }
-            self.keys.push(crate::policy::RowKey {
-                id,
-                relation: plan.table,
-                brand: Brand::of::<T::Key>(),
-            });
+            self.keys.push((
+                target_uuid,
+                crate::policy::RowKey {
+                    id,
+                    relation: plan.table,
+                    brand: Brand::of::<T::Key>(),
+                },
+            ));
         }
         self.probed = true;
         if seen.len() != requested.len() {
@@ -864,13 +1058,27 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
+        let target_uuid = if plan.across.is_some() {
+            serde_json::from_value::<Uuid>(values["across_target"].clone())?
+        } else {
+            self.admission.scope.target
+        };
         let raw_rows = self
             .admission
-            .execute_many(values, &params, plan, &[])
+            .execute_many(values, &params, plan, &[], &self.across_targets)
             .await?;
         let mut rows = Vec::with_capacity(raw_rows.len());
         for raw in &raw_rows {
-            rows.push(serde_json::from_value::<T>(codec::row_to_json(raw, 0)?)?);
+            let json = codec::row_to_json(raw, 0)?;
+            if plan.across.is_none() {
+                record_across_targets(
+                    self.admission.contract,
+                    plan.table,
+                    &json,
+                    &mut self.across_targets,
+                );
+            }
+            rows.push(serde_json::from_value::<T>(json)?);
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &rows {
@@ -878,11 +1086,14 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
             if !seen.insert(id) {
                 return Err("Locked row identity mismatch".into());
             }
-            self.keys.push(crate::policy::RowKey {
-                id,
-                relation: plan.table,
-                brand: Brand::of::<T::Key>(),
-            });
+            self.keys.push((
+                target_uuid,
+                crate::policy::RowKey {
+                    id,
+                    relation: plan.table,
+                    brand: Brand::of::<T::Key>(),
+                },
+            ));
         }
         self.probed = true;
         Ok(rows)
@@ -892,7 +1103,13 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         let params = step.pg_params()?;
         let found = self
             .admission
-            .execute(serde_json::to_value(step)?, &params, plan, &[])
+            .execute(
+                serde_json::to_value(step)?,
+                &params,
+                plan,
+                &[],
+                &self.across_targets,
+            )
             .await?
             .ok_or("Missing probe")?
             .try_get(0)?;
@@ -975,7 +1192,13 @@ impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
         let params = step.pg_params()?;
         let Some(row) = self
             .admission
-            .execute(serde_json::to_value(step)?, &params, plan, &self.issued)
+            .execute(
+                serde_json::to_value(step)?,
+                &params,
+                plan,
+                &self.issued,
+                &[],
+            )
             .await?
         else {
             return Ok(None);
@@ -1011,9 +1234,315 @@ mod tests {
             id: Uuid::from_u128(n),
             brand: Brand::of::<ItemId>(),
         };
+        let ws_a = Uuid::from_u128(100);
+        let ws_b = Uuid::from_u128(200);
         let args = json!({"item_id":Uuid::from_u128(1),"body":"Hello"});
-        assert!(same_rows(&note, &args, &[held(1)]).is_ok());
-        assert!(same_rows(&note, &args, &[held(2)]).is_err());
-        assert!(same_rows(&note, &args, &[held(2), held(1)]).is_ok());
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(1))]).is_ok());
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2))]).is_err());
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_a, held(1))]).is_ok());
+        // Cross-target isolation: holding item 1 in ws_b + item 2 in ws_a MUST NOT allow item 1 in ws_a!
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_b, held(1))]).is_err());
+    }
+
+    #[allow(dead_code)]
+    mod across_tests {
+        use super::*;
+        use crate::pg::{Binding, Column, Migration, Plan, Relation, Store, Writable};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Atom {
+            Read,
+            Accept,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Refusal {
+            Denied,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct LinkId(Uuid);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct DealId(Uuid);
+        impl From<Uuid> for LinkId {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<LinkId> for Uuid {
+            fn from(id: LinkId) -> Self {
+                id.0
+            }
+        }
+        impl From<Uuid> for DealId {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<DealId> for Uuid {
+            fn from(id: DealId) -> Self {
+                id.0
+            }
+        }
+        crate::storage! { Uuid => [LinkId, DealId] }
+
+        #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Keyed)]
+        pub struct LinkRow {
+            id: LinkId,
+            seller: Uuid,
+            label: String,
+        }
+        #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Keyed)]
+        pub struct DealRow {
+            id: DealId,
+            state: String,
+        }
+
+        crate::pg_table!(table grower_links {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            seller: ("uuid", true, Some("targets")),
+            label: ("text", true, None),
+        });
+        crate::pg_table!(table deals {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            state: ("text", true, None),
+        });
+        crate::pg_table!(view read_grower_links {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            seller: ("uuid", false, None),
+            label: ("text", false, None),
+        });
+        crate::pg_table!(view read_deals {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            state: ("text", false, None),
+        });
+
+        const SCHEMA: &[Binding] = &[
+            grower_links::BINDING,
+            deals::BINDING,
+            read_grower_links::BINDING,
+            read_deals::BINDING,
+        ];
+
+        macro_rules! across_harness {
+            ($mod_name:ident, $steps:item) => {
+                mod $mod_name {
+                    use super::*;
+                    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+                    pub struct Cmd {
+                        pub link_id: LinkId,
+                        pub deal_id: DealId,
+                    }
+                    pub struct Chg;
+                    pub struct Facts;
+                    impl crate::Inputs<Book> for Cmd {
+                        type Facts = Facts;
+                        fn resident(&self, _model: &Book) -> Facts {
+                            Facts
+                        }
+                    }
+                    impl Load<Book> for Cmd {
+                        async fn load(
+                            &self,
+                            _db: &mut Probe<'_, '_, Book, Self::Change>,
+                        ) -> Result<Facts, Error> {
+                            Ok(Facts)
+                        }
+                    }
+                    impl crate::Effect<Book> for Chg {
+                        type Row = DealRow;
+                        fn observe(&self, _model: &Book, _receipt: DealId) -> crate::Observation {
+                            crate::Observation::Applied
+                        }
+                    }
+                    $steps
+                    impl Persist<Book> for Chg {
+                        type Steps = Steps;
+                        async fn persist(
+                            self,
+                            _g: Grant<'_, '_, Book, Self>,
+                        ) -> Result<Write<Refusal, DealId>, Error> {
+                            Ok(Write::Applied(DealId(Uuid::nil())))
+                        }
+                    }
+                    impl crate::Operation<Book> for Cmd {
+                        type Change = Chg;
+                        fn bind(&self) -> crate::Action<'_, Book, Chg> {
+                            crate::Action::create_with(
+                                "Accept",
+                                crate::Policy::Whole(&[Atom::Accept]),
+                                self,
+                                |_| Ok(Chg),
+                            )
+                        }
+                    }
+                    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, crate::Actions)]
+                    #[serde(rename_all = "snake_case")]
+                    #[actions(Book)]
+                    pub enum Command {
+                        Accept(Cmd),
+                    }
+                    #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Replicated)]
+                    #[reads]
+                    pub struct Book {
+                        access: crate::Permissions<Atom>,
+                        #[list]
+                        grower_links: crate::Rows<LinkRow>,
+                        #[list]
+                        deals: crate::Rows<DealRow>,
+                    }
+                    impl crate::Resource for Book {
+                        type Atom = Atom;
+                        type Command = Command;
+                        type Change = Change;
+                        type Refusal = Refusal;
+                        const NAME: &'static str = stringify!($mod_name);
+                        const DENIED: Refusal = Refusal::Denied;
+                        const SEES: Atom = Atom::Read;
+                        const ATOMS: &'static [Atom] = &[Atom::Read, Atom::Accept];
+                        fn permissions(&self) -> &crate::Permissions<Atom> {
+                            &self.access
+                        }
+                    }
+                    impl crate::Screen for Book {
+                        const SECTION: &'static str = "Across";
+                        fn page(&self) -> crate::Page<crate::Form<Command>> {
+                            crate::Page::new("Across")
+                        }
+                        fn refusal(_: &Refusal) -> &'static str {
+                            "Denied"
+                        }
+                    }
+                    impl Store for Book {
+                        const MIGRATIONS: &'static [Migration] = &[];
+                        const SCHEMA: &'static [Binding] = SCHEMA;
+                        const READ: &'static [Relation<Atom>] = Self::READS;
+                    }
+                }
+            };
+        }
+
+        // 1. Non-targets(id) column MUST fail Plan::compile.
+        across_harness!(
+            non_target_fk,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id, grower_links::label]),
+                    Accept { across_target: Uuid, id: DealId, state: String } =>
+                        deals::update().across(grower_links::label).from_the_row(),
+                }
+            }
+        );
+
+        // 2. Missing prior crossing-table lock MUST fail Plan::compile.
+        across_harness!(
+            missing_crossing_lock,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    WrongLock { id: DealId } => deals::lock(&[deals::id]),
+                    Accept { across_target: Uuid, id: DealId, state: String } =>
+                        deals::update().across(grower_links::seller).from_the_row(),
+                }
+            }
+        );
+
+        // 3. Crossing-table lock that omits the crossing column MUST fail Plan::compile.
+        across_harness!(
+            missing_crossing_col,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id]),
+                    Accept { across_target: Uuid, id: DealId, state: String } =>
+                        deals::update().across(grower_links::seller).from_the_row(),
+                }
+            }
+        );
+
+        // 4. update().across() without prior .across() lock on the target table MUST fail Plan::compile.
+        across_harness!(
+            unlocked_across_update,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id, grower_links::seller]),
+                    Accept { across_target: Uuid, id: DealId, state: String } =>
+                        deals::update().across(grower_links::seller).from_the_row(),
+                }
+            }
+        );
+
+        // 5. Valid lock of grower_links(seller) followed by .across(grower_links::seller) lock + update compiles cleanly!
+        across_harness!(
+            valid_across,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id, grower_links::seller]),
+                    Deal { across_target: Uuid, id: DealId } =>
+                        deals::lock(&[deals::id, deals::state]).across(grower_links::seller),
+                    Accept { across_target: Uuid, id: DealId, state: String } =>
+                        deals::update().across(grower_links::seller).from_the_row(),
+                }
+            }
+        );
+
+        #[test]
+        fn across_enforces_targets_fk_and_prior_crossing_lock_at_compile_time() {
+            let err1 = Plan::compile::<non_target_fk::Book>()
+                .err()
+                .expect("non-targets(id) column must fail")
+                .to_string();
+            assert!(err1.contains("foreign key to targets(id)"), "{err1}");
+
+            let err2 = Plan::compile::<missing_crossing_lock::Book>()
+                .err()
+                .expect("missing crossing lock must fail")
+                .to_string();
+            assert!(err2.contains("requires locking grower_links"), "{err2}");
+
+            let err3 = Plan::compile::<missing_crossing_col::Book>()
+                .err()
+                .expect("crossing lock omitting seller must fail")
+                .to_string();
+            assert!(err3.contains("projecting seller"), "{err3}");
+
+            let err4 = Plan::compile::<unlocked_across_update::Book>()
+                .err()
+                .expect("unlocked .across() update must fail")
+                .to_string();
+            assert!(
+                err4.contains("requires locking deals with the same .across()"),
+                "{err4}"
+            );
+
+            let plan = Plan::compile::<valid_across::Book>().expect("valid .across must compile");
+            let contract = &plan.contracts[0];
+            assert_eq!(contract.holds.rows, vec!["grower_links", "deals"]);
+            let deal_lock = contract
+                .statements
+                .iter()
+                .find(|s| s.step == "Deal")
+                .unwrap();
+            assert_eq!(deal_lock.scope, "across");
+            assert_eq!(deal_lock.across, Some(("grower_links", "seller")));
+            assert!(deal_lock.sql.contains("WHERE t.target_id=$1 AND t.id=$2"));
+            let accept = contract
+                .statements
+                .iter()
+                .find(|s| s.step == "Accept")
+                .unwrap();
+            assert_eq!(accept.scope, "across");
+            assert_eq!(accept.across, Some(("grower_links", "seller")));
+            assert!(accept.sql.contains("WHERE t.target_id=$1 AND t.id=$3"));
+        }
     }
 }

@@ -129,6 +129,29 @@ impl Field {
 // Validate declared parents against the actual FK.
 async fn check_links(tx: &Db<'_>, action: &Contract) -> Result<(), Error> {
     for step in &action.statements {
+        if let Some((crossing_table, crossing_col)) = step.across {
+            let valid: bool = tx
+                .query_one(
+                    "SELECT EXISTS (
+                     SELECT FROM pg_constraint fk
+                     JOIN pg_attribute child ON child.attrelid=fk.conrelid AND child.attname=$2
+                     JOIN pg_attribute parent ON parent.attrelid=fk.confrelid AND parent.attname='id'
+                     WHERE fk.contype='f' AND fk.convalidated AND NOT fk.condeferrable
+                       AND fk.conrelid=to_regclass($1) AND fk.confrelid=to_regclass('targets')
+                       AND fk.conkey=ARRAY[child.attnum] AND fk.confkey=ARRAY[parent.attnum]
+                       AND child.atttypid='uuid'::regtype)",
+                    &[&crossing_table, &crossing_col],
+                )
+                .await?
+                .try_get(0)?;
+            if !valid {
+                return Err(format!(
+                    "{}.{}: .across({crossing_table}.{crossing_col}) needs FK {crossing_table}.{crossing_col} → targets.id",
+                    action.action, step.step
+                )
+                .into());
+            }
+        }
         let named = [
             step.child_of,
             step.locked_parent

@@ -381,6 +381,11 @@ impl<C: Column> Query<C> {
     pub fn set(self, key: C, value: ValueOf) -> Self {
         Self::new(self.0.set(key.name(), value))
     }
+    /// Opt-in cross-workspace lock or write authorized by a crossing column
+    /// referencing `targets(id)` (e.g. `grower_links::seller`).
+    pub fn across<X: Column>(self, crossing: X) -> Self {
+        Self::new(self.0.across(X::BINDING.name, crossing.name()))
+    }
 }
 
 use super::{Compiled, Contract, Store};
@@ -405,6 +410,9 @@ fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
     if t.view && matches!(s.operation, "insert" | "update") {
         return Err(format!("Cannot write view {}", t.name).into());
     }
+    if t.view && s.across.is_some() {
+        return Err(format!("Cannot use .across() on view {}", t.name).into());
+    }
     if let Some((parent, key, _)) = &s.locked_parent
         && !t
             .fields
@@ -416,6 +424,8 @@ fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
     for name in s.columns.iter().chain(&s.input).chain(s.absent.iter()) {
         let column = if s.operation == "lock_many" && *name == "ids" {
             "id"
+        } else if s.across.is_some() && *name == "across_target" {
+            "target_id"
         } else {
             *name
         };
@@ -505,6 +515,9 @@ pub(super) async fn verify(
     for action in actions {
         for s in &action.statements {
             check(s.table)?;
+            if let Some((crossing_table, _)) = s.across {
+                check(crossing_table)?;
+            }
             if let Some((parent, _, _)) = &s.locked_parent {
                 check(parent)?
             }
@@ -526,7 +539,13 @@ pub(super) async fn verify(
             }
             for p in &s.parameters {
                 let ids = s.operation == "lock_many" && p.name == "ids";
-                let column = if ids { "id" } else { p.name };
+                let column = if ids {
+                    "id"
+                } else if s.across.is_some() && p.name == "across_target" {
+                    "target_id"
+                } else {
+                    p.name
+                };
                 let (oid, c) = db[s.table]
                     .1
                     .iter()

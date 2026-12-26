@@ -72,6 +72,8 @@ fn holds(
         if step.operation == "update" {
             row(step.table);
             held.updates.insert(step.table);
+        } else if step.across.is_some() {
+            row(table(step.table));
         }
     }
     for step in steps {
@@ -119,6 +121,17 @@ pub(super) fn plan(contracts: &mut [Contract]) -> Result<(), Error> {
         contract.holds = holds(&contract.statements, &absent, &sets);
     }
     ordered(contracts.iter().map(|c| (c.action, &c.holds.rows[..])))
+}
+
+/// Verify that every action across multiple `Plan`s sharing one Postgres schema
+/// obeys a single global table lock order (preventing cross-surface deadlocks).
+pub fn check_plans(plans: &[&Plan]) -> Result<(), Error> {
+    ordered(
+        plans
+            .iter()
+            .flat_map(|p| p.contracts.iter())
+            .map(|c| (c.action, &c.holds.rows[..])),
+    )
 }
 
 fn ordered<'a>(actions: impl Iterator<Item = (Name, &'a [Name])>) -> Result<(), Error> {

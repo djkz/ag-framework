@@ -1046,6 +1046,316 @@ async fn access_hierarchy_features_roles_groups_and_atomic_migrate() {
         drop(mgr_sse);
 
         // =====================================================================
+        // 3b. P0 Regression: Group-Scoped `role_atoms(reach='own')` NEVER Escalates
+        // =====================================================================
+        // Lattice law: 'own' ⊓ group = 'own' (NOT Owners(group)).
+        let (rep_c_id, rep_c_tok) = seed_actor(&db, "repc", ws, "own").await;
+        let acct_c: Uuid = db
+            .query_one(
+                "INSERT INTO accounts(target_id, owner_id, name) VALUES($1, $2, 'Gamma Farm') RETURNING id",
+                &[&ws, &rep_c_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        db.execute("INSERT INTO roles(name) VALUES('own_only_rep')", &[])
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO role_atoms(role, atom, reach) VALUES('own_only_rep', 'read', 'own'), ('own_only_rep', 'edit_account', 'own')",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Assign 'own_only_rep' scoped to north_branch (which contains rep_a_id).
+        db.execute(
+            "INSERT INTO user_roles(actor, target, role, scope_group) VALUES($1, $2, 'own_only_rep', $3)",
+            &[&rep_c_id, &ws, &north_branch],
+        )
+        .await
+        .unwrap();
+        let (repc_sess, repc_book) = fetch_state(addr, "repc", ws, rep_c_tok).await;
+        assert_eq!(repc_book.access.reach(Atom::Read), Reach::Own);
+        assert_eq!(repc_book.access.reach(Atom::EditAccount), Reach::Own);
+        // Rep C sees ONLY their own Gamma Farm — NEVER Rep A's Alpha Farm!
+        assert_eq!(repc_book.accounts.iter().count(), 1);
+        assert!(repc_book.accounts.get(AccountId(acct_c)).is_some());
+        assert!(repc_book.accounts.get(AccountId(acct_a)).is_none());
+        // Rep C CANNOT mutate Rep A's account.
+        let repc_hijack = post_command(
+            addr,
+            "repc",
+            ws,
+            rep_c_tok,
+            repc_sess,
+            &Command::RenameAccount(RenameAccount {
+                account_id: AccountId(acct_a),
+                name: "Hijacked Via Own Role".into(),
+            }),
+        )
+        .await;
+        assert_eq!(repc_hijack["status"], "rejected");
+        assert_eq!(repc_hijack["reason"], "denied");
+        // Rep C CAN still mutate their own account.
+        let repc_own_ok = post_command(
+            addr,
+            "repc",
+            ws,
+            rep_c_tok,
+            repc_sess,
+            &Command::RenameAccount(RenameAccount {
+                account_id: AccountId(acct_c),
+                name: "Gamma Acres".into(),
+            }),
+        )
+        .await;
+        assert_eq!(repc_own_ok["status"], "committed");
+
+        // =====================================================================
+        // 3c. P1 Regression: Live SSE Wake on `role_atoms` Downgrade & Delete
+        // =====================================================================
+        db.execute("INSERT INTO roles(name) VALUES('grain_desk')", &[])
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO role_atoms(role, atom, reach) VALUES('grain_desk', 'grain', 'whole')",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO user_roles(actor, target, role) VALUES($1, $2, 'grain_desk')",
+            &[&rep_c_id, &ws],
+        )
+        .await
+        .unwrap();
+        let mut repc_sse = open_sse(addr, &format!("/p/repc/{ws}/state"), rep_c_tok).await;
+        let repc_init = next_sse_data(&mut repc_sse).await;
+        assert_eq!(repc_init["Snapshot"]["model"]["access"]["grain"], true);
+        assert_eq!(
+            repc_init["Snapshot"]["model"]["grain_contracts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Downgrading role_atoms reach from 'whole' -> 'own' wakes SSE immediately!
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        db.execute(
+            "UPDATE role_atoms SET reach='own' WHERE role='grain_desk' AND atom='grain'",
+            &[],
+        )
+        .await
+        .unwrap();
+        let repc_downgraded = next_sse_data(&mut repc_sse).await;
+        assert_eq!(
+            repc_downgraded["Snapshot"]["model"]["access"]["grain"],
+            "own",
+            "expected SSE wake on role_atoms downgrade: {repc_downgraded}"
+        );
+
+        // Deleting role_atoms row wakes SSE immediately and revokes access + strips rows!
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        db.execute(
+            "DELETE FROM role_atoms WHERE role='grain_desk' AND atom='grain'",
+            &[],
+        )
+        .await
+        .unwrap();
+        let repc_deleted = next_sse_data(&mut repc_sse).await;
+        assert!(
+            repc_deleted["Snapshot"]["model"]["access"]
+                .get("grain")
+                .is_none(),
+            "expected SSE wake removing grain atom: {repc_deleted}"
+        );
+        assert_eq!(
+            repc_deleted["Snapshot"]["model"]["grain_contracts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        drop(repc_sse);
+
+        // =====================================================================
+        // 3d. P1 Regression: `c1_has()` Feature Switch & Live `user_roles` Parity
+        // =====================================================================
+        db.execute(
+            "INSERT INTO role_atoms(role, atom, reach) VALUES('grain_desk', 'grain', 'whole')",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Feature 'grain' is currently enabled -> c1_has via live user_roles returns true!
+        let has_grain_role: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'whole')", &[&rep_c_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(has_grain_role, "c1_has must see live global user_roles");
+        // Group-scoped branch_manager has edit_account='whole' ONLY scoped to north_branch -> NOT whole!
+        let mgr_has_whole: bool = db
+            .query_one(
+                "SELECT c1_has($1, $2, 'edit_account', 'whole')",
+                &[&mgr_id, &ws],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !mgr_has_whole,
+            "group-scoped user_roles must NOT satisfy c1_has(..., 'whole')"
+        );
+        // Disabling target_features('grain') makes c1_has return false for BOTH direct grant and user_roles!
+        db.execute(
+            "DELETE FROM target_features WHERE target_id=$1 AND feature='grain'",
+            &[&ws],
+        )
+        .await
+        .unwrap();
+        let admin_has_disabled: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'whole')", &[&admin_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        let role_has_disabled: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'whole')", &[&rep_c_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !admin_has_disabled && !role_has_disabled,
+            "c1_has must return false when target_features disables the atom's feature"
+        );
+        // Re-enable feature 'grain' for Reach::Owners unowned test below.
+        db.execute(
+            "INSERT INTO target_features(target_id, feature) VALUES($1, 'grain')",
+            &[&ws],
+        )
+        .await
+        .unwrap();
+
+        // =====================================================================
+        // 3e. P1 Regression: Rust-vs-SQL `Reach::Owners` Parity (owned & unowned)
+        // =====================================================================
+        // Manager is NOT a member of north_branch, yet owns an account of their own.
+        // Rust Reach::Owners::covers(mine=true, owner) is true; SQL must ALSO return mgr's own account!
+        let acct_mgr: Uuid = db
+            .query_one(
+                "INSERT INTO accounts(target_id, owner_id, name) VALUES($1, $2, 'Manager Own Farm') RETURNING id",
+                &[&ws, &mgr_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        // Grant mgr `grain` via access_group_atoms (Reach::Owners([rep_a_id])) to test owned == false!
+        db.execute(
+            "INSERT INTO access_group_atoms(actor, target, atom, group_id) VALUES($1, $2, 'grain', $3)",
+            &[&mgr_id, &ws, &north_branch],
+        )
+        .await
+        .unwrap();
+        let (mgr_sess2, mgr_parity) = fetch_state(addr, "mgr", ws, mgr_tok).await;
+        assert_eq!(
+            mgr_parity.access.reach(Atom::Read),
+            Reach::Owners(BTreeSet::from([rep_a_id]))
+        );
+        assert_eq!(
+            mgr_parity.access.reach(Atom::Grain),
+            Reach::Owners(BTreeSet::from([rep_a_id]))
+        );
+        // owned == true: sees BOTH mgr's own account (even though mgr is NOT in north_branch) AND rep_a's account!
+        assert_eq!(mgr_parity.accounts.iter().count(), 2);
+        assert!(mgr_parity.accounts.get(AccountId(acct_mgr)).is_some());
+        assert!(mgr_parity.accounts.get(AccountId(acct_a)).is_some());
+        assert!(mgr_parity.accounts.get(AccountId(acct_b)).is_none());
+        // owned == false: unowned read_grain_contracts & scoped read_grain_logs both work with Reach::Owners!
+        assert_eq!(mgr_parity.grain_contracts.iter().count(), 2);
+        let mgr_scoped_grain = http_request(
+            addr,
+            "GET",
+            &format!("/p/mgr/{ws}/read/grain_logs?key={grain_id}"),
+            &mgr_tok.to_string(),
+            None,
+        )
+        .await;
+        assert_eq!(mgr_scoped_grain.status, 200);
+        // Manager can mutate their own account under Reach::Owners!
+        let mgr_edit_own = post_command(
+            addr,
+            "mgr",
+            ws,
+            mgr_tok,
+            mgr_sess2,
+            &Command::RenameAccount(RenameAccount {
+                account_id: AccountId(acct_mgr),
+                name: "Manager Own Acres".into(),
+            }),
+        )
+        .await;
+        assert_eq!(mgr_edit_own["status"], "committed");
+
+        // Regression: c1_has(..., 'own') MUST stay monotonic when a group-scoped role
+        // has ra.reach='whole' (not 'own') AND MUST honor access_group_atoms!
+        let has_mgr_grain_own: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'own')", &[&mgr_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            has_mgr_grain_own,
+            "c1_has(..., 'own') must be true for group-scoped user_roles with ra.reach='whole'"
+        );
+        let has_mgr_grain_whole: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'whole')", &[&mgr_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !has_mgr_grain_whole,
+            "c1_has(..., 'whole') must remain false for group-scoped user_roles"
+        );
+        let grp_only_id = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO actors(id, name) VALUES($1, 'grp_only')",
+            &[&grp_only_id],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO access(actor, target, read_reach) VALUES($1, $2, 'own')",
+            &[&grp_only_id, &ws],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO access_group_atoms(actor, target, group_id, atom) VALUES($1, $2, $3, 'grain')",
+            &[&grp_only_id, &ws, &north_branch],
+        )
+        .await
+        .unwrap();
+        let has_aga_own: bool = db
+            .query_one("SELECT c1_has($1, $2, 'grain', 'own')", &[&grp_only_id, &ws])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            has_aga_own,
+            "c1_has(..., 'own') must return true for access_group_atoms on non-empty group"
+        );
+        let has_aga_whole: bool = db
+            .query_one(
+                "SELECT c1_has($1, $2, 'grain', 'whole')",
+                &[&grp_only_id, &ws],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(!has_aga_whole);
+
+        // =====================================================================
         // 4. Single-Transaction Atomic Migration Rollback
         // =====================================================================
         let err = c1::pg::migrate::<BrokenBook>()
@@ -1079,7 +1389,7 @@ async fn access_hierarchy_features_roles_groups_and_atomic_migrate() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(acct_count, 2);
+        assert_eq!(acct_count, 4);
         let (_, still_covered) = Plan::compile::<Book>().unwrap().catalog().await.unwrap();
         assert!(
             still_covered,

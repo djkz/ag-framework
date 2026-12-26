@@ -175,6 +175,8 @@ impl Updates {
                     | "target_features"
                     | "groups"
                     | "group_members"
+                    | "roles"
+                    | "role_atoms"
                     | "user_roles"
                     | "access_group_atoms"
             ) {

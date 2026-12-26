@@ -62,7 +62,13 @@ pub(super) async fn capture<M, R>(
             &serde_json::json!({"request":request,"action":action,"outcome":outcome,"path":path}),
         )?;
         line.push(b'\n');
+        if let Some(parent) = std::path::Path::new(&file).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::OpenOptions::new()
+            .create(true)
             .append(true)
             .open(file)?
             .write_all(&line)?;
@@ -87,6 +93,11 @@ impl Page {
     }
     fn write(&self, line: serde_json::Value) {
         if let Some(file) = &self.file {
+            if let Some(parent) = std::path::Path::new(file).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).expect("create trace directory");
+            }
             let written = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

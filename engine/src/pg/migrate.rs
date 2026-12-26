@@ -32,19 +32,24 @@ const ENGINE: &[Migration] = crate::migrations![
     "0001_engine",
     "0002_atom_rules",
     "0003_staged_blobs",
-    "0004_access_hierarchy"
+    "0004_access_hierarchy",
+    "0005_access_fixes"
 ];
 /// Views and update triggers follow from the tables. They are removed before a
 /// change and installed after it, so no file has to work around them.
 const DERIVED: &str = "derived";
 const WATCH: &str = include_str!("../../watch.sql");
-const UNDERIVE: &str = "DO $$ DECLARE t record; BEGIN
+const UNDERIVE: &str = "DO $$ DECLARE views text; t record; BEGIN
+  SELECT string_agg(format('%I', c.relname), ', ' ORDER BY c.relname) INTO views
+  FROM pg_class c
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='v' AND c.relname ~ '^read_';
+  IF views IS NOT NULL THEN
+    EXECUTE 'DROP VIEW IF EXISTS ' || views;
+  END IF;
   FOR t IN SELECT g.tgname,c.oid::regclass AS tbl FROM pg_trigger g JOIN pg_class c ON c.oid=g.tgrelid
     WHERE c.relnamespace=current_schema()::regnamespace AND NOT g.tgisinternal AND g.tgname ~ '^c1_' LOOP
     EXECUTE format('DROP TRIGGER %I ON %s',t.tgname,t.tbl);
   END LOOP;
-  EXECUTE (SELECT coalesce('DROP VIEW '||string_agg(oid::regclass::text,','),'SELECT') FROM pg_class
-    WHERE relnamespace=current_schema()::regnamespace AND relkind='v' AND relname ~ '^read_');
   END $$";
 const CHECKSUM: &str = "SELECT encode(sha256(convert_to($1,'UTF8')),'hex')";
 
@@ -117,8 +122,8 @@ async fn history(db: &impl tokio_postgres::GenericClient) -> Result<Option<Vec<A
     }
     let rows = db
         .query(
-            "SELECT name,checksum FROM c1_migrations WHERE name<>$1 ORDER BY step",
-            &[&DERIVED],
+            "SELECT name,checksum FROM c1_migrations WHERE name<>$1 AND name NOT LIKE $2 ORDER BY step",
+            &[&DERIVED, &"derived:%"],
         )
         .await?;
     Ok(Some(
@@ -144,16 +149,17 @@ async fn installed(
 }
 
 /// The server never changes a schema. It refuses one it was not built for.
-pub(super) async fn current(app: &'static [Migration], views: &str) -> Result<(), Error> {
+pub(super) async fn current<M: Store>() -> Result<(), Error> {
     let db = connect().await?;
     let Some(applied) = history(&**db).await? else {
         return Err("This database has no recorded migrations. Run ./kit migrate.".into());
     };
-    let known = known(&**db, app).await?;
+    let known = known(&**db, M::MIGRATIONS).await?;
     let (engine, own) = known.split_at(ENGINE.len());
     if let Some(next) = pending(engine, own, &applied)?.first() {
         return Err(format!("{} has not run here. Run ./kit migrate.", next.name).into());
     }
+    let expected = checksum(&**db, &[M::VIEWS, WATCH].concat()).await?;
     let watch: Option<String> = db
         .query_opt(
             "SELECT checksum FROM c1_migrations WHERE name=$1",
@@ -161,14 +167,15 @@ pub(super) async fn current(app: &'static [Migration], views: &str) -> Result<()
         )
         .await?
         .map(|r| r.get(0));
-    if watch != Some(checksum(&**db, &[views, WATCH].concat()).await?) {
+    if watch.as_deref() != Some(expected.as_str()) {
         return Err("The views or update triggers are out of date. Run ./kit migrate.".into());
     }
     Ok(())
 }
 
-/// Single-transaction atomic migration: a failure in any pending migration,
-/// view, or trigger rolls back completely, leaving live views and triggers intact.
+/// Single-transaction atomic migration: drops all derived `read_*` views and `c1_*` triggers,
+/// runs every pending engine + app migration, reinstalls `views` and `watch.sql`, and commits.
+/// Any failure rolls back completely, leaving existing live views and triggers intact.
 pub(super) async fn run(
     app: &'static [Migration],
     views: &str,
@@ -205,8 +212,9 @@ async fn locked(
     views: &str,
     atoms: &[(String, String, String)],
 ) -> Result<Vec<String>, Error> {
-    let known = known(db, app).await?;
     let mut done = vec![];
+    let watch_checksum = checksum(db, &[views, WATCH].concat()).await?;
+    let known = known(db, app).await?;
     if history(db).await?.is_none() {
         let tables: i64 = db
             .query_one(
@@ -230,7 +238,6 @@ async fn locked(
     let applied = history(db).await?.unwrap_or_default();
     let (engine, own) = known.split_at(ENGINE.len());
     let todo = pending(engine, own, &applied)?;
-    let watch_checksum = checksum(db, &[views, WATCH].concat()).await?;
     let current_derived: Option<String> = db
         .query_opt(
             "SELECT checksum FROM c1_migrations WHERE name=$1",
@@ -277,7 +284,7 @@ async fn locked(
                 .map_err(|e| format!("{name}: {}", explain(&e, sql)))?;
         }
         let watch = Applied {
-            name: DERIVED.into(),
+            name: DERIVED.to_owned(),
             checksum: watch_checksum,
         };
         installed(&tx, &watch).await?;

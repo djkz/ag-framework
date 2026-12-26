@@ -11,6 +11,9 @@ DECLARE
  scopes text := CASE WHEN TG_TABLE_NAME='actors'
    -- Their name can stand on old rows of any workspace, even one they have left.
    THEN CASE TG_OP WHEN 'UPDATE' THEN 'SELECT id AS scope FROM targets' ELSE 'SELECT a.target AS scope FROM access a WHERE a.actor=r.id' END
+   WHEN TG_TABLE_NAME IN ('roles','role_atoms')
+   -- Live role changes can affect any workspace whose members hold that role.
+   THEN 'SELECT id AS scope FROM targets'
    WHEN TG_ARGV[0]='' THEN format('SELECT %I(r.id) AS scope',TG_TABLE_NAME||'_audience')
    ELSE (SELECT string_agg(format('SELECT r.%I AS scope',c),' UNION ') FROM unnest(string_to_array(TG_ARGV[0],',')) c) END;
  touched text;
@@ -83,7 +86,7 @@ BEGIN
      AND t.relname NOT IN ('c1_log','c1_migrations','receipts','c1_staged_blobs')
  LOOP
    -- A table no workspace owns gets no note. The server refuses to start if a page reads one.
-   CONTINUE WHEN r.scopes IS NULL AND r.relname<>'actors' AND to_regprocedure(format('%I(uuid)',r.relname||'_audience')) IS NULL;
+   CONTINUE WHEN r.scopes IS NULL AND r.relname NOT IN ('actors','roles','role_atoms') AND to_regprocedure(format('%I(uuid)',r.relname||'_audience')) IS NULL;
    IF r.same IS NULL THEN RAISE EXCEPTION '% needs a primary key', r.tbl; END IF;
    EXECUTE format('CREATE OR REPLACE TRIGGER c1_reset AFTER TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION c1_wake()', r.tbl);
    EXECUTE format('CREATE OR REPLACE TRIGGER c1_insert AFTER INSERT ON %s REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION c1_wake(%L,%L)',r.tbl,coalesce(r.scopes,''),r.key);

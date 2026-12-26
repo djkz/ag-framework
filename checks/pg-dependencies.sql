@@ -6,6 +6,10 @@ SELECT 'probe_' || pg_backend_pid() AS lab \gset
 CREATE SCHEMA :"lab";
 SET LOCAL search_path TO :"lab";
 \ir ../engine/migrations/0001_engine.sql
+\ir ../engine/migrations/0002_atom_rules.sql
+\ir ../engine/migrations/0003_staged_blobs.sql
+\ir ../engine/migrations/0004_access_hierarchy.sql
+\ir ../engine/migrations/0005_access_fixes.sql
 \ir ../examples/drill/migrations/0001_drill.sql
 \ir ../examples/drill/views.sql
 \ir ../examples/drill/demo.sql

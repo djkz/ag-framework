@@ -25,7 +25,8 @@ mod migrate;
 pub use migrate::Migration;
 mod port;
 pub use port::{
-    OutboxEvent, OutboxPhase, PortClient, PortSpec, PortWorker, Worker, WorkerSpec, outbox_proof,
+    OutboxClaim, OutboxEvent, OutboxPhase, PortClient, PortSpec, PortWorker, Worker, WorkerSpec,
+    outbox_proof,
 };
 mod reader;
 mod updates;
@@ -46,7 +47,7 @@ mod holds;
 mod trace;
 mod writes;
 pub use grant::{Admission, Declaration, FactSet, Grant, Guard, Load, Probe, Statements};
-pub use holds::Holds;
+pub use holds::{Holds, check_plans};
 pub use writes::{Compiled, Match, Statement, ValueOf};
 
 /// A conditional write can still lose its version check after admission.
@@ -95,6 +96,11 @@ pub trait Store: Resource {
     /// `c1_known_atoms(atom, feature)` by `./kit migrate`, and verified at startup.
     fn atom_features() -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
+    }
+    /// Additional atoms owned by secondary read/portal surfaces sharing this schema
+    /// (registered in `c1_known_atoms` during the single schema owner's `migrate`).
+    fn extra_atoms() -> Vec<(String, String, String)> {
+        Vec::new()
     }
     /// Canonical IANA business timezone for day-rollover detection and date views.
     const BUSINESS_TIMEZONE: &'static str = "America/Chicago";
@@ -263,7 +269,7 @@ fn grants(scope: &str, write: bool) -> String {
                 FROM user_roles ur
                 JOIN role_atoms ra ON ra.role=ur.role
                 JOIN group_members gm ON gm.target_id=ur.target AND gm.group_id=ur.scope_group
-                WHERE ur.actor=s.actor AND ur.target=t.id AND ur.scope_group IS NOT NULL {hold_terms}
+                WHERE ur.actor=s.actor AND ur.target=t.id AND ur.scope_group IS NOT NULL AND ra.reach='whole' {hold_terms}
               ) urg
             ) u
             {feature_gate}
@@ -545,14 +551,31 @@ async fn decide<M: Store + crate::delta::Replicated>(
     if !minimal {
         tx.batch_execute("SAVEPOINT before_write").await?;
     }
+    let initial_guards = action.guards().to_vec();
+    let scoped_guards = initial_guards
+        .iter()
+        .copied()
+        .map(|k| (s.scope.target, k))
+        .collect();
     let mut admission = Admission {
         contract,
-        guards: action.guards().to_vec(),
+        guards: initial_guards,
+        scoped_guards,
+        across_targets: Vec::new(),
         db: &tx,
         scope: &s.scope,
     };
     let held = match action.policy.possible(&permissions) {
-        true => grant::locked(&tx, &s, contract, action.guards()).await?,
+        true => {
+            grant::locked(
+                &tx,
+                &s,
+                contract,
+                action.guards(),
+                &mut admission.across_targets,
+            )
+            .await?
+        }
         false => None,
     };
     // A permission or session can run out while this waited for its rows.
@@ -654,7 +677,7 @@ pub use mcp::Tool;
 pub async fn migrate<M: Store>() -> Result<Vec<String>, Error> {
     let grants = M::atom_grants();
     let features = M::atom_features();
-    let atoms: Vec<(String, String, String)> = M::ATOMS
+    let mut atoms: Vec<(String, String, String)> = M::ATOMS
         .iter()
         .map(|a| {
             let name = reader::atom(a)?;
@@ -663,5 +686,15 @@ pub async fn migrate<M: Store>() -> Result<Vec<String>, Error> {
             Ok::<_, Error>((name, rule, feature))
         })
         .collect::<Result<_, _>>()?;
+    for (name, rule, feature) in M::extra_atoms() {
+        if !atoms.iter().any(|(a, _, _)| a == &name) {
+            atoms.push((name, rule, feature));
+        }
+    }
     migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await
+}
+
+/// Verify that the current schema matches this Store's migrations and derived views.
+pub async fn current<M: Store>() -> Result<(), Error> {
+    migrate::current::<M>().await
 }

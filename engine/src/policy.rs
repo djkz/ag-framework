@@ -843,6 +843,10 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
             Next::Facts(more) => more.locked(db).await,
         }
     }
+    /// Run the read-only admission check against a resident model.
+    pub fn check(self, model: &M) -> Result<C, M::Refusal> {
+        self.offered(model).0
+    }
     pub(crate) fn propose(self, model: &M) -> Decision<M, C> {
         self.offered(model).0
     }

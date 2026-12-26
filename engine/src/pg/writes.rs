@@ -56,6 +56,8 @@ pub struct Statement {
     addressed: bool,
     /// Whether a `read_<name>` view has a local base table `<name>` to pre-hold.
     has_base: bool,
+    /// Optional opt-in cross-workspace crossing `(table, column)` referencing `targets(id)`.
+    across: Option<(Name, Name)>,
     over: Over,
 }
 /// What an update was made over, when its columns do not say so themselves.
@@ -120,6 +122,7 @@ impl Statement {
             hold: "FOR SHARE",
             addressed: false,
             has_base: true,
+            across: None,
             over: Over::Unsaid,
         }
     }
@@ -161,6 +164,15 @@ impl Statement {
         self.over = Over::Row;
         self
     }
+    /// Opt-in cross-workspace lock/write authorized by a crossing column
+    /// referencing `targets(id)` (e.g. `grower_links::seller`).
+    pub fn across(mut self, crossing_table: Name, crossing_column: Name) -> Self {
+        self.across = Some((crossing_table, crossing_column));
+        self
+    }
+    pub(super) fn is_across(&self) -> bool {
+        self.across.is_some()
+    }
     /// The field of the request that says what it was made over, if it needs one.
     /// Err names the column nothing was compared for.
     pub(super) fn made_over(&self, parameters: &[Parameter]) -> Result<Option<Name>, Name> {
@@ -171,7 +183,11 @@ impl Statement {
             Over::Request(field) => Ok(Some(field)),
             Over::Row => Ok(None),
             Over::Unsaid => {
-                let kept = |p: &&Parameter| p.name != "id" && !self.keys.contains(&p.name);
+                let kept = |p: &&Parameter| {
+                    p.name != "id"
+                        && !(self.across.is_some() && p.name == "across_target")
+                        && !self.keys.contains(&p.name)
+                };
                 let columns = parameters.iter().filter(kept);
                 match columns
                     .filter(|p| Some(p.name) != self.on)
@@ -237,6 +253,8 @@ pub struct Compiled {
     pub requires: Option<(Name, Name)>,
     pub absent: Option<Name>,
     pub scope: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub across: Option<(Name, Name)>,
     pub returning: Option<Name>,
     pub owner: Option<Name>,
     pub key: Name,
@@ -339,6 +357,17 @@ impl Statement {
             return Err("Parent projection requires a lock".into());
         }
         let mut input = vec![];
+        if let Some((crossing_table, crossing_col)) = self.across {
+            ident(crossing_table)?;
+            ident(crossing_col)?;
+            if !matches!(
+                self.kind,
+                Lock(_) | LockMany(_) | LockUnder(..) | Insert | Update
+            ) {
+                return Err("Unsupported .across() on this statement".into());
+            }
+            input.push("across_target");
+        }
         let mut bindings = vec![];
         let mut columns = vec![];
         let mut matches = vec![];
@@ -352,12 +381,14 @@ impl Statement {
             actor = true;
             let atom = ident(sees)?;
             conditions.push(format!(
-                "(t.owner_id={{actor}} \
+                "((t.owner_id={{actor}} \
                  OR EXISTS(SELECT FROM access g WHERE g.actor={{actor}} AND g.target=$1 AND g.read_reach='whole') \
+                 OR EXISTS(SELECT FROM access_atoms aa WHERE aa.actor={{actor}} AND aa.target=$1 AND aa.atom='{atom}' AND aa.reach='whole') \
                  OR EXISTS(SELECT FROM user_roles ur JOIN role_atoms ra ON ra.role=ur.role WHERE ur.actor={{actor}} AND ur.target=$1 AND ur.scope_group IS NULL AND ra.atom='{atom}' AND ra.reach='whole') \
                  OR EXISTS(SELECT FROM timed_grants g WHERE g.actor={{actor}} AND g.target=$1 AND g.atom='{atom}' AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp()) \
                  OR EXISTS(SELECT FROM access_group_atoms aga JOIN group_members gm ON gm.target_id=aga.target AND gm.group_id=aga.group_id WHERE aga.actor={{actor}} AND aga.target=$1 AND aga.atom='{atom}' AND gm.actor=t.owner_id) \
-                 OR EXISTS(SELECT FROM user_roles ur JOIN role_atoms ra ON ra.role=ur.role JOIN group_members gm ON gm.target_id=ur.target AND gm.group_id=ur.scope_group WHERE ur.actor={{actor}} AND ur.target=$1 AND ur.scope_group IS NOT NULL AND ra.atom='{atom}' AND gm.actor=t.owner_id))"
+                 OR EXISTS(SELECT FROM user_roles ur JOIN role_atoms ra ON ra.role=ur.role JOIN group_members gm ON gm.target_id=ur.target AND gm.group_id=ur.scope_group WHERE ur.actor={{actor}} AND ur.target=$1 AND ur.scope_group IS NOT NULL AND ra.atom='{atom}' AND ra.reach='whole' AND gm.actor=t.owner_id)) \
+                 AND EXISTS(SELECT 1 FROM (VALUES ('{atom}')) AS u(atom) LEFT JOIN c1_known_atoms ka ON ka.atom=u.atom WHERE coalesce(ka.feature,'')='' OR EXISTS(SELECT 1 FROM target_features tf WHERE tf.target_id=$1 AND tf.feature=ka.feature)))"
             ));
         }
         if self.addressed {
@@ -509,7 +540,10 @@ impl Statement {
                 let insert = matches!(self.kind, Insert);
                 let mut values = fields
                     .iter()
-                    .filter(|&&k| insert || (k != "id" && !self.keys.contains(&k)))
+                    .filter(|&&k| {
+                        !(self.across.is_some() && k == "across_target")
+                            && (insert || (k != "id" && !self.keys.contains(&k)))
+                    })
                     .map(|&k| (k, ValueOf::Input))
                     .collect::<Vec<_>>();
                 values.extend(self.values);
@@ -635,7 +669,12 @@ impl Statement {
             operation,
             table,
             columns,
-            scope: "target",
+            scope: if self.across.is_some() {
+                "across"
+            } else {
+                "target"
+            },
+            across: self.across,
             returning: edited,
             sql,
             bindings,
@@ -770,6 +809,45 @@ mod tests {
         let held = lock().compile(&["id"], None, Some("read")).unwrap();
         assert!(held.actor && held.sql.contains("t.owner_id=$3 OR EXISTS"));
         assert!(held.sql.contains("g.read_reach='whole'"));
+        assert!(held.sql.contains("AND ra.reach='whole'"));
+        assert!(held.sql.contains("target_features"));
+    }
+
+    #[test]
+    fn across_scopes_write_and_lock_to_explicit_across_target() {
+        let upd = Statement::update("deals")
+            .across("grower_links", "seller")
+            .compile(&["across_target", "id", "state"], None, None)
+            .unwrap();
+        assert_eq!(upd.scope, "across");
+        assert_eq!(upd.across, Some(("grower_links", "seller")));
+        assert_eq!(upd.columns, ["state"]);
+        assert!(upd.sql.contains("WHERE t.target_id=$1 AND t.id=$3"));
+
+        let ins = Statement::insert("deal_notes")
+            .across("grower_links", "seller")
+            .compile(&["across_target", "body"], None, None)
+            .unwrap();
+        assert_eq!(ins.scope, "across");
+        assert_eq!(ins.columns, ["body"]);
+        assert!(
+            ins.sql
+                .contains("INSERT INTO deal_notes AS t (target_id,body) SELECT $1,$2")
+        );
+
+        let lck = Statement::lock("deals", ["id", "state"])
+            .across("grower_links", "seller")
+            .compile(&["across_target", "id"], None, None)
+            .unwrap();
+        assert_eq!(lck.scope, "across");
+        assert!(lck.sql.contains("WHERE t.target_id=$1 AND t.id=$2"));
+
+        assert!(
+            Statement::exists("deals", [Match::Equal("state")])
+                .across("grower_links", "seller")
+                .compile(&["across_target", "state"], None, None)
+                .is_err()
+        );
     }
 
     #[test]

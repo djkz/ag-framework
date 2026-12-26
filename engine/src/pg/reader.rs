@@ -246,12 +246,15 @@ fn scope_expr<M: Store>(name: &str, sees: &str, requires: Option<&str>) -> (bool
     let owned = owned::<M>(name);
     let reaches = |key: &str| {
         let whole = format!("'{key}'=ANY(g.whole_atoms)");
+        let any_group = format!(
+            "EXISTS(SELECT 1 FROM unnest(g.group_owners) go WHERE split_part(go,':',1)='{key}')"
+        );
         if owned {
             format!(
-                "({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor) OR (('{key}:'||{{r}}.owner_id::text)=ANY(g.group_owners)))"
+                "({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor) OR (('{key}:'||{{r}}.owner_id::text)=ANY(g.group_owners)) OR ({{r}}.owner_id=g.actor AND {any_group}))"
             )
         } else {
-            format!("({whole} OR '{key}'=ANY(g.own_atoms))")
+            format!("({whole} OR '{key}'=ANY(g.own_atoms) OR {any_group})")
         }
     };
     let mut scope = vec![];
@@ -913,6 +916,8 @@ impl Plan {
                 "target_features",
                 "groups",
                 "group_members",
+                "roles",
+                "role_atoms",
                 "user_roles",
                 "access_group_atoms",
             ]

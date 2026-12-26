@@ -1,17 +1,31 @@
 use super::*;
 use syn::{Ident, Token};
 
-fn checked<'a>(input: &'a DeriveInput, kind: &str) -> syn::Result<(Type, Type, Vec<&'a Ident>)> {
+fn checked<'a>(
+    input: &'a DeriveInput,
+    kind: &str,
+) -> syn::Result<(Type, Type, bool, Vec<&'a Ident>)> {
     let name = &input.ident;
     let attr = input
         .attrs
         .iter()
         .find(|a| a.path().is_ident(kind))
         .ok_or_else(|| syn::Error::new_spanned(name, format!("Expected #[{kind}(Book, Row)]")))?;
-    let (book, row) = attr.parse_args_with(|p: syn::parse::ParseStream| {
+    let (book, row, retired) = attr.parse_args_with(|p: syn::parse::ParseStream| {
         let book = p.parse::<Type>()?;
         p.parse::<Token![,]>()?;
-        Ok((book, p.parse::<Type>()?))
+        let row = p.parse::<Type>()?;
+        let retired = if kind == "versioned" && p.peek(Token![,]) {
+            p.parse::<Token![,]>()?;
+            let flag = p.parse::<Ident>()?;
+            if flag != "retired" {
+                return Err(syn::Error::new_spanned(flag, "Expected `retired`"));
+            }
+            true
+        } else {
+            false
+        };
+        Ok((book, row, retired))
     })?;
     if let Data::Struct(data) = &input.data
         && let Fields::Named(fields) = &data.fields
@@ -22,7 +36,7 @@ fn checked<'a>(input: &'a DeriveInput, kind: &str) -> syn::Result<(Type, Type, V
             .iter()
             .filter_map(|f| f.ident.as_ref())
             .collect();
-        return Ok((book, row, fields));
+        return Ok((book, row, retired, fields));
     }
     Err(syn::Error::new_spanned(
         name,
@@ -40,7 +54,8 @@ pub fn versioned(input: DeriveInput) -> syn::Result<TokenStream> {
 
 fn checked_effect(input: DeriveInput, versioned: bool) -> syn::Result<TokenStream> {
     let name = &input.ident;
-    let (book, row, fields) = checked(&input, if versioned { "versioned" } else { "inserted" })?;
+    let (book, row, retired, fields) =
+        checked(&input, if versioned { "versioned" } else { "inserted" })?;
     let mut values = fields.clone();
     let kind = if versioned {
         values.retain(|&f| f != "id" && f != "version");
@@ -48,6 +63,12 @@ fn checked_effect(input: DeriveInput, versioned: bool) -> syn::Result<TokenStrea
             return Err(syn::Error::new_spanned(
                 name,
                 "Include id, version: c1::RowVersion and at least one changed column",
+            ));
+        }
+        if retired && !values.iter().any(|f| *f == "retired") {
+            return Err(syn::Error::new_spanned(
+                name,
+                "#[versioned(..., retired)] requires a `retired: bool` field on the change struct",
             ));
         }
         quote!(Versioned)
@@ -87,9 +108,17 @@ fn checked_effect(input: DeriveInput, versioned: bool) -> syn::Result<TokenStrea
         });
     let matches = quote!(#(#landed)&&*);
     let observe = if versioned {
-        quote! {
-            Some((_, row)) if self.id == receipt => ::c1::RowVersion::observe(self.version, row.version, #matches),
-            _ => ::c1::Observation::Mismatch,
+        if retired {
+            quote! {
+                None if self.id == receipt && self.retired => ::c1::Observation::Applied,
+                Some((_, row)) if self.id == receipt => ::c1::RowVersion::observe(self.version, row.version, #matches),
+                _ => ::c1::Observation::Mismatch,
+            }
+        } else {
+            quote! {
+                Some((_, row)) if self.id == receipt => ::c1::RowVersion::observe(self.version, row.version, #matches),
+                _ => ::c1::Observation::Mismatch,
+            }
         }
     } else {
         quote! {

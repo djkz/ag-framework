@@ -982,7 +982,7 @@ where
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(async move {
-            if let Err(error) = migrate::current(M::MIGRATIONS, M::VIEWS).await {
+            if let Err(error) = migrate::current::<M>().await {
                 eprintln!("{error}");
                 std::process::exit(1);
             }

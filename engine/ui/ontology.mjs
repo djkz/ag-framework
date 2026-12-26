@@ -88,7 +88,8 @@ for (const c of catalog.contracts || []) {
 	for (const s of c.statements || []) {
 		if (s.operation !== "insert" && s.operation !== "update") continue;
 		if (!tableCommands.has(s.table)) tableCommands.set(s.table, new Set());
-		tableCommands.get(s.table).add(c.action);
+		const label = s.across ? `${c.action} (across ${s.across[0]}.${s.across[1]})` : c.action;
+		tableCommands.get(s.table).add(label);
 	}
 }
 const triggersOut = new Map();
@@ -191,8 +192,8 @@ out.push("| Command | Result Relation | Guards / Probes | Writes | Holds |");
 out.push("|---|---|---|---|---|");
 const contracts = [...(catalog.contracts || [])].sort((a, b) => a.action.localeCompare(b.action));
 for (const c of contracts) {
-	const guards = [...new Set((c.statements || []).filter(s => ["lock", "lock_many", "lock_under", "exists"].includes(s.operation)).map(s => s.table))].sort();
-	const writes = [...new Set((c.statements || []).filter(s => ["insert", "update"].includes(s.operation)).map(s => `${s.operation}:${s.table}`))].sort();
+	const guards = [...new Set((c.statements || []).filter(s => ["lock", "lock_many", "lock_under", "exists"].includes(s.operation)).map(s => s.across ? `${s.table} (across ${s.across[0]}.${s.across[1]})` : s.table))].sort();
+	const writes = [...new Set((c.statements || []).filter(s => ["insert", "update"].includes(s.operation)).map(s => s.across ? `${s.operation}:${s.table} (across ${s.across[0]}.${s.across[1]})` : `${s.operation}:${s.table}`))].sort();
 	const holds = [
 		...(c.holds?.names || []),
 		...(c.holds?.rows || []).map(r => Array.isArray(r) ? r.join(":") : String(r)),

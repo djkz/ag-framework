@@ -447,6 +447,8 @@ impl Identities {
         for p in &s.parameters {
             let column = if s.operation == "lock_many" && p.name == "ids" {
                 "id"
+            } else if s.across.is_some() && p.name == "across_target" {
+                "target_id"
             } else {
                 p.name
             };
