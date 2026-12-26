@@ -76,7 +76,7 @@ impl Crash {
                 }
                 continue;
             };
-            if !M::Command::NAMES.contains(&action.as_str()) {
+            if !M::Command::names().contains(&action.as_str()) {
                 return Err("Trace action is absent from this build".into());
             }
             let at = format!(

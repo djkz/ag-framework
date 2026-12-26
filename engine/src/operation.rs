@@ -235,18 +235,19 @@ pub trait Effect<M: Resource>: Send + Sync + 'static {
 /// Implemented by the command enum. Each arm retains its input and output
 /// types until the last possible moment.
 pub trait Dispatch<M: Resource>: Sized {
-    fn action(&self) -> Action<'_, M>;
-    fn observe(change: &M::Change, model: &M, receipt: Uuid) -> Observation;
-    fn predict(change: &M::Change, model: &M) -> Option<M>;
+    type Change: Send + Sync + 'static;
+    fn action(&self) -> Action<'_, M, Self::Change>;
+    fn observe(change: &Self::Change, model: &M, receipt: Uuid) -> Observation;
+    fn predict(change: &Self::Change, model: &M) -> Option<M>;
     fn name(&self) -> &'static str;
     fn part(&self) -> &'static str;
     /// The row it changes, among those it stands on. Two on one page are two edits.
     fn record(&self) -> Option<Uuid>;
     fn inverse(&self) -> Option<Self>;
     fn rebase(&self, model: &M) -> Option<(Self, Self)>;
-    fn writes(change: &M::Change) -> Option<i32>;
-    fn wrote(change: &mut M::Change, version: i32);
-    fn reached(change: &M::Change, model: &M, version: i32) -> bool;
+    fn writes(change: &Self::Change) -> Option<i32>;
+    fn wrote(change: &mut Self::Change, version: i32);
+    fn reached(change: &Self::Change, model: &M, version: i32) -> bool;
     fn submission(&self) -> crate::form::Submit;
     fn compares(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
@@ -261,7 +262,7 @@ pub trait Dispatch<M: Resource>: Sized {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn persist(
-        change: M::Change,
+        change: Self::Change,
         grant: Admission<'_, '_>,
     ) -> impl Future<Output = Result<Write<M::Refusal>, Error>> + Send;
 }

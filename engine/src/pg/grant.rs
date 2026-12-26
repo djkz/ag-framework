@@ -281,8 +281,26 @@ pub(super) fn stores(
         Some(at) => shape.pointer(&at[1..]).cloned().unwrap_or_default(),
         None => v.clone(),
     };
-    let choices = shape["oneOf"].as_array().into_iter().flatten();
+    fn collect_choices<'a>(shape: &'a Value, node: &'a Value, out: &mut Vec<&'a Value>) {
+        let node = match node["$ref"].as_str() {
+            Some(at) => shape.pointer(&at[1..]).unwrap_or(node),
+            None => node,
+        };
+        if let Some(sub) = node["oneOf"]
+            .as_array()
+            .or_else(|| node["anyOf"].as_array())
+        {
+            for item in sub {
+                collect_choices(shape, item, out);
+            }
+        } else {
+            out.push(node);
+        }
+    }
+    let mut choices = Vec::new();
+    collect_choices(shape, shape, &mut choices);
     let Some(request) = choices
+        .into_iter()
         .filter_map(|c| c["properties"].as_object()?.iter().find(|(k, _)| named(k)))
         .map(|(_, v)| open(v))
         .next()
@@ -882,6 +900,22 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
     }
 }
 impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
+    /// Atomically claim a staged blob owned by the authenticated actor in this workspace.
+    /// Automatically rolls back if the command returns `Write::Refused`.
+    pub async fn claim_blob(
+        &mut self,
+        id: crate::StagedBlobId,
+        policy: &'static str,
+    ) -> Result<Option<super::ClaimedBlob>, Error> {
+        super::blobs::claim_staged_blob(
+            self.admission.db,
+            self.admission.scope.target,
+            self.admission.scope.actor,
+            id,
+            policy,
+        )
+        .await
+    }
     pub async fn save<K: From<Uuid> + 'static>(&mut self, step: C::Steps) -> Result<K, Error> {
         const {
             assert!(

@@ -57,3 +57,15 @@ for (const file of files) {
 	console.error(`Uncompiled module: ${relative(process.cwd(), path)} (missing from ${missing}). Check the parent mod declaration.`);
 	process.exitCode = 1;
 }
+
+const viewsDir = resolve(realpathSync(source), "views");
+if (existsSync(viewsDir)) {
+	for (const file of readdirSync(viewsDir, { recursive: true }).sort()) {
+		if (!file.endsWith(".sql")) continue;
+		const path = resolve(viewsDir, file);
+		if (!host.has(path)) {
+			console.error(`Unincluded view file: ${relative(process.cwd(), path)} (missing from ${native}). List it in Store::VIEWS.`);
+			process.exitCode = 1;
+		}
+	}
+}

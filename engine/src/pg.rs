@@ -10,6 +10,10 @@ use axum::{
 use std::future::Future;
 use tokio_postgres::Transaction;
 mod aside;
+mod blobs;
+pub use blobs::{
+    BlobDownload, BlobPolicy, BlobRead, BlobStore, ClaimedBlob, LocalBlobStore, sweep_staged,
+};
 mod codec;
 mod followup;
 pub use followup::{After, Trigger};
@@ -19,12 +23,15 @@ mod schema;
 pub use schema::{Binding, Column, EnumBinding, Physical, Query, Writable, generate};
 mod migrate;
 pub use migrate::Migration;
+mod port;
+pub use port::{
+    OutboxEvent, OutboxPhase, PortClient, PortSpec, PortWorker, Worker, WorkerSpec, outbox_proof,
+};
 mod reader;
 mod updates;
 mod whose;
 pub use properties::{Parameter, PgValue, Storage};
-use reader::Plan;
-pub use reader::Relation;
+pub use reader::{Plan, Relation, ScopedPlan};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 type Db<'a> = Transaction<'a>;
 struct Scope {
@@ -71,6 +78,14 @@ pub trait Store: Resource {
     fn enums() -> Vec<EnumBinding> {
         Vec::new()
     }
+    /// External stateless ports declared by this app, exported in `--plan` and
+    /// checked for schema parity against `plugins/worker.ts`.
+    fn ports() -> Vec<PortSpec> {
+        Vec::new()
+    }
+    /// Rust-owned background workers and the Postgres tables they write, exported
+    /// in `--plan` and surfaced in `ONTOLOGY.md`.
+    const WORKERS: &'static [WorkerSpec] = &[];
     /// Optional per-atom grant rule metadata surfaced in `--plan`, synced to
     /// `c1_known_atoms(atom, rule)` by `./kit migrate`, and verified at startup.
     fn atom_grants() -> std::collections::BTreeMap<String, String> {
@@ -85,6 +100,12 @@ pub trait Store: Resource {
     /// Required database handoffs. The catalog verifies installation, walks verify effects.
     const TRIGGERS: &'static [Trigger] = &[];
     const READ: &'static [Relation<Self::Atom>];
+    /// Key-scoped on-demand reads (never loaded into `Watch<M>` RAM).
+    const SCOPED: &'static [ScopedPlan<Self::Atom>] = &[];
+    /// Upload policies gating `POST /p/{alias}/{target}/blobs?policy={name}`.
+    const BLOB_POLICIES: &'static [BlobPolicy<Self::Atom>] = &[];
+    /// Scoped read views gating `GET /p/{alias}/{target}/blobs/{relation}/{id}`.
+    const BLOB_READS: &'static [BlobRead<Self::Atom>] = &[];
 }
 /// The command chooses from a closed set of scoped statements.
 pub trait Persist<M: Resource>: Effect<M> + Sized {
@@ -524,6 +545,20 @@ mod host;
 mod live;
 #[cfg(feature = "mcp")]
 mod mcp;
-pub use host::serve;
+pub use host::{app_router, serve};
 #[cfg(feature = "mcp")]
 pub use mcp::Tool;
+
+/// Run engine + app migrations and install views/triggers in the current schema.
+pub async fn migrate<M: Store>() -> Result<Vec<String>, Error> {
+    let grants = M::atom_grants();
+    let atoms: Vec<(String, String)> = M::ATOMS
+        .iter()
+        .map(|a| {
+            let name = reader::atom(a)?;
+            let rule = grants.get(&name).cloned().unwrap_or_default();
+            Ok::<_, Error>((name, rule))
+        })
+        .collect::<Result<_, _>>()?;
+    migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await
+}

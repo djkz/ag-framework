@@ -170,7 +170,7 @@ pub(crate) fn inspect<M: Screen>(
             "witness":checked, "controls":views[0]["controls"], "views":views,
             "navigation":resident.titles().collect::<Vec<_>>(),
             "contracts":contracts,
-            "actions":<M::Command as crate::Actions>::NAMES,
+            "actions":<M::Command as crate::Actions>::names(),
         }));
     }
     let (model, command): (M, M::Command) = serde_json::from_value(input)

@@ -18,7 +18,18 @@ macro_rules! migrations {
     };
 }
 
-const ENGINE: &[Migration] = crate::migrations!["0001_engine", "0002_atom_rules"];
+/// Concatenate the read-view files in `views/`. A missing file does not compile.
+#[macro_export]
+macro_rules! views {
+    ($($name:literal),+ $(,)?) => {
+        concat!(
+            $(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/views/", $name, ".sql")), "\n",)+
+        )
+    };
+}
+
+const ENGINE: &[Migration] =
+    crate::migrations!["0001_engine", "0002_atom_rules", "0003_staged_blobs"];
 /// Views and update triggers follow from the tables. They are removed before a
 /// change and installed after it, so no file has to work around them.
 const DERIVED: &str = "derived";

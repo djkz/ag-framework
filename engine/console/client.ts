@@ -92,10 +92,22 @@ export async function connect<Model, Command>(
 	const menu = await request<{
 		targets: [string, string][];
 		schema: {
-			$defs?: Record<string, object>;
-			oneOf?: { required?: string[]; const?: string }[];
+			$defs?: Record<string, Record<string, unknown>>;
+			oneOf?: Record<string, unknown>[];
+			anyOf?: Record<string, unknown>[];
 		} | null;
 	}>("console");
+	const expandActions = (node: Record<string, unknown> | undefined): string[] => {
+		const ref = typeof node?.$ref === "string" && node.$ref.startsWith("#/$defs/")
+			? menu.schema?.$defs?.[node.$ref.slice("#/$defs/".length)]
+			: node;
+		if (!ref) return [];
+		const variants = ref.oneOf ?? ref.anyOf;
+		if (Array.isArray(variants))
+			return variants.flatMap((v) => expandActions(v as Record<string, unknown>));
+		if (Array.isArray(ref.required)) return ref.required as string[];
+		return typeof ref.const === "string" ? [ref.const] : [];
+	};
 	const selected = credentials.target
 		? menu.targets.find(([id]) => id === credentials.target)
 		: menu.targets.length === 1
@@ -196,10 +208,7 @@ export async function connect<Model, Command>(
 		title,
 		target,
 		schema: menu.schema,
-		actions:
-			menu.schema?.oneOf?.flatMap(
-				(variant) => variant.required ?? (variant.const ? [variant.const] : []),
-			) ?? [],
+		actions: menu.schema ? expandActions(menu.schema as Record<string, unknown>) : [],
 		async read() {
 			return (await snapshot()).model;
 		},

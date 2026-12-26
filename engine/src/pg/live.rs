@@ -13,7 +13,7 @@ use tokio_postgres::AsyncMessage;
 
 /// The workspace or person a change concerns. None: look, whoever you are.
 pub(super) type Feed = broadcast::Sender<Option<Uuid>>;
-pub(super) fn start() -> Feed {
+pub(super) fn start(blobs: Option<Arc<dyn BlobStore>>) -> Feed {
     let (feed, _) = broadcast::channel(128);
     let listener = feed.clone();
     tokio::spawn(async move {
@@ -26,7 +26,7 @@ pub(super) fn start() -> Feed {
             sleep(Duration::from_secs(4)).await;
         }
     });
-    tokio::spawn(forget());
+    tokio::spawn(forget(blobs));
     feed
 }
 
@@ -58,9 +58,10 @@ async fn listen(feed: &Feed) -> Result<(), Error> {
 }
 
 const KEEP: Duration = Duration::from_secs(600);
+const STAGED_BLOB_TTL: Duration = Duration::from_secs(3600);
 /// Remove notes once every page has long been able to see them. A slow
 /// transaction holds the mark back, so its late notes are kept as well.
-async fn forget() {
+async fn forget(blobs: Option<Arc<dyn BlobStore>>) {
     let mut marks = VecDeque::new();
     loop {
         sleep(Duration::from_secs(60)).await;
@@ -78,6 +79,9 @@ async fn forget() {
             if let Some((_, mark)) = old {
                 db.execute("DELETE FROM c1_log WHERE xid < ($1::text)::xid8", &[&mark])
                     .await?;
+            }
+            if let Some(store) = blobs.clone() {
+                let _ = blobs::sweep_staged(&**db, store, STAGED_BLOB_TTL).await?;
             }
             Ok::<_, Error>(())
         };
@@ -120,7 +124,12 @@ async fn moment(tx: &Db<'_>) -> Result<(String, String), Error> {
     Ok((row.get(0), row.get(1)))
 }
 
-async fn whole<M: Store + Screen>(plan: &Plan, tx: &Db<'_>, s: Session) -> Result<Watch<M>, Error> {
+async fn whole<M: Store + Screen>(
+    plan: &Plan,
+    tx: &Db<'_>,
+    s: Session,
+    release: Option<&str>,
+) -> Result<Watch<M>, Error> {
     let read_at = Instant::now();
     let (seen, day) = moment(tx).await?;
     let (model, aside) = read::<M>(plan, tx, &s).await?;
@@ -137,6 +146,7 @@ async fn whole<M: Store + Screen>(plan: &Plan, tx: &Db<'_>, s: Session) -> Resul
             session: s.id,
             model: Projection::One(model),
             aside,
+            release: release.map(str::to_owned),
         },
     })
 }
@@ -146,16 +156,17 @@ pub(super) async fn snapshot<M: Store + Screen>(
     headers: &HeaderMap,
     alias: &str,
     target: Option<Uuid>,
+    release: Option<&str>,
 ) -> Result<Option<Watch<M>>, Error> {
     let Some(target) = target else {
-        return across(plan, headers, alias, None).await;
+        return across(plan, headers, alias, None, release).await;
     };
     let mut db = connect().await?;
     let tx = begin(&mut db).await?;
     let Some(s) = authorize(&tx, headers, alias, target, false).await? else {
         return Ok(None);
     };
-    whole(plan, &tx, s).await.map(Some)
+    whole(plan, &tx, s, release).await.map(Some)
 }
 
 async fn across<M: Store + Screen>(
@@ -163,6 +174,7 @@ async fn across<M: Store + Screen>(
     headers: &HeaderMap,
     alias: &str,
     previous: Option<&Watch<M>>,
+    release: Option<&str>,
 ) -> Result<Option<Watch<M>>, Error> {
     let (Some(query), Some(requires), Some(token)) =
         (&plan.overview, &plan.requires, cookie(headers))
@@ -247,6 +259,7 @@ async fn across<M: Store + Screen>(
             session,
             model: Projection::Across { workspaces },
             aside,
+            release: release.map(str::to_owned),
         },
     }))
 }
@@ -256,6 +269,7 @@ struct Subscription<M> {
     target: Option<Uuid>,
     headers: HeaderMap,
     plan: Arc<Plan>,
+    release: Option<Arc<str>>,
     changes: broadcast::Receiver<Option<Uuid>>,
     current: Option<Watch<M>>,
     #[cfg(debug_assertions)]
@@ -301,9 +315,11 @@ impl<M: Store + Screen> Subscription<M> {
                 self.trace
                     .check(&self.plan, &tx, &s, found.as_ref(), &watch.data.model)
                     .await?;
-                if let Some((edits, _)) = found {
+                if let Some((edits, needs)) = found {
                     let aside = (was != watch.data.aside).then(|| watch.data.aside.clone());
-                    if edits.is_empty() && aside.is_none() && !due {
+                    let touched: Vec<String> =
+                        needs.touched.into_iter().map(str::to_owned).collect();
+                    if edits.is_empty() && aside.is_none() && touched.is_empty() && !due {
                         watch.deadline = watch.deadline.min(refresh_at);
                         continue;
                     }
@@ -314,14 +330,22 @@ impl<M: Store + Screen> Subscription<M> {
                         revision: watch.revision,
                         edits,
                         aside,
+                        touched,
                     });
                 }
-                let fresh = whole(&self.plan, &tx, s).await?;
+                let fresh = whole(&self.plan, &tx, s, self.release.as_deref()).await?;
                 return Ok(self.replace(fresh));
             }
             let fresh = match self.target {
                 Some(target) => {
-                    snapshot(&self.plan, &self.headers, &self.alias, Some(target)).await?
+                    snapshot(
+                        &self.plan,
+                        &self.headers,
+                        &self.alias,
+                        Some(target),
+                        self.release.as_deref(),
+                    )
+                    .await?
                 }
                 None => {
                     across(
@@ -329,6 +353,7 @@ impl<M: Store + Screen> Subscription<M> {
                         &self.headers,
                         &self.alias,
                         self.current.as_ref(),
+                        self.release.as_deref(),
                     )
                     .await?
                 }
@@ -353,6 +378,7 @@ impl<M: Store + Screen> Subscription<M> {
                     revision,
                     edits,
                     aside: (old.data.aside != fresh.data.aside).then(|| fresh.data.aside.clone()),
+                    touched: self.plan.scoped.keys().map(|k| (*k).to_owned()).collect(),
                 })
             })
             .unwrap_or_else(|| Refresh::Snapshot {
@@ -410,10 +436,12 @@ pub(super) fn updates<M: Store + Screen>(
     alias: String,
     target: Option<Uuid>,
     headers: HeaderMap,
+    release: Option<Arc<str>>,
 ) -> Response {
     // Subscribe before reading. Hold no transaction or database connection between updates.
     let sub = Subscription::<M> {
         plan,
+        release,
         alias,
         headers,
         target,

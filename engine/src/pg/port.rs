@@ -1,0 +1,887 @@
+//! Engine-checked port boundary: schema specs, verified 4-outcome outbox FSM,
+//! async DB-isolated stdio JSON-lines bridge to a stateless TypeScript worker,
+//! and a declared-worker runner (`Store::WORKERS`).
+use super::{Binding, Error, Store, pool};
+use crate::{
+    Port, PortOutcome,
+    fsm::{Finite, Parallel, Proof, Region, Report, Step},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    future::{Future, poll_fn},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+    time::timeout,
+};
+use tokio_postgres::{AsyncMessage, Transaction};
+use uuid::Uuid;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Compiled JSON Schema specification for one declared external port.
+#[derive(Clone, Debug, Serialize)]
+pub struct PortSpec {
+    pub name: &'static str,
+    pub input: serde_json::Value,
+    pub output: serde_json::Value,
+}
+
+impl PortSpec {
+    pub fn of<P: Port>() -> Self {
+        Self {
+            name: P::NAME,
+            input: serde_json::json!(schemars::schema_for!(P::Input)),
+            output: serde_json::json!(schemars::schema_for!(P::Output)),
+        }
+    }
+}
+
+/// Declares a Rust-owned background worker, the Postgres tables it writes, and
+/// the external ports it invokes. Exported in `--plan` and `ONTOLOGY.md`.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct WorkerSpec {
+    pub name: &'static str,
+    pub writes: &'static [&'static str],
+    pub ports: &'static [&'static str],
+}
+
+pub(super) fn validate_ports(ports: &[PortSpec]) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for spec in ports {
+        port_name(spec.name)?;
+        if !seen.insert(spec.name) {
+            return Err(format!("Duplicate Store::ports() declaration for `{}`", spec.name).into());
+        }
+    }
+    if !ports.is_empty() {
+        outbox_proof().map_err(Error::from)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_workers(
+    workers: &[WorkerSpec],
+    schema: &[Binding],
+    ports: &[PortSpec],
+) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for worker in workers {
+        port_name(worker.name)?;
+        if !seen.insert(worker.name) {
+            return Err(
+                format!("Duplicate Store::WORKERS declaration for `{}`", worker.name).into(),
+            );
+        }
+        if !schema.is_empty() {
+            for &table in worker.writes {
+                if !schema.iter().any(|b| !b.view && b.name == table) {
+                    return Err(format!(
+                        "Worker `{}` declares write to unknown base table `{table}`",
+                        worker.name
+                    )
+                    .into());
+                }
+            }
+        }
+        for &port in worker.ports {
+            if !ports.iter().any(|p| p.name == port) {
+                return Err(format!(
+                    "Worker `{}` references undeclared port `{port}`",
+                    worker.name
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn port_name(name: &str) -> Result<&str, Error> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !valid {
+        return Err(format!("Invalid port or worker name {name:?}").into());
+    }
+    Ok(name)
+}
+
+/// Durable phase of an outbox row across Tx 1 (claim/suppress) and Tx 2 (settle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Finite, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxPhase {
+    Queued,
+    Suppressed,
+    Uncertain,
+    Captured,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Finite)]
+pub enum OutboxEvent {
+    Suppress,
+    Claim,
+    Accepted,
+    Declined,
+    PreflightFailed,
+    Lost,
+}
+
+impl Region<OutboxEvent> for OutboxPhase {
+    fn react(self, event: OutboxEvent) -> Step<Self> {
+        use {OutboxEvent::*, OutboxPhase::*, Step::*};
+        match (self, event) {
+            (Queued, Suppress) => To(Suppressed),
+            (Queued, Claim) => To(Uncertain),
+            (Uncertain, Accepted) => To(Captured),
+            (Uncertain, Declined) => To(Refused),
+            // PreflightFailed guarantees sent === false, so the row returns to Queued.
+            (Uncertain, PreflightFailed) => To(Queued),
+            // Lost means remote state is unknown; keep Uncertain for reconciliation.
+            (Uncertain, Lost) => To(Uncertain),
+            _ => Refuse,
+        }
+    }
+}
+
+impl OutboxPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Suppressed => "suppressed",
+            Self::Uncertain => "uncertain",
+            Self::Captured => "captured",
+            Self::Refused => "refused",
+        }
+    }
+
+    pub fn transition(self, event: OutboxEvent) -> Option<Self> {
+        (self,).step(event).map(|(next,)| next)
+    }
+
+    pub fn settle<O>(self, outcome: &PortOutcome<O>) -> Option<Self> {
+        let event = match outcome {
+            PortOutcome::Accepted { .. } => OutboxEvent::Accepted,
+            PortOutcome::Declined { .. } => OutboxEvent::Declined,
+            PortOutcome::PreflightFailed { .. } => OutboxEvent::PreflightFailed,
+            PortOutcome::Lost { .. } => OutboxEvent::Lost,
+        };
+        self.transition(event)
+    }
+}
+
+pub fn outbox_proof() -> Result<Report, String> {
+    use {OutboxEvent::*, OutboxPhase::*};
+    Proof::new("Outbox", (Queued,))
+        .law(
+            "Ineligible work is suppressed before external I/O",
+            Suppress,
+            Queued,
+            Suppressed,
+        )
+        .law(
+            "Eligible work commits as uncertain before external I/O",
+            Claim,
+            Queued,
+            Uncertain,
+        )
+        .law(
+            "Accepted delivery captures its receipt",
+            Accepted,
+            Uncertain,
+            Captured,
+        )
+        .law(
+            "Definite refusal settles as refused",
+            Declined,
+            Uncertain,
+            Refused,
+        )
+        .law(
+            "Preflight failure returns unsent work to queued",
+            PreflightFailed,
+            Uncertain,
+            Queued,
+        )
+        .law(
+            "Lost or unreadable reply leaves claimed work uncertain",
+            Lost,
+            Uncertain,
+            Uncertain,
+        )
+        .check()
+}
+
+fn is_forbidden_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "C1_DATABASE"
+        || upper == "DATABASE_URL"
+        || upper == "KIT_DB"
+        || upper == "C1_PG_CA_FILE"
+        || upper.starts_with("PG")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ready {
+    v: u8,
+}
+
+#[derive(Serialize)]
+struct Request<'a, I> {
+    id: Uuid,
+    port: &'static str,
+    input: &'a I,
+}
+
+#[derive(Deserialize)]
+struct Reply<O> {
+    id: Uuid,
+    #[serde(flatten)]
+    outcome: PortOutcome<O>,
+}
+
+/// Async stdio JSON-lines bridge to a stateless Bun port worker.
+/// Clears environment variables, passes `--no-env-file` so Bun cannot load `.env`,
+/// enforces read/write timeouts, and kills the child on drop or timeout.
+pub struct PortWorker {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    timeout: Duration,
+}
+
+impl PortWorker {
+    pub async fn spawn(script: impl AsRef<Path>, env: &[(&str, &str)]) -> Result<Self, Error> {
+        Self::spawn_with_options(script, env, None, DEFAULT_TIMEOUT).await
+    }
+
+    pub async fn spawn_with_options(
+        script: impl AsRef<Path>,
+        env: &[(&str, &str)],
+        cwd: Option<&Path>,
+        call_timeout: Duration,
+    ) -> Result<Self, Error> {
+        for &(key, _) in env {
+            if is_forbidden_env(key) {
+                return Err(
+                    format!("Refusing to pass database env var {key:?} to port worker").into(),
+                );
+            }
+        }
+        let mut cmd = Command::new("bun");
+        cmd.arg("--no-env-file")
+            .arg("--no-install")
+            .arg(script.as_ref())
+            .env_clear()
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for key in ["PATH", "HOME", "TMPDIR"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        for &(key, val) in env {
+            cmd.env(key, val);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Cannot start port worker: {e}"))?;
+        let input = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Port worker stdout unavailable")?;
+        let mut worker = Self {
+            child,
+            input,
+            output: BufReader::new(stdout),
+            timeout: call_timeout,
+        };
+        let handshake_timeout = call_timeout.max(Duration::from_secs(5));
+        let ready: Ready = match worker.read_line_json_within(4096, handshake_timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                worker.kill().await;
+                return Err(format!("Port worker handshake failed: {e}").into());
+            }
+        };
+        if ready.v != 1 {
+            worker.kill().await;
+            return Err(format!("Unsupported port worker version {}", ready.v).into());
+        }
+        Ok(worker)
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.input.is_some() && self.child.try_wait().ok().flatten().is_none()
+    }
+
+    pub async fn call<P: Port>(&mut self, id: Uuid, input: &P::Input) -> PortOutcome<P::Output> {
+        let Some(pipe) = self.input.as_mut() else {
+            return PortOutcome::PreflightFailed {
+                reason: Some("Port worker closed before send".into()),
+            };
+        };
+        let req = Request {
+            id,
+            port: P::NAME,
+            input,
+        };
+        let mut frame = match serde_json::to_vec(&req) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return PortOutcome::PreflightFailed {
+                    reason: Some(format!("Cannot serialize port input: {e}")),
+                };
+            }
+        };
+        frame.push(b'\n');
+        let wrote = timeout(self.timeout, async {
+            pipe.write_all(&frame).await?;
+            pipe.flush().await
+        })
+        .await;
+        if !matches!(wrote, Ok(Ok(()))) {
+            self.kill().await;
+            return PortOutcome::Lost {
+                reason: Some("Port worker write interrupted or timed out".into()),
+            };
+        }
+        match self.read_line_json::<Reply<P::Output>>(65536).await {
+            Ok(reply) if reply.id == id => reply.outcome,
+            Ok(_) => {
+                self.kill().await;
+                PortOutcome::Lost {
+                    reason: Some("Port worker replied with mismatched request id".into()),
+                }
+            }
+            Err(reason) => {
+                self.kill().await;
+                PortOutcome::Lost {
+                    reason: Some(reason),
+                }
+            }
+        }
+    }
+
+    async fn read_line_json<T: serde::de::DeserializeOwned>(
+        &mut self,
+        limit: u64,
+    ) -> Result<T, String> {
+        self.read_line_json_within(limit, self.timeout).await
+    }
+
+    async fn read_line_json_within<T: serde::de::DeserializeOwned>(
+        &mut self,
+        limit: u64,
+        wait: Duration,
+    ) -> Result<T, String> {
+        let mut line = String::new();
+        let read = timeout(wait, async {
+            let mut limited = (&mut self.output).take(limit);
+            limited.read_line(&mut line).await
+        })
+        .await;
+        match read {
+            Err(_) => return Err("Port worker timed out".into()),
+            Ok(Err(e)) => return Err(format!("Port worker read failed: {e}")),
+            Ok(Ok(_)) => {}
+        }
+        if !line.ends_with('\n') {
+            return Err("Missing or oversized port worker reply".into());
+        }
+        serde_json::from_str(&line).map_err(|e| format!("Malformed port worker reply: {e}"))
+    }
+
+    async fn kill(&mut self) {
+        self.input.take();
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    pub async fn close(mut self) -> Result<(), Error> {
+        self.input.take();
+        match timeout(Duration::from_secs(5), self.child.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(format!("Port worker exited with {status}").into()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                Err("Port worker did not exit cleanly".into())
+            }
+        }
+    }
+}
+
+/// Async persistent client for a stateless Bun port worker.
+/// Lazily spawns on first call and respawns cleanly after any `Lost` outcome.
+pub struct PortClient {
+    script: PathBuf,
+    env: Vec<(String, String)>,
+    timeout: Duration,
+    worker: Mutex<Option<PortWorker>>,
+}
+
+impl PortClient {
+    pub fn new(script: PathBuf, env: Vec<(String, String)>) -> Result<Self, Error> {
+        for (k, _) in &env {
+            if is_forbidden_env(k) {
+                return Err(
+                    format!("Refusing to pass database env var {k:?} to port worker").into(),
+                );
+            }
+        }
+        Ok(Self {
+            script,
+            env,
+            timeout: DEFAULT_TIMEOUT,
+            worker: Mutex::new(None),
+        })
+    }
+
+    pub async fn call<P: Port>(&self, id: Uuid, input: &P::Input) -> PortOutcome<P::Output> {
+        let mut guard = self.worker.lock().await;
+        if guard.as_mut().is_none_or(|w| !w.is_alive()) {
+            let pairs: Vec<(&str, &str)> = self
+                .env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            match PortWorker::spawn_with_options(&self.script, &pairs, None, self.timeout).await {
+                Ok(w) => *guard = Some(w),
+                Err(e) => {
+                    return PortOutcome::PreflightFailed {
+                        reason: Some(e.to_string()),
+                    };
+                }
+            }
+        }
+        guard
+            .as_mut()
+            .expect("port worker spawned")
+            .call::<P>(id, input)
+            .await
+    }
+
+    pub async fn close(&self) {
+        if let Some(worker) = self.worker.lock().await.take() {
+            let _ = worker.close().await;
+        }
+    }
+}
+
+/// Scoped Postgres execution context for a declared `Store::WORKERS` entry.
+/// Replaces unrestricted pool access so every Rust worker is declared in `--plan`
+/// and visible in `ONTOLOGY.md`.
+pub struct Worker {
+    spec: &'static WorkerSpec,
+}
+
+impl Worker {
+    pub fn for_store<M: Store>(name: &'static str) -> Result<Self, Error> {
+        let spec = M::WORKERS
+            .iter()
+            .find(|w| w.name == name)
+            .ok_or_else(|| format!("Worker {name:?} is not declared in Store::WORKERS"))?;
+        Ok(Self { spec })
+    }
+
+    pub fn spec(&self) -> &'static WorkerSpec {
+        self.spec
+    }
+
+    /// Execute one short Postgres transaction and commit on `Ok`.
+    pub async fn tx<F, T>(&self, f: F) -> Result<T, Error>
+    where
+        F: std::ops::AsyncFnOnce(&Transaction<'_>) -> Result<T, Error>,
+    {
+        let mut db = pool::connect().await?;
+        let client: &mut tokio_postgres::Client = &mut db;
+        let tx = client.transaction().await?;
+        let result = f(&tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Run a single-shot async worker pass on a dedicated Tokio runtime.
+    pub fn run<F, Fut, T>(self, f: F) -> Result<T, Error>
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        tokio::runtime::Runtime::new()?.block_on(f(self))
+    }
+
+    /// Listen on `<channel_prefix><md5(current_schema())>` and invoke `on_wake`
+    /// on startup and on every notification, reconnecting on Postgres restarts.
+    pub fn listen<F, R>(
+        self,
+        channel_prefix: &str,
+        mut on_ready: Option<R>,
+        mut on_wake: F,
+    ) -> Result<(), Error>
+    where
+        F: std::ops::AsyncFnMut(&Self) -> Result<(), Error>,
+        R: FnOnce(),
+    {
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            loop {
+                if let Err(e) =
+                    listen_once(&self, channel_prefix, &mut on_ready, &mut on_wake).await
+                {
+                    eprintln!("Worker `{}` listener unavailable: {e}", self.spec.name);
+                }
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        })
+    }
+}
+
+async fn listen_once<F, R>(
+    worker: &Worker,
+    channel_prefix: &str,
+    on_ready: &mut Option<R>,
+    on_wake: &mut F,
+) -> Result<(), Error>
+where
+    F: std::ops::AsyncFnMut(&Worker) -> Result<(), Error>,
+    R: FnOnce(),
+{
+    let database = pool::database()?;
+    let (db, mut connection) = timeout(
+        Duration::from_secs(5),
+        database.config.connect(database.tls.clone()),
+    )
+    .await??;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+    let subscribe = async {
+        let channel: String = db
+            .query_one(
+                "SELECT $1::text || md5(current_schema())",
+                &[&channel_prefix],
+            )
+            .await?
+            .try_get(0)?;
+        db.batch_execute(&format!("LISTEN {channel}")).await?;
+        let _ = tx.try_send(());
+        std::future::pending::<Result<(), Error>>().await
+    };
+    let pump = async {
+        while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            if let AsyncMessage::Notification(_) = message? {
+                let _ = tx.try_send(());
+            }
+        }
+        Err::<(), Error>("Worker Postgres listener closed".into())
+    };
+    let runner = async {
+        while rx.recv().await.is_some() {
+            while rx.try_recv().is_ok() {}
+            if let Err(e) = on_wake(worker).await {
+                eprintln!("Worker `{}` cycle failed: {e}", worker.spec.name);
+            }
+            if let Some(ready) = on_ready.take() {
+                ready();
+            }
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::select! {
+        r = subscribe => r,
+        r = pump => r,
+        r = runner => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg::Column;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct EchoInput {
+        mode: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct EchoOutput {
+        ok: bool,
+        has_db_env: bool,
+        env_keys: Vec<String>,
+    }
+
+    struct EchoPort;
+    impl Port for EchoPort {
+        const NAME: &'static str = "test.echo";
+        type Input = EchoInput;
+        type Output = EchoOutput;
+    }
+
+    #[test]
+    fn outbox_fsm_proof_and_transitions_hold() {
+        let report = outbox_proof().expect("Outbox FSM proof must pass");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["name"], "Outbox");
+        assert_eq!(json["states"], 5);
+
+        assert_eq!(
+            OutboxPhase::Queued.transition(OutboxEvent::Suppress),
+            Some(OutboxPhase::Suppressed)
+        );
+        assert_eq!(
+            OutboxPhase::Queued.transition(OutboxEvent::Claim),
+            Some(OutboxPhase::Uncertain)
+        );
+        assert_eq!(
+            OutboxPhase::Uncertain.settle(&PortOutcome::Accepted { output: "r1" }),
+            Some(OutboxPhase::Captured)
+        );
+        assert_eq!(
+            OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::Declined {
+                reason: Some("bad".into())
+            }),
+            Some(OutboxPhase::Refused)
+        );
+        // PreflightFailed guarantees sent === false -> returns cleanly to Queued!
+        assert_eq!(
+            OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::PreflightFailed { reason: None }),
+            Some(OutboxPhase::Queued)
+        );
+        // Lost means remote state is unknown -> remains Uncertain!
+        assert_eq!(
+            OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::Lost { reason: None }),
+            Some(OutboxPhase::Uncertain)
+        );
+        // Terminal states refuse further transitions.
+        for terminal in [
+            OutboxPhase::Suppressed,
+            OutboxPhase::Captured,
+            OutboxPhase::Refused,
+        ] {
+            for &event in OutboxEvent::ALL {
+                assert_eq!(terminal.transition(event), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn port_worker_round_trip_blocks_dotenv_and_times_out_hung_child() {
+        // Refuse DB env vars explicitly.
+        let err = PortWorker::spawn("/nonexistent.ts", &[("C1_DATABASE", "postgres://x")])
+            .await
+            .err()
+            .expect("should refuse C1_DATABASE");
+        assert!(err.to_string().contains("C1_DATABASE"));
+        assert!(
+            PortWorker::spawn("/nonexistent.ts", &[("DATABASE_URL", "postgres://x")])
+                .await
+                .is_err()
+        );
+        assert!(
+            PortWorker::spawn("/nonexistent.ts", &[("PGHOST", "127.0.0.1")])
+                .await
+                .is_err()
+        );
+
+        // Temp CWD with a `.env` file containing DB secrets: Bun MUST NOT auto-load it.
+        let dir = std::env::temp_dir().join(format!("c1-port-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            "DATABASE_URL=postgres://secret@127.0.0.1/secret\nC1_DATABASE=postgres://leaked\n",
+        )
+        .unwrap();
+        let script = dir.join("worker.ts");
+        std::fs::write(
+            &script,
+            r#"
+process.stdout.write(JSON.stringify({ v: 1 }) + "\n");
+for await (const line of console) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  const mode = req.input.mode;
+  if (mode === "accept") {
+    const keys = Object.keys(process.env).sort();
+    const hasDb = keys.some(k => k === "C1_DATABASE" || k === "DATABASE_URL" || k === "KIT_DB" || k.startsWith("PG"));
+    process.stdout.write(JSON.stringify({ id: req.id, event: "Accepted", output: { ok: true, has_db_env: hasDb, env_keys: keys } }) + "\n");
+  } else if (mode === "decline") {
+    process.stdout.write(JSON.stringify({ id: req.id, event: "Declined", reason: "rejected" }) + "\n");
+  } else if (mode === "preflight") {
+    process.stdout.write(JSON.stringify({ id: req.id, event: "PreflightFailed", reason: "bad input" }) + "\n");
+  } else if (mode === "hang") {
+    await new Promise(() => {});
+  } else if (mode === "crash") {
+    process.exit(1);
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut worker = PortWorker::spawn_with_options(
+            &script,
+            &[("C1_SAFE_FLAG", "yes")],
+            Some(&dir),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+
+        let out = worker
+            .call::<EchoPort>(
+                Uuid::new_v4(),
+                &EchoInput {
+                    mode: "accept".into(),
+                },
+            )
+            .await;
+        match out {
+            PortOutcome::Accepted { output } => {
+                assert!(output.ok);
+                assert!(
+                    !output.has_db_env,
+                    "worker leaked DB env (possibly from .env!): {:?}",
+                    output.env_keys
+                );
+                assert!(output.env_keys.contains(&"C1_SAFE_FLAG".to_string()));
+                assert!(!output.env_keys.contains(&"C1_DATABASE".to_string()));
+                assert!(!output.env_keys.contains(&"DATABASE_URL".to_string()));
+            }
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+
+        let out = worker
+            .call::<EchoPort>(
+                Uuid::new_v4(),
+                &EchoInput {
+                    mode: "decline".into(),
+                },
+            )
+            .await;
+        assert_eq!(
+            out,
+            PortOutcome::Declined {
+                reason: Some("rejected".into())
+            }
+        );
+
+        let out = worker
+            .call::<EchoPort>(
+                Uuid::new_v4(),
+                &EchoInput {
+                    mode: "preflight".into(),
+                },
+            )
+            .await;
+        assert_eq!(
+            out,
+            PortOutcome::PreflightFailed {
+                reason: Some("bad input".into())
+            }
+        );
+
+        // Hung worker times out cleanly -> Lost, and child is killed!
+        let started = tokio::time::Instant::now();
+        let out = worker
+            .call::<EchoPort>(
+                Uuid::new_v4(),
+                &EchoInput {
+                    mode: "hang".into(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(out, PortOutcome::Lost { ref reason } if reason.as_deref().is_some_and(|r| r.contains("timed out"))),
+            "expected Lost(timed out), got {out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!worker.is_alive());
+
+        // Crashed worker -> Lost!
+        let mut worker2 =
+            PortWorker::spawn_with_options(&script, &[], Some(&dir), Duration::from_secs(2))
+                .await
+                .unwrap();
+        let out = worker2
+            .call::<EchoPort>(
+                Uuid::new_v4(),
+                &EchoInput {
+                    mode: "crash".into(),
+                },
+            )
+            .await;
+        assert!(matches!(out, PortOutcome::Lost { .. }));
+        assert!(!worker2.is_alive());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_spec_and_worker_validation_reject_duplicates_and_unknown_targets() {
+        let spec = PortSpec::of::<EchoPort>();
+        assert_eq!(spec.name, "test.echo");
+        let props: BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(spec.input["properties"].clone()).unwrap();
+        assert!(props.contains_key("mode"));
+        assert!(port_name("dispatch.send").is_ok());
+        assert!(port_name("BadName").is_err());
+        assert!(port_name("").is_err());
+        assert!(validate_ports(std::slice::from_ref(&spec)).is_ok());
+        let dup = validate_ports(&[spec.clone(), spec.clone()]).unwrap_err();
+        assert!(dup.to_string().contains("Duplicate Store::ports()"));
+
+        crate::pg_table!(table sample_outbox {
+            id: ("uuid", true, None),
+        });
+        let schema = &[sample_outbox::BINDING];
+        let good = WorkerSpec {
+            name: "sample",
+            writes: &["sample_outbox"],
+            ports: &["test.echo"],
+        };
+        assert!(validate_workers(&[good], schema, std::slice::from_ref(&spec)).is_ok());
+        assert!(
+            validate_workers(
+                &[WorkerSpec {
+                    name: "bad_table",
+                    writes: &["missing_table"],
+                    ports: &["test.echo"],
+                }],
+                schema,
+                std::slice::from_ref(&spec),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_workers(
+                &[WorkerSpec {
+                    name: "bad_port",
+                    writes: &["sample_outbox"],
+                    ports: &["unknown.port"],
+                }],
+                schema,
+                &[spec],
+            )
+            .is_err()
+        );
+    }
+}

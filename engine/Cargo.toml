@@ -16,7 +16,7 @@ futures-util="0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio-postgres.workspace=true
 schemars.workspace=true
-tokio={version="1", features=["rt-multi-thread","macros","net","sync","time"]}
+tokio={version="1", features=["rt-multi-thread","macros","net","sync","time","process","io-util"]}
 axum="0.8"
 argon2 = "0.5"
 deadpool-postgres = { version = "0.14", default-features = false }

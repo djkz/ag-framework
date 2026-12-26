@@ -254,11 +254,33 @@ fn notices<M: Screen>(app: Replica<M>) -> impl IntoView + use<M> {
             </div>
         }
     });
-    let lost = app.lost.get().map(|text| {
+    let outdated = app.outdated.get().then(|| {
+        let unsaved = app.has_unsaved();
+        let text = if unsaved {
+            "A new version is ready. Finish or save your edits, then reload."
+        } else {
+            "A new version is ready."
+        };
+        let action = if unsaved { "Reload anyway" } else { "Reload" };
+        view! {
+            <div class="kit-notice" role="alert" data-kind="warning">
+                <span>{text}</span>
+                <button type="button" on:click=move |_| { let _ = window().location().reload(); }>{action}</button>
+            </div>
+        }
+    });
+    let lost = app.lost.get().map(|stranded| {
+        app.model.track();
+        let label = stranded.command.action().label;
+        let text = format!("{label} · Not saved. {}", stranded.reason);
+        let recoverable = app.refill(&stranded.command).is_some();
         view! {
             <div class="kit-notice" role="alert" data-kind="error">
                 <span>{text}</span>
-                <button type="button" on:click=move |_|app.lost.set(None)>"Dismiss"</button>
+                {recoverable.then(|| view! {
+                    <button type="button" on:click=move |_| app.resume_stranded()>"Edit again"</button>
+                })}
+                <button type="button" on:click=move |_| app.lost.set(None)>"Dismiss"</button>
             </div>
         }
     });
@@ -291,7 +313,7 @@ fn notices<M: Screen>(app: Replica<M>) -> impl IntoView + use<M> {
             })
             .collect_view()
     });
-    (unread, aside, lost, refused)
+    (outdated, unread, aside, lost, refused)
 }
 fn mount<M: Screen>(
     has_preview: bool,

@@ -94,7 +94,8 @@ impl<M: Screen> Replica<M> {
             }
         });
     }
-    /// Close an edit that has no form to finish it, and say so if it held anything.
+    /// Close an edit that has no form to finish it, preserving what was typed so
+    /// the user can reopen it if the row or permission is available again.
     pub(super) fn strand(self, reason: &'static str) {
         let open = self.draft.with_untracked(|d| {
             d.as_ref()
@@ -105,9 +106,11 @@ impl<M: Screen> Replica<M> {
         let typed = self.input.get_untracked().filter(|c| *c != initial);
         self.close_editor();
         if let Some(command) = typed {
-            let label = command.action().label;
-            self.lost
-                .set(Some(format!("{label} · Not saved. {reason}")));
+            self.lost.set(Some(replica::Stranded {
+                command,
+                reason,
+                route: self.route.get_untracked(),
+            }));
         }
     }
     pub(super) fn close_editor(self) {

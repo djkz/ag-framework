@@ -33,7 +33,7 @@ const plan = JSON.parse(readFileSync(planPath, "utf8"));
 const ENGINE_TABLES = new Set([
 	"actors", "sessions", "signed_in", "targets", "access",
 	"access_atoms", "timed_grants", "receipts", "c1_log",
-	"c1_migrations", "c1_known_atoms",
+	"c1_migrations", "c1_known_atoms", "c1_staged_blobs",
 ]);
 
 function scanExternalWriters(knownTables) {
@@ -63,9 +63,10 @@ function scanExternalWriters(knownTables) {
 }
 
 const bindings = catalog.bindings || {};
-const baseTables = Object.keys(bindings)
-	.filter(name => !name.startsWith("read_") && !ENGINE_TABLES.has(name))
-	.sort();
+const baseTables = [...new Set([
+	...Object.keys(bindings).filter(name => !name.startsWith("read_") && !ENGINE_TABLES.has(name)),
+	...(plan.workers || []).flatMap(w => w.writes || []),
+])].sort();
 const knownSet = new Set(baseTables);
 const extWriters = scanExternalWriters(knownSet);
 const showExternal = Boolean(externalDir);
@@ -97,6 +98,20 @@ for (const t of catalog.writes?.triggers || []) {
 	triggersIn.get(t.destination).push(`${t.table}.${t.name}`);
 }
 
+// Map tables & ports -> Rust-owned background workers from plan.workers.
+const tableWorkers = new Map();
+const portWorkers = new Map();
+for (const w of plan.workers || []) {
+	for (const table of w.writes || []) {
+		if (!tableWorkers.has(table)) tableWorkers.set(table, new Set());
+		tableWorkers.get(table).add(w.name);
+	}
+	for (const port of w.ports || []) {
+		if (!portWorkers.has(port)) portWorkers.set(port, new Set());
+		portWorkers.get(port).add(w.name);
+	}
+}
+const showWorkers = (plan.workers || []).length > 0;
 const relationInfo = [];
 const atomReads = new Map();
 for (const rel of catalog.reads?.relations || []) {
@@ -134,27 +149,28 @@ out.push("");
 
 out.push("## 1. Tables & Writers");
 out.push("");
-if (showExternal) {
-	out.push(`| Table | Parent FK | Owner Col | Read Views | C1 Command Writers | Triggers | External \`${externalDir}/\` Writers |`);
-	out.push("|---|---|---|---|---|---|---|");
-} else {
-	out.push("| Table | Parent FK | Owner Col | Read Views | C1 Command Writers | Triggers |");
-	out.push("|---|---|---|---|---|---|");
-}
+const headers = ["Table", "Parent FK", "Owner Col", "Read Views", "C1 Command Writers"];
+if (showWorkers) headers.push("Rust Workers");
+headers.push("Triggers");
+if (showExternal) headers.push(`External \`${externalDir}/\` Writers`);
+out.push(`| ${headers.join(" | ")} |`);
+out.push(`|${headers.map(() => "---").join("|")}|`);
 for (const table of baseTables) {
 	const cols = bindings[table] || [];
 	const parents = [...new Set(cols.map(c => c.parent).filter(Boolean))].sort();
 	const hasOwner = cols.some(c => c.name === "owner_id") ? "yes" : "—";
 	const views = [...(tableViews.get(table) || [])].sort();
 	const cmds = [...(tableCommands.get(table) || [])].sort();
+	const workers = [...(tableWorkers.get(table) || [])].sort();
 	const trigs = [...(triggersOut.get(table) || []), ...(triggersIn.get(table) || []).map(x => `← ${x}`)].sort();
-	const base = `| ${code(table)} | ${list(parents)} | ${hasOwner} | ${list(views)} | ${list(cmds)} | ${trigs.length ? trigs.join("; ") : "—"} |`;
+	const cells = [code(table), list(parents), hasOwner, list(views), list(cmds)];
+	if (showWorkers) cells.push(list(workers));
+	cells.push(trigs.length ? trigs.join("; ") : "—");
 	if (showExternal) {
 		const ext = [...(extWriters.get(table) || [])].sort();
-		out.push(`${base} ${list(ext)} |`);
-	} else {
-		out.push(base);
+		cells.push(list(ext));
 	}
+	out.push(`| ${cells.join(" | ")} |`);
 }
 out.push("");
 
@@ -205,5 +221,20 @@ for (const atom of [...(plan.atoms || [])].sort()) {
 	}
 }
 out.push("");
+
+const ports = [...(plan.ports || [])].sort((a, b) => a.name.localeCompare(b.name));
+if (ports.length) {
+	out.push("## 5. External Ports");
+	out.push("");
+	out.push("| Port | Rust Workers | Input Fields | Output Fields |");
+	out.push("|---|---|---|---|");
+	for (const p of ports) {
+		const owners = [...(portWorkers.get(p.name) || [])].sort();
+		const inFields = Object.keys(p.input?.properties || {}).sort();
+		const outFields = Object.keys(p.output?.properties || {}).sort();
+		out.push(`| ${code(p.name)} | ${list(owners)} | ${list(inFields)} | ${list(outFields)} |`);
+	}
+	out.push("");
+}
 
 process.stdout.write(out.join("\n"));

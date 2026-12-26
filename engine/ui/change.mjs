@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { current, focus, property, resolve, declaredGraph, previous, resultGroups, showEffects, showTriggers } from "./paths.mjs";
 
 const [app, mode, id] = process.argv.slice(2);
+const appDir = existsSync(`examples/${app}/Cargo.toml`) ? `examples/${app}` : app;
 const spec = "checks/changes/"+id+".json";
 const saved = ".oracle/"+app+"-"+id+".plan.json";
 const full = ".oracle/"+app+".paths.json";
@@ -45,19 +46,35 @@ function suggestAction(action, draft) {
             print("Editor hint:",m);
     }
 }
-// Every view is defined once, in the app's views.sql.
-function viewSites(file) {
+// Every view is defined once, in the app's views.sql or views/*.sql.
+function viewSites(app) {
     const sites = new Map();
-    if (existsSync(file)) readFileSync(file,"utf8").split("\n").forEach((line,i)=>{
-        const view = /^\s*CREATE VIEW (\w+)/i.exec(line);
-        if (view) sites.set(view[1], file+":"+(i+1));
-    });
+    const files = [];
+    if (existsSync(app+"/views.sql")) files.push(app+"/views.sql");
+    if (existsSync(app+"/views")) {
+        for (const name of readdirSync(app+"/views").sort()) {
+            if (name.endsWith(".sql")) files.push(app+"/views/"+name);
+        }
+    }
+    for (const file of files) {
+        readFileSync(file,"utf8").split("\n").forEach((line,i)=>{
+            const view = /^\s*CREATE VIEW (\w+)/i.exec(line);
+            if (view) sites.set(view[1], file+":"+(i+1));
+        });
+    }
     return sites;
 }
 
 // Text matches locate likely source sites. They do not certify a branch.
 function sourceHints(report, effects, scope) {
-    for (const file of new Set((report.sources??[]).map(s=>s.file))) {
+    const files = new Set((report.sources??[]).map(s=>s.file));
+    const storeDir = join(appDir, "src", "store");
+    if (existsSync(storeDir)) {
+        for (const f of readdirSync(storeDir).sort()) {
+            if (f.endsWith(".rs") && f !== "db.rs") files.add(join(storeDir, f));
+        }
+    }
+    for (const file of files) {
         if (!existsSync(file)) continue;
         const lines = readFileSync(file,"utf8").split("\n");
         for (const word of effects) {
@@ -109,7 +126,7 @@ function suggestRelation(report) {
     const effects = showEffects(report, links.map(l=>l.action), relation);
     for (const t of report.declared??[]) if (t.table===relation)
         console.log("Declared trigger:",t.name,"→",t.function,"→",t.destination);
-    const sites = viewSites(app+"/views.sql");
+    const sites = viewSites(appDir);
     for (const view of views) {
         console.log("Projection:",view,sites.get(view)??"");
         for (const p of report.probes??[]) if (p.property.split(".")[0]===view)

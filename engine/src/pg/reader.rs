@@ -1,6 +1,6 @@
 //! Compile declared projections once. No subject, session or grant lives in the plan.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,12 +12,76 @@ pub enum Relation<A> {
     Granted(&'static str, A),
 }
 
+/// Const registration entry for a `Scoped<M>` on-demand read projection.
+#[derive(Clone, Copy)]
+pub struct ScopedPlan<A: 'static> {
+    pub relation: &'static str,
+    pub column: &'static str,
+    pub requires: Option<A>,
+    pub limit: usize,
+    pub(super) row_types: fn() -> RowTypes,
+    pub(super) by_brand: fn() -> Brand,
+    pub(super) validate: fn(serde_json::Value) -> Result<serde_json::Value, String>,
+}
+impl<A: 'static> ScopedPlan<A> {
+    pub const fn of<M: Resource<Atom = A>, T: Scoped<M>>() -> Self
+    where
+        T::Key: 'static,
+    {
+        Self {
+            relation: T::RELATION,
+            column: T::COLUMN,
+            requires: T::REQUIRES,
+            limit: T::LIMIT,
+            row_types: || RowTypes::of::<T>(T::RELATION),
+            by_brand: Brand::of::<T::By>,
+            validate: |v| {
+                serde_json::from_value::<T>(v)
+                    .and_then(|row| serde_json::to_value(row))
+                    .map_err(|e| e.to_string())
+            },
+        }
+    }
+}
+
 #[derive(Serialize)]
-pub(super) struct Plan {
+pub(super) struct CompiledScoped {
+    pub relation: &'static str,
+    pub column: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
+    pub limit: usize,
+    pub sql: String,
+    #[serde(skip)]
+    pub cursor_exists_sql: String,
+    #[serde(skip)]
+    pub validate: fn(serde_json::Value) -> Result<serde_json::Value, String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct CompiledBlobPolicy {
+    pub name: &'static str,
+    pub policy: serde_json::Value,
+    pub max_bytes: u64,
+    pub allowed_mimes: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+pub(super) struct CompiledBlobRead {
+    pub relation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
+    pub sql: String,
+}
+
+#[derive(Serialize)]
+pub struct Plan {
     #[serde(skip)]
     pub(super) updates: updates::Updates,
     pub(super) counts: &'static [TargetCount],
     sources: std::collections::BTreeMap<&'static str, String>,
+    #[serde(skip)]
+    pub(super) sees: String,
     calculations: Vec<ScalarSql>,
     resource: &'static str,
     atoms: Vec<String>,
@@ -27,6 +91,8 @@ pub(super) struct Plan {
     step_graphs: std::collections::BTreeMap<&'static str, StepGraph>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     enums: Vec<EnumBinding>,
+    ports: Vec<PortSpec>,
+    workers: &'static [WorkerSpec],
     #[serde(skip)]
     schema: &'static [Binding],
     pub(super) identities: identity::Identities,
@@ -34,7 +100,7 @@ pub(super) struct Plan {
     views: Vec<String>,
     workspace: &'static str,
     collection: Vec<&'static str>,
-    actions: &'static [&'static str],
+    actions: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) command_schema: Option<serde_json::Value>,
     pub(super) contracts: Vec<Contract>,
@@ -42,6 +108,12 @@ pub(super) struct Plan {
     pub(super) frame: String,
     pub(super) details: Vec<String>,
     pub(super) lists: Vec<(&'static str, String)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) scoped: BTreeMap<&'static str, CompiledScoped>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) blob_policies: BTreeMap<&'static str, CompiledBlobPolicy>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) blob_reads: BTreeMap<&'static str, CompiledBlobRead>,
     /// The list, its size probe, and the read of its first page.
     pub(super) preview: Option<(&'static str, String, String)>,
     pub(super) overview: Option<String>,
@@ -156,6 +228,59 @@ impl TargetCount {
     }
 }
 
+fn scope_expr<M: Store>(name: &str, sees: &str, requires: Option<&str>) -> (bool, String) {
+    let owned = owned::<M>(name);
+    let reaches = |key: &str| {
+        let whole = format!("'{key}'=ANY(g.whole_atoms)");
+        if owned {
+            format!("({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor))")
+        } else {
+            format!("({whole} OR '{key}'=ANY(g.own_atoms))")
+        }
+    };
+    let mut scope = vec![];
+    scope.extend(requires.map(reaches));
+    if owned {
+        scope.push(reaches(sees));
+    }
+    if addressed::<M>(name) {
+        scope.push("({r}.only_for IS NULL OR {r}.only_for=g.actor)".into());
+    }
+    if scope.is_empty() {
+        scope.push("true".into());
+    }
+    (owned, scope.join(" AND "))
+}
+
+fn check_row<M: Store + Screen>(row: &RowTypes) -> Result<bool, Error> {
+    // The read adds whose row it is, and a row type must ask for it.
+    let owned = owned::<M>(row.relation());
+    if !owned && let Some(ancestor) = owned_ancestor(M::SCHEMA, row.relation()) {
+        return Err(format!(
+            "read_{0} is under {ancestor} (which has owner_id), so read_{0} must expose owner_id and its Rust row must declare `mine: bool`",
+            row.relation()
+        )
+        .into());
+    }
+    let mut extra: Vec<&'static str> = M::COUNTS
+        .iter()
+        .filter(|c| c.into == row.relation())
+        .map(|c| c.field)
+        .collect();
+    if owned {
+        extra.push("mine");
+    }
+    row.covered(M::SCHEMA, &extra)?;
+    if owned != row.has("mine") {
+        return Err(format!(
+            "read_{0}: a view with owner_id and a row type with `mine` go together",
+            row.relation()
+        )
+        .into());
+    }
+    Ok(owned)
+}
+
 impl Plan {
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut preview = None;
@@ -170,31 +295,7 @@ impl Plan {
         let rows = M::row_types();
         let grant = "(SELECT $1::uuid AS target,$2::uuid AS actor,$3::text[] AS whole_atoms,$4::text[] AS own_atoms) g";
         for row in &rows {
-            // The read adds whose row it is, and a row type must ask for it.
-            let owned = owned::<M>(row.relation());
-            if !owned && let Some(ancestor) = owned_ancestor(M::SCHEMA, row.relation()) {
-                return Err(format!(
-                    "read_{0} is under {ancestor} (which has owner_id), so read_{0} must expose owner_id and its Rust row must declare `mine: bool`",
-                    row.relation()
-                )
-                .into());
-            }
-            let mut extra: Vec<&'static str> = M::COUNTS
-                .iter()
-                .filter(|c| c.into == row.relation())
-                .map(|c| c.field)
-                .collect();
-            if owned {
-                extra.push("mine");
-            }
-            row.covered(M::SCHEMA, &extra)?;
-            if owned != row.has("mine") {
-                return Err(format!(
-                    "read_{0}: a view with owner_id and a row type with `mine` go together",
-                    row.relation()
-                )
-                .into());
-            }
+            check_row::<M>(row)?;
         }
         for relation in M::READ {
             // Conditions name the row {r}, so one rule scopes a row and its neighbours.
@@ -204,27 +305,7 @@ impl Plan {
                 }
                 Relation::Granted(name, needs) => (*name, Some(atom(needs)?)),
             };
-            let owned = owned::<M>(name);
-            let reaches = |key: &str| {
-                let whole = format!("'{key}'=ANY(g.whole_atoms)");
-                if owned {
-                    format!("({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor))")
-                } else {
-                    format!("({whole} OR '{key}'=ANY(g.own_atoms))")
-                }
-            };
-            let mut scope = vec![];
-            scope.extend(requires.as_deref().map(reaches));
-            if owned {
-                scope.push(reaches(&sees));
-            }
-            if addressed::<M>(name) {
-                scope.push("({r}.only_for IS NULL OR {r}.only_for=g.actor)".into());
-            }
-            if scope.is_empty() {
-                scope.push("true".into());
-            }
-            let scope = scope.join(" AND ");
+            let (owned, scope) = scope_expr::<M>(name, &sees, requires.as_deref());
             let extra = if owned {
                 ",(r.owner_id=g.actor) AS mine"
             } else {
@@ -353,7 +434,221 @@ impl Plan {
             .as_ref()
             .map(|_| format!("{} ORDER BY t.title,t.id", workspace_grants()));
         let identities = identity::Identities::compile::<M>()?;
-        let mut contracts = M::Command::contracts()
+        let mut scoped = BTreeMap::new();
+        for sp in M::SCOPED {
+            identifier(sp.relation)?;
+            identifier(sp.column)?;
+            if !(1..=1000).contains(&sp.limit) {
+                return Err(format!(
+                    "read_{}: scoped limit must be 1..=1000, got {}",
+                    sp.relation, sp.limit
+                )
+                .into());
+            }
+            let view = format!("read_{}", sp.relation);
+            if !seen.insert(view.clone()) {
+                return Err(format!("Duplicate or conflicting scoped read {}", sp.relation).into());
+            }
+            let row = (sp.row_types)();
+            let owned = check_row::<M>(&row)?;
+            let by_brand = (sp.by_brand)();
+            if by_brand.id == std::any::TypeId::of::<Uuid>() {
+                return Err(format!(
+                    "{view}.{}: Scoped::By needs a domain key type, found bare Uuid",
+                    sp.column
+                )
+                .into());
+            }
+            if !M::SCHEMA.is_empty() {
+                let view_binding = M::SCHEMA
+                    .iter()
+                    .find(|t| t.view && t.name == view)
+                    .ok_or_else(|| format!("Missing view {view} in Store::SCHEMA"))?;
+                let col_phys = view_binding
+                    .fields
+                    .iter()
+                    .find(|f| f.name == sp.column)
+                    .ok_or_else(|| {
+                        format!("{view} does not expose scoped column `{}`", sp.column)
+                    })?;
+                if col_phys.sql != "uuid" {
+                    return Err(format!(
+                        "{view}.{} must be uuid, found {}",
+                        sp.column, col_phys.sql
+                    )
+                    .into());
+                }
+                let known = identities
+                    .get((view_binding.name, sp.column))
+                    .or_else(|| identities.get((sp.relation, sp.column)))
+                    .ok_or_else(|| {
+                        format!(
+                            "No identity for {view}.{}: include it on the row type, link from base table, or declare in Store::keys()",
+                            sp.column
+                        )
+                    })?;
+                if known.id != by_brand.id {
+                    return Err(format!(
+                        "{view}.{} has identity {}, but Scoped::By is {}",
+                        sp.column, known.rust, by_brand.rust
+                    )
+                    .into());
+                }
+            }
+            let requires = sp.requires.as_ref().map(atom).transpose()?;
+            let (_, scope) = scope_expr::<M>(sp.relation, &sees, requires.as_deref());
+            let extra = if owned {
+                ",(r.owner_id=g.actor) AS mine"
+            } else {
+                ""
+            };
+            let scoped_from = |r: &str| {
+                format!(
+                    "{view} {r} WHERE {r}.target_id=g.target AND {}",
+                    scope.replace("{r}", r)
+                )
+            };
+            let neighbour = scoped_from("b");
+            let from_r = scoped_from("r");
+            let cols = row.columns(M::SCHEMA, &[]);
+            let select = format!("{cols}{extra}");
+            let col = sp.column;
+            let sql = format!(
+                "SELECT {select} FROM {grant}, {from_r} AND r.{col}=$5::uuid \
+                 AND ($6::uuid IS NULL OR (r.sort_key,r.id)>(SELECT b.sort_key,b.id FROM {neighbour} AND b.{col}=$5::uuid AND b.id=$6::uuid)) \
+                 ORDER BY r.sort_key,r.id LIMIT {}",
+                sp.limit + 1
+            );
+            let cursor_exists_sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM {grant}, {neighbour} AND b.{col}=$5::uuid AND b.id=$6::uuid)"
+            );
+            updates.scoped.insert(sp.relation, requires.clone());
+            scoped.insert(
+                sp.relation,
+                CompiledScoped {
+                    relation: sp.relation,
+                    column: sp.column,
+                    requires,
+                    limit: sp.limit,
+                    sql,
+                    cursor_exists_sql,
+                    validate: sp.validate,
+                },
+            );
+        }
+        let mut blob_policies = BTreeMap::new();
+        for policy in M::BLOB_POLICIES {
+            identifier(policy.name)?;
+            if policy.max_bytes == 0 {
+                return Err(format!("BlobPolicy `{}` max_bytes must be > 0", policy.name).into());
+            }
+            if policy.allowed_mimes.is_empty() {
+                return Err(format!(
+                    "BlobPolicy `{}` must allow at least one MIME type",
+                    policy.name
+                )
+                .into());
+            }
+            let raw_atoms = match policy.policy {
+                Policy::Covers(atoms) | Policy::Whole(atoms) => atoms,
+            };
+            if raw_atoms.is_empty() {
+                return Err(format!(
+                    "BlobPolicy `{}` policy must require at least one atom",
+                    policy.name
+                )
+                .into());
+            }
+            for a in raw_atoms {
+                atom(a)?;
+            }
+            let policy_json = serde_json::to_value(policy.policy)?;
+            if blob_policies
+                .insert(
+                    policy.name,
+                    CompiledBlobPolicy {
+                        name: policy.name,
+                        policy: policy_json,
+                        max_bytes: policy.max_bytes,
+                        allowed_mimes: policy.allowed_mimes,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("Duplicate BlobPolicy `{}`", policy.name).into());
+            }
+        }
+        let mut blob_reads = BTreeMap::new();
+        for br in M::BLOB_READS {
+            identifier(br.relation)?;
+            let view = format!("read_{}", br.relation);
+            let requires = br.requires.as_ref().map(atom).transpose()?;
+            let (owned, scope) = scope_expr::<M>(br.relation, &sees, requires.as_deref());
+            if !owned && let Some(ancestor) = owned_ancestor(M::SCHEMA, br.relation) {
+                return Err(format!(
+                    "{view} is under {ancestor} (which has owner_id), so {view} must expose owner_id"
+                )
+                .into());
+            }
+            if !M::SCHEMA.is_empty() {
+                let view_binding = M::SCHEMA
+                    .iter()
+                    .find(|t| t.view && t.name == view)
+                    .ok_or_else(|| format!("Missing view {view} in Store::SCHEMA"))?;
+                for (col, expected_sql) in [
+                    ("target_id", "uuid"),
+                    ("id", "uuid"),
+                    ("storage_key", "text"),
+                    ("filename", "text"),
+                    ("mime", "text"),
+                ] {
+                    let field = view_binding
+                        .fields
+                        .iter()
+                        .find(|f| f.name == col)
+                        .ok_or_else(|| format!("{view} must expose `{col}` for BlobRead"))?;
+                    if field.sql != expected_sql {
+                        return Err(format!(
+                            "{view}.{col} must be {expected_sql} for BlobRead, found {}",
+                            field.sql
+                        )
+                        .into());
+                    }
+                }
+            }
+            let sql = format!(
+                "SELECT r.storage_key,r.filename,r.mime FROM {grant}, {view} r WHERE r.target_id=g.target AND {} AND r.id=$5::uuid",
+                scope.replace("{r}", "r")
+            );
+            if blob_reads
+                .insert(
+                    br.relation,
+                    CompiledBlobRead {
+                        relation: br.relation,
+                        requires,
+                        sql,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("Duplicate BlobRead `{}`", br.relation).into());
+            }
+            seen.insert(view.clone());
+            updates.blob_views.insert(view);
+        }
+        let raw_contracts = M::Command::contracts();
+        let mut seen_actions = BTreeSet::new();
+        for contract in &raw_contracts {
+            if !seen_actions.insert(contract.action) {
+                return Err(format!(
+                    "{}: duplicate action `{}` across command enums",
+                    M::NAME,
+                    contract.action
+                )
+                .into());
+            }
+        }
+        let mut contracts = raw_contracts
             .into_iter()
             .map(|mut contract| {
                 contract.statements = grant::compile::<M>(&contract, &identities, &guard_reads)?;
@@ -394,6 +689,9 @@ impl Plan {
                 );
             }
         }
+        let ports = M::ports();
+        port::validate_ports(&ports)?;
+        port::validate_workers(M::WORKERS, M::SCHEMA, &ports)?;
         let atoms = M::ATOMS
             .iter()
             .map(atom)
@@ -412,17 +710,20 @@ impl Plan {
             updates,
             counts: M::COUNTS,
             sources,
+            sees,
             atoms,
             atom_grants,
             step_graphs,
             enums,
+            ports,
+            workers: M::WORKERS,
             resource: M::NAME,
             schema: M::SCHEMA,
             triggers: M::TRIGGERS,
             calculations: calculations::<M>()?,
             workspace: M::SECTION,
             collection,
-            actions: M::Command::NAMES,
+            actions: M::Command::names(),
             command_schema: M::command_schema(),
             contracts,
             identities,
@@ -431,6 +732,9 @@ impl Plan {
             frame,
             details,
             lists,
+            scoped,
+            blob_policies,
+            blob_reads,
             preview,
             overview,
             requires,
@@ -482,7 +786,7 @@ impl Plan {
         Ok(all)
     }
 
-    pub(super) async fn catalog(&self) -> Result<(serde_json::Value, bool), Error> {
+    pub async fn catalog(&self) -> Result<(serde_json::Value, bool), Error> {
         let mut db = connect().await?;
         let tx = db.build_transaction().read_only(true).start().await?;
         let mut shadows = vec![];
@@ -705,6 +1009,13 @@ impl Plan {
             for (_, sql) in &self.lists {
                 tx.prepare(sql).await?;
             }
+            for sc in self.scoped.values() {
+                tx.prepare(&sc.sql).await?;
+                tx.prepare(&sc.cursor_exists_sql).await?;
+            }
+            for br in self.blob_reads.values() {
+                tx.prepare(&br.sql).await?;
+            }
             for reads in self.updates.reads.values() {
                 tx.prepare(&reads.some).await?;
             }
@@ -780,5 +1091,189 @@ mod tests {
         assert_eq!(owned_ancestor(schema, "child_items"), Some("accounts"));
         assert_eq!(owned_ancestor(schema, "grand_items"), Some("accounts"));
         assert_eq!(owned_ancestor(schema, "workspace_items"), None);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum TestAtom {
+        Read,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum TestRefusal {
+        Denied,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct DummyId(Uuid);
+    impl From<Uuid> for DummyId {
+        fn from(id: Uuid) -> Self {
+            Self(id)
+        }
+    }
+    impl From<DummyId> for Uuid {
+        fn from(id: DummyId) -> Self {
+            id.0
+        }
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Keyed)]
+    struct DummyRow {
+        id: DummyId,
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Replicated)]
+    #[reads]
+    struct ReadOnlyBook {
+        access: Permissions<TestAtom>,
+        #[list]
+        items: Rows<DummyRow>,
+    }
+    impl Resource for ReadOnlyBook {
+        type Atom = TestAtom;
+        type Command = crate::NoAction;
+        type Change = ();
+        type Refusal = TestRefusal;
+        const NAME: &'static str = "readonly";
+        const DENIED: TestRefusal = TestRefusal::Denied;
+        const SEES: TestAtom = TestAtom::Read;
+        fn permissions(&self) -> &Permissions<TestAtom> {
+            &self.access
+        }
+    }
+    impl Screen for ReadOnlyBook {
+        const SECTION: &'static str = "Items";
+        fn page(&self) -> Page<Form<Self::Command>> {
+            Page::new(Self::SECTION)
+        }
+        fn refusal(_reason: &TestRefusal) -> &'static str {
+            "Denied"
+        }
+    }
+    crate::pg_table!(view read_items {
+        target_id: ("uuid", true, None),
+        id: ("uuid", true, None),
+    });
+    impl Store for ReadOnlyBook {
+        const MIGRATIONS: &'static [Migration] = &[];
+        const SCHEMA: &'static [Binding] = &[read_items::BINDING];
+        const READ: &'static [Relation<TestAtom>] = Self::READS;
+    }
+
+    #[test]
+    fn no_action_compiles_for_read_only_resources() {
+        let plan = Plan::compile::<ReadOnlyBook>().unwrap();
+        assert!(plan.actions.is_empty());
+        assert!(plan.contracts.is_empty());
+    }
+
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DupA;
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct DupB;
+    #[derive(Serialize)]
+    struct EmptySteps;
+    impl Statements for EmptySteps {
+        type Inputs = ();
+        fn declarations() -> Vec<Declaration> {
+            vec![]
+        }
+        fn step(&self) -> &'static str {
+            ""
+        }
+        fn pg_params(&self) -> Result<std::collections::BTreeMap<&'static str, PgValue>, Error> {
+            Ok(Default::default())
+        }
+    }
+    struct DupChange;
+    impl Effect<DupBook> for DupChange {
+        type Row = DummyRow;
+        fn observe(&self, _model: &DupBook, _receipt: DummyId) -> Observation {
+            Observation::Applied
+        }
+    }
+    impl Persist<DupBook> for DupChange {
+        type Steps = EmptySteps;
+        async fn persist(
+            self,
+            _grant: Grant<'_, '_, DupBook, Self>,
+        ) -> Result<Write<TestRefusal, DummyId>, Error> {
+            Ok(Write::Applied(DummyId(Uuid::nil())))
+        }
+    }
+    impl Operation<DupBook> for DupA {
+        type Change = DupChange;
+        fn bind(&self) -> Action<'_, DupBook, Self::Change> {
+            Action::create("Dup", Policy::Whole(&[TestAtom::Read]), || Ok(DupChange))
+        }
+    }
+    impl Operation<DupBook> for DupB {
+        type Change = DupChange;
+        fn bind(&self) -> Action<'_, DupBook, Self::Change> {
+            Action::create("Dup", Policy::Whole(&[TestAtom::Read]), || Ok(DupChange))
+        }
+    }
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, crate::Actions)]
+    #[serde(rename_all = "snake_case")]
+    #[actions(DupBook, into = DupCommand)]
+    enum SubA {
+        Save(DupA),
+    }
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, crate::Actions)]
+    #[serde(rename_all = "snake_case")]
+    #[actions(DupBook, into = DupCommand)]
+    enum SubB {
+        Save(DupB),
+    }
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, crate::Actions)]
+    #[serde(rename_all = "snake_case")]
+    #[actions(DupBook)]
+    enum DupCommand {
+        #[flatten]
+        #[serde(untagged)]
+        A(SubA),
+        #[flatten]
+        #[serde(untagged)]
+        B(SubB),
+    }
+    #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Replicated)]
+    #[reads]
+    struct DupBook {
+        access: Permissions<TestAtom>,
+        #[list]
+        items: Rows<DummyRow>,
+    }
+    impl Resource for DupBook {
+        type Atom = TestAtom;
+        type Command = DupCommand;
+        type Change = Change;
+        type Refusal = TestRefusal;
+        const NAME: &'static str = "dup_book";
+        const DENIED: TestRefusal = TestRefusal::Denied;
+        const SEES: TestAtom = TestAtom::Read;
+        fn permissions(&self) -> &Permissions<TestAtom> {
+            &self.access
+        }
+    }
+    impl Screen for DupBook {
+        const SECTION: &'static str = "Items";
+        fn page(&self) -> Page<Form<Self::Command>> {
+            Page::new(Self::SECTION)
+        }
+        fn refusal(_reason: &TestRefusal) -> &'static str {
+            "Denied"
+        }
+    }
+    impl Store for DupBook {
+        const MIGRATIONS: &'static [Migration] = &[];
+        const SCHEMA: &'static [Binding] = &[read_items::BINDING];
+        const READ: &'static [Relation<TestAtom>] = Self::READS;
+    }
+
+    #[test]
+    fn plan_compile_rejects_duplicate_flattened_action_names() {
+        let err = Plan::compile::<DupBook>().err().unwrap().to_string();
+        assert!(
+            err.contains("duplicate action `Save`"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -168,7 +168,9 @@ impl RowTypes {
         let view = format!("read_{}", self.relation);
         let view = schema.iter().find(|t| t.name == view);
         let sent = |name: &&Name| {
-            also.contains(name) || view.is_none_or(|v| v.fields.iter().any(|f| f.name == **name))
+            **name != "mine"
+                && (also.contains(name)
+                    || view.is_none_or(|v| v.fields.iter().any(|f| f.name == **name)))
         };
         let cols: Vec<_> = self
             .fields
@@ -265,7 +267,7 @@ fn advances(write: &Compiled, fields: &[Name]) -> bool {
 }
 
 impl Identities {
-    fn get(&self, (t, c): Slot) -> Option<Brand> {
+    pub(super) fn get(&self, (t, c): Slot) -> Option<Brand> {
         self.0.get(t)?.get(c).copied()
     }
     fn add(&mut self, (t, c): Slot, key: Brand) -> Result<bool, Error> {
@@ -289,9 +291,24 @@ impl Identities {
         self.0.keys().copied()
     }
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
-        Self::build(M::SCHEMA, M::row_types(), M::keys())
+        let mut rows = M::row_types();
+        let mut scoped_cols = Vec::new();
+        for sp in M::SCOPED {
+            rows.push((sp.row_types)());
+            scoped_cols.push((sp.relation, sp.column));
+        }
+        Self::build_with(M::SCHEMA, rows, M::keys(), &scoped_cols)
     }
+    #[cfg(test)]
     fn build(schema: &[Binding], rows: Vec<RowTypes>, extra: Vec<Key>) -> Result<Self, Error> {
+        Self::build_with(schema, rows, extra, &[])
+    }
+    fn build_with(
+        schema: &[Binding],
+        rows: Vec<RowTypes>,
+        extra: Vec<Key>,
+        scoped_cols: &[(Name, Name)],
+    ) -> Result<Self, Error> {
         let mut out = Self::default();
         if schema.is_empty() {
             return Ok(out);
@@ -305,6 +322,15 @@ impl Identities {
                 if let Some(other) = c.parent.map(|p| (p, "id")).or(c.via) {
                     links.push((here, other));
                 }
+            }
+        }
+        for &(relation, col) in scoped_cols {
+            let view = format!("read_{relation}");
+            if let Some(v) = schema.iter().find(|t| t.view && t.name == view)
+                && columns.contains(&(v.name, col))
+                && columns.contains(&(relation, col))
+            {
+                links.push(((v.name, col), (relation, col)));
             }
         }
         let roots: Vec<_> = rows

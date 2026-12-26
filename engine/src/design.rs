@@ -1,7 +1,23 @@
 use crate::{At, Origin, Resource, Uuid};
 // A page composes bound forms. The browser and inspector walk the same rows.
+/// Command enum names exposed to Oracle and the transport plan.
+///
+/// Flattened sub-command variants must carry `#[serde(untagged)]` so wire JSON stays flat:
+/// ```compile_fail
+/// use serde::{Deserialize, Serialize};
+/// #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
+/// enum Sub { One }
+/// #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, c1::Actions)]
+/// enum Root {
+///     #[flatten]
+///     Sub(Sub),
+/// }
+/// ```
 pub trait Actions {
-    const NAMES: &'static [&'static str];
+    const NAMES: &'static [&'static str] = &[];
+    fn names() -> Vec<&'static str> {
+        Self::NAMES.to_vec()
+    }
     #[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]
     fn tools() -> Vec<crate::pg::Tool<Self>>
     where
@@ -9,6 +25,10 @@ pub trait Actions {
     {
         vec![]
     }
+}
+#[doc(hidden)]
+pub trait Flatten<Sub>: From<Sub> {
+    fn sub_mut(&mut self) -> Option<&mut Sub>;
 }
 pub trait ActionsFor<K>: Sized {
     fn bind(key: K) -> Vec<Self>;

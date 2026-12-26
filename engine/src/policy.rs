@@ -68,7 +68,7 @@ impl<A: Ord> Permissions<A> {
 }
 
 /// What a command asks of the person. The rows it stands on say whose they are.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy<A: 'static> {
     /// Each permission covers every row the command stands on. A new row
@@ -314,16 +314,16 @@ where
         })
     }
 }
-struct Mapped<'a, M: Resource, C>(Box<dyn WithFacts<M, C> + 'a>, fn(C) -> M::Change);
-impl<M: Resource, C> WithFacts<M, M::Change> for Mapped<'_, M, C> {
-    fn local(self: Box<Self>, model: &M) -> Decision<M, M::Change> {
+struct Mapped<'a, M: Resource, C, D>(Box<dyn WithFacts<M, C> + 'a>, fn(C) -> D);
+impl<M: Resource, C, D> WithFacts<M, D> for Mapped<'_, M, C, D> {
+    fn local(self: Box<Self>, model: &M) -> Decision<M, D> {
         self.0.local(model).map(self.1)
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn locked<'b>(
         self: Box<Self>,
         db: &'b mut Admission<'_, '_>,
-    ) -> BoxFuture<'b, Result<Decision<M, M::Change>, Error>>
+    ) -> BoxFuture<'b, Result<Decision<M, D>, Error>>
     where
         Self: 'b,
     {
@@ -407,7 +407,7 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
         self
     }
     #[doc(hidden)]
-    pub fn map(self, wrap: fn(C) -> M::Change) -> Action<'a, M> {
+    pub fn map<D: 'a>(self, wrap: fn(C) -> D) -> Action<'a, M, D> {
         let rule = self.rule;
         Action {
             label: self.label,

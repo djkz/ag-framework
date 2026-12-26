@@ -20,7 +20,32 @@ struct Assets {
     app_css: String,
     app_js: String,
     app_wasm: String,
+    release: Arc<str>,
     files: std::collections::HashMap<String, (&'static str, axum::body::Bytes)>,
+}
+
+#[derive(Clone)]
+struct Release(Arc<str>);
+
+fn env_release() -> Option<Arc<str>> {
+    std::env::var("C1_RELEASE")
+        .or_else(|_| std::env::var("SOURCE_VERSION"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(Arc::<str>::from)
+}
+
+fn release_header(release: &str) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    if let Ok(val) = axum::http::HeaderValue::from_str(release) {
+        headers.insert(axum::http::HeaderName::from_static("x-c1-release"), val);
+    }
+    headers
 }
 
 impl Assets {
@@ -76,10 +101,16 @@ impl Assets {
                 insert("app_bg", "wasm", "application/wasm", wasm),
             )
         };
+        let release = env_release().unwrap_or_else(|| {
+            Arc::<str>::from(fingerprint(
+                format!("{app_js}:{app_wasm}:{app_css}").as_bytes(),
+            ))
+        });
         Self {
             app_css,
             app_js,
             app_wasm,
+            release,
             files,
         }
     }
@@ -114,10 +145,18 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 fn shell<M: Screen>(alias: Option<&str>, body: String) -> Html<String> {
-    document::<M>(alias, body, "/kit.css")
+    document::<M>(alias, body, "/kit.css", None)
 }
-fn document<M: Screen>(alias: Option<&str>, body: String, css: &str) -> Html<String> {
+fn document<M: Screen>(
+    alias: Option<&str>,
+    body: String,
+    css: &str,
+    release: Option<&str>,
+) -> Html<String> {
     let title = escape(M::SECTION);
+    let meta_release = release
+        .map(|r| format!(r#"<meta name="c1-release" content="{}">"#, escape(r)))
+        .unwrap_or_default();
     let nav = if let Some(name) = alias {
         format!(
             r#"<a href="/p/{name}/">{title}</a><form id="kit-logout" method="post" action="/p/{name}/logout"><button class="secondary">Sign out</button></form>"#
@@ -126,7 +165,7 @@ fn document<M: Screen>(alias: Option<&str>, body: String, css: &str) -> Html<Str
         format!(r#"<a href="/">{title}</a><span>Local demo</span>"#)
     };
     Html(format!(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="{css}"><body><nav>{nav}</nav><main id="app">{body}</main><script>addEventListener("pageshow", e => {{if(e.persisted) location.reload()}})</script></body></html>"#
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{meta_release}<title>{title}</title><link rel="stylesheet" href="{css}"><body><nav>{nav}</nav><main id="app">{body}</main><script>addEventListener("pageshow", e => {{if(e.persisted) location.reload()}})</script></body></html>"#
     ))
 }
 fn login_page<M: Screen>(invalid: bool) -> Html<String> {
@@ -328,11 +367,16 @@ async fn page<M: Screen>(
     loader.push_str("<script type=module>");
     loader.push_str(include_str!("../../ui/navigation.js"));
     loader.push_str("</script>");
-    Ok((PRIVATE, document::<M>(Some(&name), loader, &assets.app_css)).into_response())
+    Ok((
+        PRIVATE,
+        document::<M>(Some(&name), loader, &assets.app_css, Some(&assets.release)),
+    )
+        .into_response())
 }
 async fn snapshot<M: Store + Screen>(
     Extension(plan): Extension<Arc<Plan>>,
     Extension(feed): Extension<live::Feed>,
+    Extension(release): Extension<Release>,
     Path((alias, target)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
@@ -340,21 +384,22 @@ async fn snapshot<M: Store + Screen>(
         "overview" if plan.overview.is_some() => None,
         _ => Some(target.parse().map_err(|_| StatusCode::NOT_FOUND)?),
     };
+    let res_headers = release_header(&release.0);
     if headers
         .get("accept")
         .is_some_and(|h| h == "text/event-stream")
     {
         return Ok((
-            PRIVATE,
-            live::updates::<M>(plan, feed, alias, target, headers),
+            res_headers,
+            live::updates::<M>(plan, feed, alias, target, headers, Some(release.0)),
         )
             .into_response());
     }
-    let snapshot = live::snapshot::<M>(&plan, &headers, &alias, target)
+    let snapshot = live::snapshot::<M>(&plan, &headers, &alias, target, Some(&release.0))
         .await
         .map_err(fail)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    Ok((PRIVATE, Json(snapshot.data)).into_response())
+    Ok((res_headers, Json(snapshot.data)).into_response())
 }
 
 // This local mode accepts the same wire commands as /state. Never evaluate scripts here.
@@ -381,7 +426,7 @@ async fn console_model<M: Store + Screen>(
     target: Uuid,
 ) -> Result<M, StatusCode> {
     same_origin(headers)?;
-    let watch = live::snapshot::<M>(plan, headers, alias, Some(target))
+    let watch = live::snapshot::<M>(plan, headers, alias, Some(target), None)
         .await
         .map_err(fail)?
         .ok_or(StatusCode::FORBIDDEN)?;
@@ -420,6 +465,7 @@ async fn preview<M: Store + Screen>(
 
 async fn submit<M: Store + Screen>(
     Extension(plan): Extension<Arc<Plan>>,
+    Extension(release): Extension<Release>,
     Path((alias, target)): Path<(String, Uuid)>,
     headers: HeaderMap,
     Json(body): Json<Submission<M::Command>>,
@@ -438,7 +484,319 @@ where
         eprint!("{action} {} · ", id.0);
         fail(error)
     })?;
-    Ok((PRIVATE, Json(Answer { id, outcome })))
+    Ok((release_header(&release.0), Json(Answer { id, outcome })))
+}
+
+#[derive(Deserialize)]
+struct ScopedQuery {
+    key: Uuid,
+    #[serde(default)]
+    after: Option<Uuid>,
+}
+
+async fn scoped_read(
+    Extension(plan): Extension<Arc<Plan>>,
+    Path((alias, target, relation)): Path<(String, Uuid, String)>,
+    axum::extract::Query(query): axum::extract::Query<ScopedQuery>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if !valid(&alias) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(compiled) = plan.scoped.get(relation.as_str()) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let mut db = connect().await.map_err(fail)?;
+    let tx = db
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(|e| fail(e.into()))?;
+    let Some(s) = authorize(&tx, &headers, &alias, target, false)
+        .await
+        .map_err(fail)?
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if !s.holds(&plan.sees) || compiled.requires.as_ref().is_some_and(|a| !s.holds(a)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let fetched = tx
+        .query(
+            &compiled.sql,
+            &[
+                &s.scope.target,
+                &s.scope.actor,
+                &s.whole_atoms,
+                &s.own_atoms,
+                &query.key,
+                &query.after,
+            ],
+        )
+        .await
+        .map_err(|e| fail(e.into()))?;
+    if query.after.is_some() && fetched.is_empty() {
+        let exists: bool = tx
+            .query_one(
+                &compiled.cursor_exists_sql,
+                &[
+                    &s.scope.target,
+                    &s.scope.actor,
+                    &s.whole_atoms,
+                    &s.own_atoms,
+                    &query.key,
+                    &query.after,
+                ],
+            )
+            .await
+            .map_err(|e| fail(e.into()))?
+            .get(0);
+        if !exists {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+    let has_more = fetched.len() > compiled.limit;
+    let mut rows = Vec::with_capacity(fetched.len().min(compiled.limit));
+    for row in fetched.into_iter().take(compiled.limit) {
+        let obj = codec::row_to_json(&row, 0).map_err(fail)?;
+        let typed = (compiled.validate)(obj).map_err(|e| fail(e.into()))?;
+        rows.push(typed);
+    }
+    Ok((
+        PRIVATE,
+        Json(serde_json::json!({ "rows": rows, "has_more": has_more })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct BlobUploadQuery {
+    policy: String,
+}
+
+async fn upload_blob<M: Store + Screen>(
+    Extension(plan): Extension<Arc<Plan>>,
+    Extension(blobs): Extension<Arc<dyn BlobStore>>,
+    Path((alias, target)): Path<(String, Uuid)>,
+    axum::extract::Query(query): axum::extract::Query<BlobUploadQuery>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, StatusCode> {
+    same_origin(&headers)?;
+    if !valid(&alias) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(policy) = plan.blob_policies.get(query.policy.as_str()) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let Some(decl) = M::BLOB_POLICIES.iter().find(|p| p.name == policy.name) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let actor = {
+        let mut db = connect().await.map_err(fail)?;
+        let tx = db.transaction().await.map_err(|e| fail(e.into()))?;
+        let Some(s) = authorize(&tx, &headers, &alias, target, false)
+            .await
+            .map_err(fail)?
+        else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        let perms = s.permissions::<M::Atom>().map_err(fail)?;
+        if !s.holds(&plan.sees) || !decl.policy.possible(&perms) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        s.scope.actor
+    };
+    let mime = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+    if !policy
+        .allowed_mimes
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&mime))
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    if let Some(len) = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        && len > policy.max_bytes
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let limit = usize::try_from(policy.max_bytes).unwrap_or(usize::MAX);
+    let bytes = axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let sha256 = blobs::sha256_hex(&bytes);
+    let blob_id = Uuid::new_v4();
+    let key = blobs::storage_key(target, blob_id);
+    let len = bytes.len() as u64;
+    let store = blobs.clone();
+    let key_for_put = key.clone();
+    tokio::task::spawn_blocking(move || store.put(&key_for_put, &bytes))
+        .await
+        .map_err(|e| fail(e.into()))?
+        .map_err(fail)?;
+    let insert = async {
+        let db = connect().await?;
+        db.execute(
+            "INSERT INTO c1_staged_blobs(target_id,id,actor_id,policy,mime,bytes,sha256,storage_key)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+            &[
+                &target,
+                &blob_id,
+                &actor,
+                &policy.name,
+                &mime,
+                &(len as i64),
+                &sha256,
+                &key,
+            ],
+        )
+        .await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(err) = insert {
+        let cleanup_store = blobs.clone();
+        let cleanup_key = key.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_store.delete(&cleanup_key)).await;
+        return Err(fail(err));
+    }
+    Ok((
+        StatusCode::CREATED,
+        PRIVATE,
+        Json(StagedBlob {
+            id: StagedBlobId(blob_id),
+            bytes: len,
+            sha256,
+            mime,
+        }),
+    )
+        .into_response())
+}
+
+async fn download_blob(
+    Extension(plan): Extension<Arc<Plan>>,
+    Extension(blobs): Extension<Arc<dyn BlobStore>>,
+    Path((alias, target, relation, id)): Path<(String, Uuid, String, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if !valid(&alias) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(blob_read) = plan.blob_reads.get(relation.as_str()) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let (storage_key, filename, mime): (String, String, String) = {
+        let mut db = connect().await.map_err(fail)?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .map_err(|e| fail(e.into()))?;
+        let Some(s) = authorize(&tx, &headers, &alias, target, false)
+            .await
+            .map_err(fail)?
+        else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !s.holds(&plan.sees) || blob_read.requires.as_ref().is_some_and(|a| !s.holds(a)) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let Some(row) = tx
+            .query_opt(
+                &blob_read.sql,
+                &[
+                    &s.scope.target,
+                    &s.scope.actor,
+                    &s.whole_atoms,
+                    &s.own_atoms,
+                    &id,
+                ],
+            )
+            .await
+            .map_err(|e| fail(e.into()))?
+        else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        (
+            row.try_get(0).map_err(|e| fail(e.into()))?,
+            row.try_get(1).map_err(|e| fail(e.into()))?,
+            row.try_get(2).map_err(|e| fail(e.into()))?,
+        )
+    };
+    let store = blobs.clone();
+    let download =
+        tokio::task::spawn_blocking(move || store.download_url(&storage_key, &filename, &mime))
+            .await
+            .map_err(|e| fail(e.into()))?
+            .map_err(fail)?;
+    match download {
+        BlobDownload::Redirect(url) => {
+            if !blobs::safe_redirect_url(&url) {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            Ok((StatusCode::FOUND, PRIVATE, [("location", url)]).into_response())
+        }
+        BlobDownload::Bytes {
+            mime,
+            filename,
+            data,
+        } => {
+            use axum::http::{HeaderValue, header};
+            let content_type = HeaderValue::from_str(&mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            let disp = HeaderValue::from_str(&blobs::content_disposition(&filename))
+                .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""));
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            resp_headers.insert(header::CONTENT_TYPE, content_type);
+            resp_headers.insert(header::CONTENT_DISPOSITION, disp);
+            resp_headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            Ok((StatusCode::OK, resp_headers, data).into_response())
+        }
+    }
+}
+
+/// Mount the core API routes (`/state`, `/read/{relation}`, `/blobs`) for embedding or testing.
+pub fn app_router<M: Store + Screen>(plan: Arc<Plan>, blobs: Arc<dyn BlobStore>) -> Router
+where
+    M::Change: Send,
+{
+    let feed = live::start(Some(blobs.clone()));
+    let release = Release(env_release().unwrap_or_else(|| Arc::<str>::from("dev")));
+    Router::new()
+        .route(
+            "/p/{alias}/{target}/state",
+            get(snapshot::<M>).post(submit::<M>),
+        )
+        .route("/p/{alias}/{target}/read/{relation}", get(scoped_read))
+        .route("/p/{alias}/{target}/blobs", post(upload_blob::<M>))
+        .route(
+            "/p/{alias}/{target}/blobs/{relation}/{id}",
+            get(download_blob),
+        )
+        .layer(Extension(plan))
+        .layer(Extension(blobs))
+        .layer(Extension(feed))
+        .layer(Extension(release))
 }
 
 pub fn serve<M: Store + Screen>(css: &'static str)
@@ -597,6 +955,12 @@ where
         .route(
             "/p/{alias}/{target}/state",
             get(snapshot::<M>).post(submit::<M>),
+        )
+        .route("/p/{alias}/{target}/read/{relation}", get(scoped_read))
+        .route("/p/{alias}/{target}/blobs", post(upload_blob::<M>))
+        .route(
+            "/p/{alias}/{target}/blobs/{relation}/{id}",
+            get(download_blob),
         );
     if console {
         app = app
@@ -618,7 +982,8 @@ where
             .route("/p/{alias}/", get(home::<M>))
             .route("/p/{alias}/logout", post(logout));
     }
-    let app = app.layer(Extension(assets));
+    let release = Release(assets.release.clone());
+    let app = app.layer(Extension(assets)).layer(Extension(release));
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(async move {
@@ -637,7 +1002,9 @@ where
                     std::process::exit(1);
                 }
             }
-            let app = app.layer(Extension(Arc::new(plan)));
+            let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::default_dir());
+            let feed = live::start(Some(blobs.clone()));
+            let app = app.layer(Extension(Arc::new(plan))).layer(Extension(blobs));
             let port = std::env::var("PORT")
                 .unwrap_or_else(|_| "5203".into())
                 .parse::<u16>()
@@ -651,7 +1018,7 @@ where
                 .await
                 .unwrap();
             println!("http://{}/", listener.local_addr().unwrap());
-            axum::serve(listener, app.layer(Extension(live::start())))
+            axum::serve(listener, app.layer(Extension(feed)))
                 .await
                 .unwrap()
         })

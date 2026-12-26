@@ -110,54 +110,125 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
 }
 
 mod actions;
-#[proc_macro_derive(Actions, attributes(actions, edit, form, tool))]
+fn has_serde_untagged(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("serde") {
+            return false;
+        }
+        let mut untagged = false;
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("untagged") {
+                untagged = true;
+            }
+            Ok(())
+        });
+        untagged
+    })
+}
+
+#[proc_macro_derive(Actions, attributes(actions, edit, form, flatten, tool))]
 pub fn actions(tokens: TokenStream) -> TokenStream {
     let input = parse_macro_input!(tokens as DeriveInput);
-    let dispatch = if input.attrs.iter().any(|a| a.path().is_ident("actions")) {
-        match actions::expand(input.clone()) {
+    let actions_attr = match input.attrs.iter().find(|a| a.path().is_ident("actions")) {
+        Some(attr) => match attr.parse_args::<actions::ActionsAttr>() {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return e.into_compile_error().into(),
+        },
+        None => None,
+    };
+    let into = actions_attr.as_ref().and_then(|a| a.into.clone());
+    let name = input.ident.clone();
+    let Data::Enum(data) = input.data.clone() else {
+        return syn::Error::new_spanned(name, "Actions requires a command enum")
+            .into_compile_error()
+            .into();
+    };
+    for v in &data.variants {
+        if v.attrs.iter().any(|a| a.path().is_ident("flatten")) && !has_serde_untagged(&v.attrs) {
+            return syn::Error::new_spanned(
+                &v.ident,
+                "#[flatten] requires #[serde(untagged)] so wire JSON stays flat",
+            )
+            .into_compile_error()
+            .into();
+        }
+    }
+    let dispatch = if let Some(model) = actions_attr.as_ref().and_then(|a| a.model.clone()) {
+        match actions::expand(input, model, into.clone()) {
             Ok(tokens) => tokens,
             Err(e) => return e.into_compile_error().into(),
         }
     } else {
         TokenStream::new()
     };
-    let name = input.ident;
-    let Data::Enum(data) = input.data else {
-        return syn::Error::new_spanned(name, "Actions requires a command enum")
-            .into_compile_error()
-            .into();
-    };
     let mut groups: Vec<(Type, Vec<syn::Ident>)> = vec![];
-    let mut names = Vec::new();
+    let mut plain_names = Vec::new();
+    let mut name_parts = Vec::new();
+    let mut flatten_impls = Vec::new();
     let mut tools = Vec::new();
+    let mut has_flatten = false;
     for v in data.variants {
+        let ident = v.ident;
+        let is_flatten = v.attrs.iter().any(|a| a.path().is_ident("flatten"));
+        if is_flatten {
+            let ty = match v.fields {
+                Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                    fields.unnamed[0].ty.clone()
+                }
+                _ => {
+                    return syn::Error::new_spanned(
+                        ident,
+                        "#[flatten] requires a single sub-command enum",
+                    )
+                    .into_compile_error()
+                    .into();
+                }
+            };
+            has_flatten = true;
+            name_parts.push(quote!(names.extend(<#ty as ::c1::Actions>::names());));
+            flatten_impls.push(quote! {
+                impl ::std::convert::From<#ty> for #name {
+                    fn from(v: #ty) -> Self { Self::#ident(v) }
+                }
+                impl ::c1::Flatten<#ty> for #name {
+                    fn sub_mut(&mut self) -> ::std::option::Option<&mut #ty> {
+                        #[allow(unreachable_patterns)]
+                        match self {
+                            Self::#ident(v) => ::std::option::Option::Some(v),
+                            _ => ::std::option::Option::None,
+                        }
+                    }
+                }
+            });
+            continue;
+        }
         for attr in v.attrs.iter().filter(|a| a.path().is_ident("tool")) {
             let description = match attr.parse_args::<syn::LitStr>() {
                 Ok(d) => d,
                 Err(e) => return e.into_compile_error().into(),
             };
-            let variant = &v.ident;
-            let tool = heck::AsSnakeCase(variant.to_string()).to_string();
+            let tool = heck::AsSnakeCase(ident.to_string()).to_string();
             tools.push(if matches!(v.fields, Fields::Unit) {
-                quote! { ::c1::pg::Tool::unit(#tool, #description, Self::#variant) }
+                quote! { ::c1::pg::Tool::unit(#tool, #description, Self::#ident) }
             } else {
-                quote! { ::c1::pg::Tool::new(#tool, #description, Self::#variant) }
+                quote! { ::c1::pg::Tool::new(#tool, #description, Self::#ident) }
             });
         }
-        names.push(v.ident.clone());
+        plain_names.push(ident.clone());
+        name_parts.push(quote!(names.push(stringify!(#ident));));
         let ty = match v.fields {
             Fields::Unit => continue,
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => fields.unnamed[0].ty.clone(),
             _ => {
-                return syn::Error::new_spanned(v.ident, "Use one typed key for a bound action")
+                return syn::Error::new_spanned(ident, "Use one typed key for a bound action")
                     .into_compile_error()
                     .into();
             }
         };
         if let Some((_, commands)) = groups.iter_mut().find(|(key, _)| key == &ty) {
-            commands.push(v.ident)
+            commands.push(ident)
         } else {
-            groups.push((ty, vec![v.ident]))
+            groups.push((ty, vec![ident]))
         }
     }
     let exposed = (!tools.is_empty()).then(|| {
@@ -169,17 +240,47 @@ pub fn actions(tokens: TokenStream) -> TokenStream {
         }
     });
     let bindings = groups.into_iter().map(|(ty, commands)| {
+        let forwarded = into.as_ref().map(|target| {
+            quote! {
+                impl ::c1::ActionsFor<#ty> for #target {
+                    fn bind(key: #ty) -> ::std::vec::Vec<Self> {
+                        <#name as ::c1::ActionsFor<#ty>>::bind(key)
+                            .into_iter()
+                            .map(::std::convert::From::from)
+                            .collect()
+                    }
+                }
+            }
+        });
         quote! {
             impl ::c1::ActionsFor<#ty> for #name {
-                fn bind(key: #ty)->Vec<Self> { vec![#( Self::#commands(key) ),*] }
+                fn bind(key: #ty) -> ::std::vec::Vec<Self> { vec![#( Self::#commands(key) ),*] }
             }
+            #forwarded
         }
     });
-    let mut expanded: TokenStream = quote! {
-        impl ::c1::Actions for #name {
-            #exposed
-            const NAMES: &'static [&'static str]=&[#(stringify!(#names)),*];
+    let actions_impl = if has_flatten {
+        quote! {
+            impl ::c1::Actions for #name {
+                #exposed
+                fn names() -> ::std::vec::Vec<&'static str> {
+                    let mut names = ::std::vec::Vec::new();
+                    #(#name_parts)*
+                    names
+                }
+            }
         }
+    } else {
+        quote! {
+            impl ::c1::Actions for #name {
+                #exposed
+                const NAMES: &'static [&'static str] = &[#(stringify!(#plain_names)),*];
+            }
+        }
+    };
+    let mut expanded: TokenStream = quote! {
+        #actions_impl
+        #(#flatten_impls)*
         #(#bindings)*
     }
     .into();

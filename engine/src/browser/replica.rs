@@ -43,6 +43,14 @@ pub(super) struct Refused<M: Screen> {
     pub route: String,
 }
 
+/// Unsubmitted typing whose form left the screen on a live update.
+#[derive(Clone)]
+pub(super) struct Stranded<M: Screen> {
+    pub command: M::Command,
+    pub reason: &'static str,
+    pub route: String,
+}
+
 /// What became of a gesture.
 pub(super) enum Submitted {
     /// Not taken. What the user typed is still theirs.
@@ -64,6 +72,8 @@ pub struct Replica<M: Screen> {
     pub(super) unread: RwSignal<usize>,
     /// Stored records left out because this version cannot read them.
     pub(super) aside: RwSignal<usize>,
+    /// Monotonic invalidation counters for key-scoped on-demand relations.
+    pub touched: RwSignal<std::collections::BTreeMap<String, u64>>,
     /// Unsaved text per value, over the value it started from.
     pub(super) typing: RwSignal<Vec<(M::Command, String)>>,
     pub(super) undo: RwSignal<Option<(RequestId, &'static str, M::Command)>>,
@@ -71,8 +81,11 @@ pub struct Replica<M: Screen> {
     pub message: RwSignal<String>,
     pub(super) draft: RwSignal<Option<super::editor::Draft<M>>>,
     pub(super) input: RwSignal<Option<M::Command>>,
-    /// Typing dropped with its form. Gone once the next edit starts.
-    pub(super) lost: RwSignal<Option<String>>,
+    /// Typing displaced when its form left the screen. Gone once the next edit starts.
+    pub(super) lost: RwSignal<Option<Stranded<M>>>,
+    /// Server reported a newer release than the booted WASM bundle.
+    pub(super) outdated: RwSignal<bool>,
+    boot_release: StoredValue<Option<String>>,
     /// A form on the page as drawn now holds the draft.
     pub(super) claimed: StoredValue<bool>,
     pub(super) completed: RwSignal<Option<super::editor::Completed<M>>>,
@@ -98,6 +111,7 @@ impl<M: Screen> Replica<M> {
             refused: RwSignal::new(vec![]),
             unread: RwSignal::new(0),
             aside: RwSignal::new(0),
+            touched: RwSignal::new(std::collections::BTreeMap::new()),
             typing: RwSignal::new(vec![]),
             undo: RwSignal::new(None),
             status: RwSignal::new(Status::Loading),
@@ -105,6 +119,18 @@ impl<M: Screen> Replica<M> {
             draft: RwSignal::new(None),
             input: RwSignal::new(None),
             lost: RwSignal::new(None),
+            outdated: RwSignal::new(false),
+            boot_release: StoredValue::new(
+                window()
+                    .document()
+                    .and_then(|d| {
+                        d.query_selector(r#"meta[name="c1-release"]"#)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|el| el.get_attribute("content"))
+                    .filter(|s| !s.is_empty()),
+            ),
             claimed: StoredValue::new(false),
             completed: RwSignal::new(None),
             review: RwSignal::new(None),
@@ -166,6 +192,7 @@ impl<M: Screen> Replica<M> {
         self.message.set(String::new());
         self.outbox.set_value(Default::default());
         self.aside.set(0);
+        self.touched.set(std::collections::BTreeMap::new());
         self.refused.set(vec![]);
         self.typing.set(vec![]);
         self.undo.set(None);
@@ -276,7 +303,17 @@ impl<M: Screen> Replica<M> {
         self.status.set(Status::Forbidden);
     }
 
+    pub(super) fn check_release(self, live: Option<&str>) {
+        if let Some(live) = live
+            && self
+                .boot_release
+                .with_value(|boot| boot.as_deref().is_some_and(|b| b != live))
+        {
+            self.outdated.set(true);
+        }
+    }
     fn receive(self, snapshot: Snapshot<Projection<M>>) {
+        self.check_release(snapshot.release.as_deref());
         if self.session.get_value() != Some(snapshot.session) {
             self.forget();
             self.session.set_value(Some(snapshot.session));
@@ -373,6 +410,7 @@ impl<M: Screen> Replica<M> {
                     revision,
                     edits,
                     aside,
+                    touched,
                 } => {
                     if cursor != Some(base) || revision == base {
                         self.apply(None);
@@ -380,6 +418,13 @@ impl<M: Screen> Replica<M> {
                     }
                     if let Some(aside) = aside {
                         self.aside.set(aside.count());
+                    }
+                    if !touched.is_empty() {
+                        self.touched.update(|versions| {
+                            for rel in touched {
+                                *versions.entry(rel).or_default() += 1;
+                            }
+                        });
                     }
                     if !edits.is_empty() {
                         trace::event("Delta");
@@ -579,6 +624,7 @@ impl<M: Screen> Replica<M> {
                     .send()
                     .await
                     .ok()?;
+                self.check_release(response.headers().get("x-c1-release").as_deref());
                 // The server read this request and cannot take it. Asking again
                 // would get the same answer and hold up every later edit.
                 if matches!(response.status(), 400 | 413 | 422) {
@@ -815,6 +861,30 @@ impl<M: Screen> Replica<M> {
             }
             if let Some((initial, input)) = self.refill(&refused.command) {
                 self.reopen(initial, input, refused.reason);
+            }
+        });
+    }
+    /// Reopen a displaced unsubmitted draft over the latest server row.
+    pub(super) fn resume_stranded(self) {
+        if self.draft.with_untracked(Option::is_some) {
+            self.message.set("Finish the open edit first.".into());
+            return;
+        }
+        let Some(stranded) = self.lost.try_update(Option::take).flatten() else {
+            return;
+        };
+        spawn_local(async move {
+            if self.route.get_untracked() != stranded.route {
+                let _ = window().location().set_hash(&stranded.route);
+                for _ in 0..40 {
+                    if self.route.get_untracked() == stranded.route {
+                        break;
+                    }
+                    TimeoutFuture::new(25).await;
+                }
+            }
+            if let Some((initial, input)) = self.refill(&stranded.command) {
+                self.reopen(initial, input, stranded.reason);
             }
         });
     }

@@ -271,6 +271,9 @@ fn index(
                 && attrs.iter().any(|a| a.path().is_ident("actions"))
             {
                 for variant in &e.variants {
+                    if variant.attrs.iter().any(|a| a.path().is_ident("flatten")) {
+                        continue;
+                    }
                     if let Some(field) = variant.fields.iter().next()
                         && let syn::Type::Path(ty) = &field.ty
                         && let Some(owner) = ty.path.segments.last()

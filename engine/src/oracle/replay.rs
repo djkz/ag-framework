@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 enum Replay<M> {
     Crash { crash: super::crash::Crash },
     Return { navigation: Return },

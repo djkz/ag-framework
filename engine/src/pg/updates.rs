@@ -37,6 +37,8 @@ pub(super) enum Follow {
     Viewer,
     /// Another workspace's row, shown through a connection. Read the list again.
     Connected,
+    /// A scoped on-demand view. Holds zero rows in Watch<M> RAM; emits relation name in `touched`.
+    Touched,
 }
 struct Route {
     list: &'static str,
@@ -48,6 +50,7 @@ struct Route {
 pub(super) struct Needs {
     pub lists: BTreeSet<&'static str>,
     pub rows: BTreeMap<&'static str, BTreeSet<Uuid>>,
+    pub touched: BTreeSet<&'static str>,
 }
 
 pub(super) struct Reads {
@@ -70,6 +73,10 @@ struct Registered {
 #[derive(Default)]
 pub(super) struct Updates {
     pub reads: BTreeMap<&'static str, Reads>,
+    /// Scoped on-demand views (relation -> optional required atom). Never materialized in RAM.
+    pub scoped: BTreeMap<&'static str, Option<String>>,
+    /// Blob-only read views (`read_{relation}`), excluded from Follow::Book.
+    pub blob_views: BTreeSet<String>,
     registered: std::sync::OnceLock<Registered>,
 }
 const UNSEEN: &str = "xid>=pg_snapshot_xmin(($2::text)::pg_snapshot)
@@ -111,22 +118,34 @@ impl Updates {
             let mounted = root
                 .strip_prefix("read_")
                 .and_then(|name| self.reads.get_key_value(name));
+            let scoped = root
+                .strip_prefix("read_")
+                .and_then(|name| self.scoped.get_key_value(name));
+            let blob_only = mounted.is_none() && scoped.is_none() && self.blob_views.contains(root);
             let empty = whose::Whose::default();
             let view = whose.get(root).unwrap_or(&empty);
             for way in view.crossings.iter().filter(|w| w.sources.contains(source)) {
                 let name = format!("{}.{}", way.table, way.column);
                 let routes = connected.get_mut(&name).ok_or("Unknown connection")?;
-                routes.entry(source.to_owned()).or_default().push(Route {
-                    list: mounted.map_or("", |(list, _)| list),
-                    follow: if mounted.is_some() {
-                        Follow::Connected
-                    } else {
-                        Follow::Book
-                    },
-                    columns: columns.clone(),
-                });
+                if let Some((&rel, _)) = scoped {
+                    routes.entry(source.to_owned()).or_default().push(Route {
+                        list: rel,
+                        follow: Follow::Touched,
+                        columns: columns.clone(),
+                    });
+                } else if !blob_only {
+                    routes.entry(source.to_owned()).or_default().push(Route {
+                        list: mounted.map_or("", |(list, _)| list),
+                        follow: if mounted.is_some() {
+                            Follow::Connected
+                        } else {
+                            Follow::Book
+                        },
+                        columns: columns.clone(),
+                    });
+                }
             }
-            if view.elsewhere.contains(source) {
+            if view.elsewhere.contains(source) || blob_only {
                 continue;
             }
             let entry = plan.entry(source.to_owned()).or_default();
@@ -139,6 +158,12 @@ impl Updates {
                 entry.push(Route {
                     list,
                     follow,
+                    columns,
+                });
+            } else if let Some((&rel, _)) = scoped {
+                entry.push(Route {
+                    list: rel,
+                    follow: Follow::Touched,
                     columns,
                 });
             } else if !matches!(
@@ -217,13 +242,20 @@ impl Updates {
                 {
                     continue;
                 }
-                let requires = self.reads.get(route.list).and_then(|r| r.requires.as_ref());
+                let requires = self
+                    .reads
+                    .get(route.list)
+                    .and_then(|r| r.requires.as_ref())
+                    .or_else(|| self.scoped.get(route.list).and_then(|r| r.as_ref()));
                 if requires.is_some_and(|atom| !s.holds(atom)) {
                     continue;
                 }
                 match (route.follow, id) {
                     (Follow::Row, Some(id)) => {
                         needs.rows.entry(route.list).or_default().insert(id);
+                    }
+                    (Follow::Touched, _) => {
+                        needs.touched.insert(route.list);
                     }
                     (Follow::Parent, Some(_)) if columns.is_none() => (),
                     (Follow::Viewer, Some(id)) if id != s.scope.actor => (),

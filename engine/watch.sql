@@ -80,7 +80,7 @@ BEGIN
       FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped) AS diff
    FROM pg_class t LEFT JOIN keys k ON k.tbl=t.oid
    WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind='r'
-     AND t.relname NOT IN ('c1_log','c1_migrations','receipts')
+     AND t.relname NOT IN ('c1_log','c1_migrations','receipts','c1_staged_blobs')
  LOOP
    -- A table no workspace owns gets no note. The server refuses to start if a page reads one.
    CONTINUE WHEN r.scopes IS NULL AND r.relname<>'actors' AND to_regprocedure(format('%I(uuid)',r.relname||'_audience')) IS NULL;
