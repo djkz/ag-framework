@@ -309,11 +309,12 @@ async fn page<M: Screen>(
             .map_err(fail)?
         {
             if let Some((list, check_sql, rows_sql)) = &plan.preview {
-                let args: [&(dyn tokio_postgres::types::ToSql + Sync); 4] = [
+                let args: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
                     &session.scope.target,
                     &session.scope.actor,
                     &session.whole_atoms,
                     &session.own_atoms,
+                    &session.group_owners,
                 ];
                 let large: bool = tx
                     .query_one(check_sql, &args)
@@ -531,6 +532,7 @@ async fn scoped_read(
                 &s.scope.actor,
                 &s.whole_atoms,
                 &s.own_atoms,
+                &s.group_owners,
                 &query.key,
                 &query.after,
             ],
@@ -546,6 +548,7 @@ async fn scoped_read(
                     &s.scope.actor,
                     &s.whole_atoms,
                     &s.own_atoms,
+                    &s.group_owners,
                     &query.key,
                     &query.after,
                 ],
@@ -722,6 +725,7 @@ async fn download_blob(
                     &s.scope.actor,
                     &s.whole_atoms,
                     &s.own_atoms,
+                    &s.group_owners,
                     &id,
                 ],
             )
@@ -813,16 +817,7 @@ where
         }
         Some("--migrate") => {
             let done = tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let grants = M::atom_grants();
-                let atoms: Vec<(String, String)> = M::ATOMS
-                    .iter()
-                    .map(|a| {
-                        let name = reader::atom(a)?;
-                        let rule = grants.get(&name).cloned().unwrap_or_default();
-                        Ok::<_, Error>((name, rule))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let done = migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await?;
+                let done = super::migrate::<M>().await?;
                 for unread in super::aside::stored::<M>().await? {
                     eprintln!("Warning: {unread}");
                 }

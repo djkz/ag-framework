@@ -56,7 +56,7 @@ BEGIN
    WITH RECURSIVE scoped(tbl,col) AS (
      -- Authority also concerns the person who holds it.
      SELECT attrelid,attnum FROM pg_attribute WHERE (attrelid='targets'::regclass AND attname='id')
-       OR (attname='actor' AND attrelid IN ('sessions'::regclass,'access'::regclass,'access_atoms'::regclass,'timed_grants'::regclass))
+       OR (attname='actor' AND attrelid IN ('sessions'::regclass,'access'::regclass,'access_atoms'::regclass,'timed_grants'::regclass,'user_roles'::regclass,'access_group_atoms'::regclass))
      UNION
      SELECT c.conrelid, pair.child
      FROM scoped s JOIN pg_constraint c ON c.confrelid=s.tbl

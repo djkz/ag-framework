@@ -114,11 +114,11 @@ async fn begin(db: &mut tokio_postgres::Client) -> Result<Db<'_>, Error> {
         .start()
         .await?)
 }
-async fn moment(tx: &Db<'_>) -> Result<(String, String), Error> {
+async fn moment(tx: &Db<'_>, tz: &str) -> Result<(String, String), Error> {
     let row = tx
         .query_one(
-            "SELECT pg_current_snapshot()::text, (statement_timestamp() AT TIME ZONE 'UTC')::date::text",
-            &[],
+            "SELECT pg_current_snapshot()::text, (statement_timestamp() AT TIME ZONE $1)::date::text",
+            &[&tz],
         )
         .await?;
     Ok((row.get(0), row.get(1)))
@@ -131,7 +131,7 @@ async fn whole<M: Store + Screen>(
     release: Option<&str>,
 ) -> Result<Watch<M>, Error> {
     let read_at = Instant::now();
-    let (seen, day) = moment(tx).await?;
+    let (seen, day) = moment(tx, M::BUSINESS_TIMEZONE).await?;
     let (model, aside) = read::<M>(plan, tx, &s).await?;
     Ok(Watch {
         actor: s.scope.actor,
@@ -184,7 +184,7 @@ async fn across<M: Store + Screen>(
     let now = Instant::now();
     let mut db = connect().await?;
     let tx = begin(&mut db).await?;
-    let (seen, day) = moment(&tx).await?;
+    let (seen, day) = moment(&tx, M::BUSINESS_TIMEZONE).await?;
     let rows = tx.query(query, &[&token, &alias]).await?;
     let Some(first) = rows.first() else {
         return Ok(None);
@@ -212,38 +212,39 @@ async fn across<M: Store + Screen>(
         deadline = deadline.min(now + Duration::from_millis(millis));
         let whole_atoms: Vec<String> = row.get("whole_atoms");
         let own_atoms: Vec<String> = row.get("own_atoms");
-        if let Some(target) = row.get::<_, Option<Uuid>>("target")
-            && (whole_atoms.iter().any(|a| a == requires)
-                || own_atoms.iter().any(|a| a == requires))
-        {
-            targets.insert(target);
+        let group_owners: Vec<String> = row.get("group_owners");
+        if let Some(target) = row.get::<_, Option<Uuid>>("target") {
             let s = Session::new(
                 session,
                 Scope { actor, target },
                 whole_atoms,
                 own_atoms,
+                group_owners,
                 deadline,
             );
-            let reused = if let (Some(prev), Some(list)) = (prior, prior_workspaces)
-                && let Some(old) = list.iter().find(|w| w.target == target)
-                && *old.model.permissions() == s.permissions::<M::Atom>()?
-                && let Some(needs) = plan.updates.since(&tx, &s, &prev.seen).await?
-                && needs.lists.is_empty()
-                && needs.rows.is_empty()
-            {
-                Some(old.model.clone())
-            } else {
-                None
-            };
-            let model = match reused {
-                Some(model) => model,
-                None => {
-                    let (model, left) = read::<M>(plan, &tx, &s).await?;
-                    aside.join(left);
-                    model
-                }
-            };
-            workspaces.push(Workspace { target, model });
+            if s.holds(requires) {
+                targets.insert(target);
+                let reused = if let (Some(prev), Some(list)) = (prior, prior_workspaces)
+                    && let Some(old) = list.iter().find(|w| w.target == target)
+                    && *old.model.permissions() == s.permissions::<M::Atom>()?
+                    && let Some(needs) = plan.updates.since(&tx, &s, &prev.seen).await?
+                    && needs.lists.is_empty()
+                    && needs.rows.is_empty()
+                {
+                    Some(old.model.clone())
+                } else {
+                    None
+                };
+                let model = match reused {
+                    Some(model) => model,
+                    None => {
+                        let (model, left) = read::<M>(plan, &tx, &s).await?;
+                        aside.join(left);
+                        model
+                    }
+                };
+                workspaces.push(Workspace { target, model });
+            }
         }
     }
     Ok((!workspaces.is_empty()).then(|| Watch {
@@ -403,7 +404,7 @@ impl<M: Store + Screen> Watch<M> {
         let Projection::One(model) = &self.data.model else {
             return Ok(None);
         };
-        let (seen, day) = moment(tx).await?;
+        let (seen, day) = moment(tx, M::BUSINESS_TIMEZONE).await?;
         if s.id != self.data.session
             || s.scope.actor != self.actor
             || *model.permissions() != s.permissions::<M::Atom>()?

@@ -14,7 +14,8 @@ SELECT c.relname, c.relkind='v', a.attname, format_type(a.atttypid,a.atttypmod),
            CROSS JOIN LATERAL unnest(fk.conkey, fk.confkey) AS pair(src,dst)
            JOIN pg_attribute dest ON dest.attrelid=p.oid AND dest.attnum=pair.dst
           WHERE fk.conrelid=c.oid AND fk.contype='f' AND fk.convalidated AND NOT fk.condeferrable
-            AND pair.src=a.attnum AND a.atttypid='uuid'::regtype AND a.attname <> 'target_id')
+            AND pair.src=a.attnum AND a.atttypid='uuid'::regtype AND a.attname NOT IN ('target_id','target')
+          ORDER BY 1 LIMIT 1)
 FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
 WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind IN ('r','v') AND c.relname NOT LIKE 'c1~_%' ESCAPE '~'
   AND a.attnum>0 AND NOT a.attisdropped

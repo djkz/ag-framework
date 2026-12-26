@@ -34,6 +34,8 @@ const ENGINE_TABLES = new Set([
 	"actors", "sessions", "signed_in", "targets", "access",
 	"access_atoms", "timed_grants", "receipts", "c1_log",
 	"c1_migrations", "c1_known_atoms", "c1_staged_blobs",
+	"target_features", "groups", "group_members", "roles",
+	"role_atoms", "user_roles", "access_group_atoms",
 ]);
 
 function scanExternalWriters(knownTables) {

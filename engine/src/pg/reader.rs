@@ -88,6 +88,9 @@ pub struct Plan {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     atom_grants: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    atom_features: std::collections::BTreeMap<String, String>,
+    business_timezone: &'static str,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     step_graphs: std::collections::BTreeMap<&'static str, StepGraph>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     enums: Vec<EnumBinding>,
@@ -129,6 +132,17 @@ pub(super) fn identifier(key: &str) -> Result<&str, Error> {
         return Err(format!("Invalid projection identifier {key:?}").into());
     }
     Ok(key)
+}
+fn timezone(tz: &'static str) -> Result<&'static str, Error> {
+    if tz.is_empty()
+        || tz.len() > 64
+        || !tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
+        return Err(format!("Invalid Store::BUSINESS_TIMEZONE {tz:?}").into());
+    }
+    Ok(tz)
 }
 pub(super) fn atom(atom: &impl Serialize) -> Result<String, Error> {
     let atom = serde_json::to_value(atom)?;
@@ -233,7 +247,9 @@ fn scope_expr<M: Store>(name: &str, sees: &str, requires: Option<&str>) -> (bool
     let reaches = |key: &str| {
         let whole = format!("'{key}'=ANY(g.whole_atoms)");
         if owned {
-            format!("({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor))")
+            format!(
+                "({whole} OR ('{key}'=ANY(g.own_atoms) AND {{r}}.owner_id=g.actor) OR (('{key}:'||{{r}}.owner_id::text)=ANY(g.group_owners)))"
+            )
         } else {
             format!("({whole} OR '{key}'=ANY(g.own_atoms))")
         }
@@ -292,8 +308,9 @@ impl Plan {
         let mut lists = Vec::new();
         let mut updates = updates::Updates::default();
         let sees = atom(&M::SEES)?;
+        let business_timezone = timezone(M::BUSINESS_TIMEZONE)?;
         let rows = M::row_types();
-        let grant = "(SELECT $1::uuid AS target,$2::uuid AS actor,$3::text[] AS whole_atoms,$4::text[] AS own_atoms) g";
+        let grant = "(VALUES ($1::uuid,$2::uuid,$3::text[],$4::text[],$5::text[])) AS g(target,actor,whole_atoms,own_atoms,group_owners)";
         for row in &rows {
             check_row::<M>(row)?;
         }
@@ -359,7 +376,7 @@ impl Plan {
             if M::ROWS.contains(&name) {
                 guard_reads.insert(
                     name,
-                    format!("SELECT {select} FROM {grant}, {scoped} AND r.id=$5::uuid"),
+                    format!("SELECT {select} FROM {grant}, {scoped} AND r.id=$6::uuid"),
                 );
             }
             if let Relation::Preview(_, size) = relation {
@@ -393,7 +410,7 @@ impl Plan {
                         let some = format!(
                             "SELECT r.id, (SELECT b.id FROM {neighbour} AND (b.sort_key,b.id)<(r.sort_key,r.id)
                               ORDER BY b.sort_key DESC,b.id DESC LIMIT 1), {select}
-                            FROM {grant}, {scoped} AND r.id=ANY($5::uuid[]) ORDER BY r.sort_key,r.id"
+                            FROM {grant}, {scoped} AND r.id=ANY($6::uuid[]) ORDER BY r.sort_key,r.id"
                         );
                         updates.reads.insert(
                             name,
@@ -514,13 +531,13 @@ impl Plan {
             let select = format!("{cols}{extra}");
             let col = sp.column;
             let sql = format!(
-                "SELECT {select} FROM {grant}, {from_r} AND r.{col}=$5::uuid \
-                 AND ($6::uuid IS NULL OR (r.sort_key,r.id)>(SELECT b.sort_key,b.id FROM {neighbour} AND b.{col}=$5::uuid AND b.id=$6::uuid)) \
+                "SELECT {select} FROM {grant}, {from_r} AND r.{col}=$6::uuid \
+                 AND ($7::uuid IS NULL OR (r.sort_key,r.id)>(SELECT b.sort_key,b.id FROM {neighbour} AND b.{col}=$6::uuid AND b.id=$7::uuid)) \
                  ORDER BY r.sort_key,r.id LIMIT {}",
                 sp.limit + 1
             );
             let cursor_exists_sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM {grant}, {neighbour} AND b.{col}=$5::uuid AND b.id=$6::uuid)"
+                "SELECT EXISTS(SELECT 1 FROM {grant}, {neighbour} AND b.{col}=$6::uuid AND b.id=$7::uuid)"
             );
             updates.scoped.insert(sp.relation, requires.clone());
             scoped.insert(
@@ -617,7 +634,7 @@ impl Plan {
                 }
             }
             let sql = format!(
-                "SELECT r.storage_key,r.filename,r.mime FROM {grant}, {view} r WHERE r.target_id=g.target AND {} AND r.id=$5::uuid",
+                "SELECT r.storage_key,r.filename,r.mime FROM {grant}, {view} r WHERE r.target_id=g.target AND {} AND r.id=$6::uuid",
                 scope.replace("{r}", "r")
             );
             if blob_reads
@@ -706,6 +723,15 @@ impl Plan {
                 }
             }
         }
+        let atom_features = M::atom_features();
+        for (k, feat) in &atom_features {
+            if !atoms.contains(k) {
+                return Err(format!("Unknown atom `{k}` in Store::atom_features()").into());
+            }
+            if !feat.is_empty() {
+                identifier(feat)?;
+            }
+        }
         Ok(Self {
             updates,
             counts: M::COUNTS,
@@ -713,6 +739,8 @@ impl Plan {
             sees,
             atoms,
             atom_grants,
+            atom_features,
+            business_timezone,
             step_graphs,
             enums,
             ports,
@@ -882,6 +910,11 @@ impl Plan {
                 "access",
                 "access_atoms",
                 "timed_grants",
+                "target_features",
+                "groups",
+                "group_members",
+                "user_roles",
+                "access_group_atoms",
             ]
             .map(String::from),
         );
@@ -978,15 +1011,29 @@ impl Plan {
         // Prepare the real query without executing it or disclosing an actor's rows.
         if covered {
             schema::verify_enums(&tx, &self.enums).await?;
+            let tz_ok: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$1)",
+                    &[&self.business_timezone],
+                )
+                .await?
+                .get(0);
+            if !tz_ok {
+                return Err(format!(
+                    "Unknown Postgres timezone {:?} in Store::BUSINESS_TIMEZONE",
+                    self.business_timezone
+                )
+                .into());
+            }
             if !self.atoms.is_empty() {
-                let known: std::collections::BTreeMap<String, String> = tx
-                    .query("SELECT atom, rule FROM c1_known_atoms", &[])
+                let known: std::collections::BTreeMap<String, (String, String)> = tx
+                    .query("SELECT atom, rule, feature FROM c1_known_atoms", &[])
                     .await?
                     .into_iter()
-                    .map(|r| (r.get(0), r.get(1)))
+                    .map(|r| (r.get(0), (r.get(1), r.get(2))))
                     .collect();
                 for atom in &self.atoms {
-                    let Some(db_rule) = known.get(atom) else {
+                    let Some((db_rule, db_feature)) = known.get(atom) else {
                         return Err(format!(
                             "Atom `{atom}` is missing from c1_known_atoms. Run ./kit migrate."
                         )
@@ -997,6 +1044,17 @@ impl Plan {
                     {
                         return Err(format!(
                             "Atom `{atom}` rule in c1_known_atoms ({db_rule:?}) differs from Store::atom_grants() ({expected:?}). Run ./kit migrate."
+                        )
+                        .into());
+                    }
+                    let expected_feature = self
+                        .atom_features
+                        .get(atom)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if db_feature != expected_feature {
+                        return Err(format!(
+                            "Atom `{atom}` feature in c1_known_atoms ({db_feature:?}) differs from Store::atom_features() ({expected_feature:?}). Run ./kit migrate."
                         )
                         .into());
                     }

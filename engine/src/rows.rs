@@ -31,6 +31,11 @@ pub trait Keyed {
     fn mine(&self) -> bool {
         false
     }
+    /// The row's owner UUID, when the row struct declares `owner_id`.
+    /// Enables `Reach::Owners` (sub-team / branch group) authorization.
+    fn owner(&self) -> Option<uuid::Uuid> {
+        None
+    }
 }
 
 /// A row may contribute to a named group. Only row-local facts belong here.

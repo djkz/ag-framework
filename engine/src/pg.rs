@@ -91,6 +91,13 @@ pub trait Store: Resource {
     fn atom_grants() -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::new()
     }
+    /// Optional per-atom tenant feature gate surfaced in `--plan`, synced to
+    /// `c1_known_atoms(atom, feature)` by `./kit migrate`, and verified at startup.
+    fn atom_features() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+    /// Canonical IANA business timezone for day-rollover detection and date views.
+    const BUSINESS_TIMEZONE: &'static str = "America/Chicago";
     /// Native command input for the optional console. Authorization stays on the action.
     fn command_schema() -> Option<serde_json::Value> {
         None
@@ -125,6 +132,7 @@ struct Session {
     scope: Scope,
     whole_atoms: Vec<String>,
     own_atoms: Vec<String>,
+    group_owners: Vec<String>,
     refresh_at: tokio::time::Instant,
 }
 impl Session {
@@ -133,27 +141,40 @@ impl Session {
         scope: Scope,
         whole_atoms: Vec<String>,
         mut own_atoms: Vec<String>,
+        mut group_owners: Vec<String>,
         refresh_at: tokio::time::Instant,
     ) -> Self {
         own_atoms.retain(|a| !whole_atoms.contains(a));
+        group_owners.retain(|entry| {
+            entry
+                .split_once(':')
+                .is_some_and(|(a, _)| !whole_atoms.iter().any(|w| w == a))
+        });
         Self {
             id,
             scope,
             whole_atoms,
             own_atoms,
+            group_owners,
             refresh_at,
         }
     }
     fn holds(&self, atom: &str) -> bool {
-        self.whole_atoms.iter().any(|a| a == atom) || self.own_atoms.iter().any(|a| a == atom)
+        self.whole_atoms.iter().any(|a| a == atom)
+            || self.own_atoms.iter().any(|a| a == atom)
+            || self
+                .group_owners
+                .iter()
+                .any(|entry| entry.split_once(':').is_some_and(|(a, _)| a == atom))
     }
     fn permissions<A: serde::de::DeserializeOwned + Ord>(&self) -> Result<Permissions<A>, Error> {
-        permissions_from_atoms(&self.whole_atoms, &self.own_atoms)
+        permissions_from_atoms(&self.whole_atoms, &self.own_atoms, &self.group_owners)
     }
 }
 fn permissions_from_atoms<A: serde::de::DeserializeOwned + Ord>(
     whole: &[String],
     own: &[String],
+    group_owners: &[String],
 ) -> Result<Permissions<A>, Error> {
     let mut map = std::collections::BTreeMap::new();
     for atom in own {
@@ -161,6 +182,20 @@ fn permissions_from_atoms<A: serde::de::DeserializeOwned + Ord>(
             let parsed: A = serde_json::from_value(serde_json::Value::String(atom.clone()))?;
             map.insert(parsed, policy::Reach::Own);
         }
+    }
+    let mut by_atom: std::collections::BTreeMap<&str, std::collections::BTreeSet<Uuid>> =
+        std::collections::BTreeMap::new();
+    for entry in group_owners {
+        if let Some((atom, owner)) = entry.split_once(':')
+            && !whole.iter().any(|w| w == atom)
+        {
+            let owner_id: Uuid = owner.parse()?;
+            by_atom.entry(atom).or_default().insert(owner_id);
+        }
+    }
+    for (atom, owners) in by_atom {
+        let parsed: A = serde_json::from_value(serde_json::Value::String(atom.to_owned()))?;
+        map.insert(parsed, policy::Reach::Owners(owners));
     }
     for atom in whole {
         let parsed: A = serde_json::from_value(serde_json::Value::String(atom.clone()))?;
@@ -174,6 +209,9 @@ fn grants(scope: &str, write: bool) -> String {
     } else {
         ("", "")
     };
+    let feature_gate = "LEFT JOIN c1_known_atoms ka ON ka.atom=u.atom
+      WHERE coalesce(ka.feature,'')=''
+         OR EXISTS(SELECT 1 FROM target_features tf WHERE tf.target_id=t.id AND tf.feature=ka.feature)";
     // A clock boundary can change authority without a database write.
     let lifetime = format!(
         "ceil(1000 * extract(epoch FROM least(
@@ -187,22 +225,50 @@ fn grants(scope: &str, write: bool) -> String {
     format!(
         "SELECT s.id,s.actor,
           ARRAY(
-            SELECT DISTINCT atom FROM (
+            SELECT DISTINCT u.atom FROM (
               SELECT 'read'::text AS atom WHERE a.read_reach='whole'
               UNION ALL
               SELECT atom FROM (SELECT aa.atom FROM access_atoms aa WHERE aa.actor=s.actor AND aa.target=t.id AND aa.reach='whole' {hold_terms}) aw
               UNION ALL
+              SELECT atom FROM (SELECT ra.atom FROM user_roles ur JOIN role_atoms ra ON ra.role=ur.role WHERE ur.actor=s.actor AND ur.target=t.id AND ur.scope_group IS NULL AND ra.reach='whole' {hold_terms}) urw
+              UNION ALL
               SELECT atom FROM (SELECT g.atom FROM timed_grants g WHERE g.actor=s.actor AND g.target=t.id
                 AND g.starts_at<=statement_timestamp() AND g.ends_at>statement_timestamp() {hold_terms}) tg
-            ) w ORDER BY atom
+            ) u
+            {feature_gate}
+            ORDER BY u.atom
           ) AS whole_atoms,
           ARRAY(
-            SELECT DISTINCT atom FROM (
+            SELECT DISTINCT u.atom FROM (
               SELECT 'read'::text AS atom WHERE a.read_reach='own'
               UNION ALL
               SELECT atom FROM (SELECT aa.atom FROM access_atoms aa WHERE aa.actor=s.actor AND aa.target=t.id AND aa.reach='own' {hold_terms}) ao
-            ) o ORDER BY atom
+              UNION ALL
+              SELECT atom FROM (SELECT ra.atom FROM user_roles ur JOIN role_atoms ra ON ra.role=ur.role WHERE ur.actor=s.actor AND ur.target=t.id AND ra.reach='own' {hold_terms}) uro
+            ) u
+            {feature_gate}
+            ORDER BY u.atom
           ) AS own_atoms,
+          ARRAY(
+            SELECT DISTINCT u.atom || ':' || u.owner_id::text AS entry FROM (
+              SELECT atom, owner_id FROM (
+                SELECT aga.atom, gm.actor AS owner_id
+                FROM access_group_atoms aga
+                JOIN group_members gm ON gm.target_id=aga.target AND gm.group_id=aga.group_id
+                WHERE aga.actor=s.actor AND aga.target=t.id {hold_terms}
+              ) aga
+              UNION ALL
+              SELECT atom, owner_id FROM (
+                SELECT ra.atom, gm.actor AS owner_id
+                FROM user_roles ur
+                JOIN role_atoms ra ON ra.role=ur.role
+                JOIN group_members gm ON gm.target_id=ur.target AND gm.group_id=ur.scope_group
+                WHERE ur.actor=s.actor AND ur.target=t.id AND ur.scope_group IS NOT NULL {hold_terms}
+              ) urg
+            ) u
+            {feature_gate}
+            ORDER BY entry
+          ) AS group_owners,
           {lifetime} AS lifetime, t.id AS target, t.title {scope} {hold_subject}"
     )
 }
@@ -252,7 +318,8 @@ async fn authorize_token(
                 },
                 r.get(2),
                 r.get(3),
-                now + std::time::Duration::from_millis(r.get::<_, i64>(4).max(0) as u64),
+                r.get(4),
+                now + std::time::Duration::from_millis(r.get::<_, i64>(5).max(0) as u64),
             )
         }))
 }
@@ -284,6 +351,26 @@ async fn read<M: Store + crate::delta::Replicated>(
             access.insert(atom.clone(), serde_json::Value::String("own".into()));
         }
     }
+    let mut by_atom: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for entry in &s.group_owners {
+        if let Some((atom, owner)) = entry.split_once(':')
+            && !s.whole_atoms.iter().any(|w| w == atom)
+        {
+            by_atom.entry(atom).or_default().insert(owner);
+        }
+    }
+    for (atom, owners) in by_atom {
+        access.insert(
+            atom.to_owned(),
+            serde_json::Value::Array(
+                owners
+                    .into_iter()
+                    .map(|id| serde_json::Value::String(id.to_owned()))
+                    .collect(),
+            ),
+        );
+    }
     for atom in &s.whole_atoms {
         access.insert(atom.clone(), serde_json::Value::Bool(true));
     }
@@ -295,11 +382,12 @@ async fn read<M: Store + crate::delta::Replicated>(
         );
     }
 
-    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 4] = [
+    let args: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
         &s.scope.target,
         &s.scope.actor,
         &s.whole_atoms,
         &s.own_atoms,
+        &s.group_owners,
     ];
     for sql in &plan.details {
         if let Some(row) = tx.query_opt(sql, &args).await? {
@@ -331,6 +419,7 @@ async fn read<M: Store + crate::delta::Replicated>(
         serde_json::Value::Object(book),
         &s.whole_atoms,
         &s.own_atoms,
+        &s.group_owners,
     )
 }
 
@@ -338,9 +427,10 @@ fn decode<M: Store + crate::delta::Replicated>(
     value: serde_json::Value,
     whole_atoms: &[String],
     own_atoms: &[String],
+    group_owners: &[String],
 ) -> Result<(M, crate::Aside), Error> {
     let (model, aside) = aside::decode::<M>(value)?;
-    let expected = permissions_from_atoms::<M::Atom>(whole_atoms, own_atoms)?;
+    let expected = permissions_from_atoms::<M::Atom>(whole_atoms, own_atoms, group_owners)?;
     if *model.permissions() != expected {
         return Err("projection permissions differ from the current scoped grant".into());
     }
@@ -468,7 +558,11 @@ async fn decide<M: Store + crate::delta::Replicated>(
     // A permission or session can run out while this waited for its rows.
     if tokio::time::Instant::now() >= s.refresh_at {
         let now = authorize_token(&tx, token, alias, target, true).await?;
-        if now.is_none_or(|now| now.whole_atoms != s.whole_atoms || now.own_atoms != s.own_atoms) {
+        if now.is_none_or(|now| {
+            now.whole_atoms != s.whole_atoms
+                || now.own_atoms != s.own_atoms
+                || now.group_owners != s.group_owners
+        }) {
             return Ok(Outcome::Forbidden);
         }
     }
@@ -505,7 +599,14 @@ async fn decide<M: Store + crate::delta::Replicated>(
         let now = tx
             .query_opt(
                 sql,
-                &[&target, &actor, &s.whole_atoms, &s.own_atoms, &receipt],
+                &[
+                    &target,
+                    &actor,
+                    &s.whole_atoms,
+                    &s.own_atoms,
+                    &s.group_owners,
+                    &receipt,
+                ],
             )
             .await?
             .ok_or("The saved row cannot be read back")?;
@@ -552,12 +653,14 @@ pub use mcp::Tool;
 /// Run engine + app migrations and install views/triggers in the current schema.
 pub async fn migrate<M: Store>() -> Result<Vec<String>, Error> {
     let grants = M::atom_grants();
-    let atoms: Vec<(String, String)> = M::ATOMS
+    let features = M::atom_features();
+    let atoms: Vec<(String, String, String)> = M::ATOMS
         .iter()
         .map(|a| {
             let name = reader::atom(a)?;
             let rule = grants.get(&name).cloned().unwrap_or_default();
-            Ok::<_, Error>((name, rule))
+            let feature = features.get(&name).cloned().unwrap_or_default();
+            Ok::<_, Error>((name, rule, feature))
         })
         .collect::<Result<_, _>>()?;
     migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await

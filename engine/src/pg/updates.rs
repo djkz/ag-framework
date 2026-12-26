@@ -168,7 +168,15 @@ impl Updates {
                 });
             } else if !matches!(
                 source,
-                "sessions" | "access" | "access_atoms" | "timed_grants"
+                "sessions"
+                    | "access"
+                    | "access_atoms"
+                    | "timed_grants"
+                    | "target_features"
+                    | "groups"
+                    | "group_members"
+                    | "user_roles"
+                    | "access_group_atoms"
             ) {
                 // Authority is read with every update. The rest is the page's frame.
                 entry.push(Route {
@@ -285,7 +293,7 @@ impl Updates {
             let fetched = tx
                 .query(
                     &self.reads[list].whole,
-                    &[target, actor, &s.whole_atoms, &s.own_atoms],
+                    &[target, actor, &s.whole_atoms, &s.own_atoms, &s.group_owners],
                 )
                 .await?;
             let mut items = Vec::with_capacity(fetched.len());
@@ -308,7 +316,14 @@ impl Updates {
             for row in tx
                 .query(
                     &self.reads[list].some,
-                    &[target, actor, &s.whole_atoms, &s.own_atoms, &keys],
+                    &[
+                        target,
+                        actor,
+                        &s.whole_atoms,
+                        &s.own_atoms,
+                        &s.group_owners,
+                        &keys,
+                    ],
                 )
                 .await?
             {

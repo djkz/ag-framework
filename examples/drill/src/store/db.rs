@@ -9,6 +9,16 @@ c1::pg_table!(table equipment {
     id: ("uuid", true, None),
     name: ("text", true, None),
 });
+c1::pg_table!(table group_members {
+    target_id: ("uuid", true, None),
+    group_id: ("uuid", true, Some("groups")),
+    actor: ("uuid", true, Some("actors")),
+});
+c1::pg_table!(table groups {
+    target_id: ("uuid", true, Some("targets")),
+    id: ("uuid", true, None),
+    name: ("text", true, None),
+});
 c1::pg_table!(table inbox {
     target_id: ("uuid", true, None),
     reservation: ("uuid", true, Some("reservations")),
@@ -70,13 +80,26 @@ c1::pg_table!(table stock {
     equipment: ("uuid", true, Some("equipment")),
     units: ("integer", true, None),
 });
+c1::pg_table!(table target_features {
+    target_id: ("uuid", true, Some("targets")),
+    feature: ("text", true, None),
+});
 c1::pg_table!(table targets {
     id: ("uuid", true, None),
     title: ("text", true, None),
 });
+c1::pg_table!(table user_roles {
+    id: ("uuid", true, None),
+    actor: ("uuid", true, None, ("access", "actor")),
+    target: ("uuid", true, None),
+    role: ("text", true, None),
+    scope_group: ("uuid", false, None, ("groups", "id")),
+});
 pub const SCHEMA: &[c1::pg::Binding] = &[
     actors::BINDING,
     equipment::BINDING,
+    group_members::BINDING,
+    groups::BINDING,
     inbox::BINDING,
     read_customers::BINDING,
     read_reservations::BINDING,
@@ -85,5 +108,7 @@ pub const SCHEMA: &[c1::pg::Binding] = &[
     sessions::BINDING,
     signed_in::BINDING,
     stock::BINDING,
+    target_features::BINDING,
     targets::BINDING,
+    user_roles::BINDING,
 ];

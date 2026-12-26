@@ -90,7 +90,8 @@ pub(super) async fn workspaces_token<M: Screen>(
         if let Some(page) = M::COLLECTION {
             let whole: Vec<String> = row.get("whole_atoms");
             let own: Vec<String> = row.get("own_atoms");
-            let grants: Permissions<M::Atom> = permissions_from_atoms(&whole, &own)?;
+            let group_owners: Vec<String> = row.get("group_owners");
+            let grants: Permissions<M::Atom> = permissions_from_atoms(&whole, &own, &group_owners)?;
             if grants.holds(page.requires) {
                 menu.overview = page.views.first().map(|view| view.title);
             }

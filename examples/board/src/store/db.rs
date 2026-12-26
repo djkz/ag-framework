@@ -23,6 +23,16 @@ c1::pg_table!(table cards {
     version: ("integer", true, None),
     created_at: ("timestamp with time zone", true, None),
 });
+c1::pg_table!(table group_members {
+    target_id: ("uuid", true, None),
+    group_id: ("uuid", true, Some("groups")),
+    actor: ("uuid", true, Some("actors")),
+});
+c1::pg_table!(table groups {
+    target_id: ("uuid", true, Some("targets")),
+    id: ("uuid", true, None),
+    name: ("text", true, None),
+});
 c1::pg_table!(view read_cards {
     target_id: ("uuid", false, None),
     sort_key: ("numeric", false, None),
@@ -46,16 +56,31 @@ c1::pg_table!(view signed_in {
     token_hash: ("bytea", false, None),
     name: ("text", false, None),
 });
+c1::pg_table!(table target_features {
+    target_id: ("uuid", true, Some("targets")),
+    feature: ("text", true, None),
+});
 c1::pg_table!(table targets {
     id: ("uuid", true, None),
     title: ("text", true, None),
+});
+c1::pg_table!(table user_roles {
+    id: ("uuid", true, None),
+    actor: ("uuid", true, None, ("access", "actor")),
+    target: ("uuid", true, None),
+    role: ("text", true, None),
+    scope_group: ("uuid", false, None, ("groups", "id")),
 });
 pub const SCHEMA: &[c1::pg::Binding] = &[
     actors::BINDING,
     card_entries::BINDING,
     cards::BINDING,
+    group_members::BINDING,
+    groups::BINDING,
     read_cards::BINDING,
     sessions::BINDING,
     signed_in::BINDING,
+    target_features::BINDING,
     targets::BINDING,
+    user_roles::BINDING,
 ];

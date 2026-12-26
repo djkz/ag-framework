@@ -1,22 +1,39 @@
 //! A snapshot can explain an offer. Only the native adapter can mint a write.
 use crate::{HasRows, Keyed, Resource, Subject, Wire};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How far a permission goes. Own rows are always inside the whole workspace.
-/// Stored as false, "own" or true.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// Stored as false, "own", ["uuid", ...] or true.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
     #[default]
     Nothing,
     Own,
+    Owners(BTreeSet<uuid::Uuid>),
     Whole,
+}
+impl Reach {
+    /// Whether this reach covers a row described by `(mine, owner)`.
+    pub fn covers(&self, mine: bool, owner: Option<uuid::Uuid>) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Own => mine,
+            Self::Owners(set) => mine || owner.is_some_and(|id| set.contains(&id)),
+            Self::Whole => true,
+        }
+    }
+    /// Whether this reach grants any authority at all (non-`Nothing`).
+    pub fn any(&self) -> bool {
+        !matches!(self, Self::Nothing)
+    }
 }
 impl Serialize for Reach {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Nothing => s.serialize_bool(false),
             Self::Own => s.serialize_str("own"),
+            Self::Owners(owners) => s.collect_seq(owners),
             Self::Whole => s.serialize_bool(true),
         }
     }
@@ -24,10 +41,10 @@ impl Serialize for Reach {
 impl<'de> Deserialize<'de> for Reach {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Known;
-        impl serde::de::Visitor<'_> for Known {
+        impl<'de> serde::de::Visitor<'de> for Known {
             type Value = Reach;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("true, false or \"own\"")
+                f.write_str("true, false, \"own\", or a list of owner UUIDs")
             }
             fn visit_bool<E>(self, whole: bool) -> Result<Reach, E> {
                 Ok(if whole { Reach::Whole } else { Reach::Nothing })
@@ -37,6 +54,16 @@ impl<'de> Deserialize<'de> for Reach {
                     "own" => Ok(Reach::Own),
                     other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
                 }
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: S,
+            ) -> Result<Reach, S::Error> {
+                let mut owners = BTreeSet::new();
+                while let Some(id) = seq.next_element::<uuid::Uuid>()? {
+                    owners.insert(id);
+                }
+                Ok(Reach::Owners(owners))
             }
         }
         d.deserialize_any(Known)
@@ -59,11 +86,11 @@ impl<A: Ord> Permissions<A> {
         Self(map)
     }
     pub fn reach(&self, atom: A) -> Reach {
-        self.0.get(&atom).copied().unwrap_or_default()
+        self.0.get(&atom).cloned().unwrap_or_default()
     }
     /// At any reach. A screen may ask this, a write never does.
     pub fn holds(&self, atom: A) -> bool {
-        self.reach(atom) != Reach::Nothing
+        self.0.get(&atom).is_some_and(Reach::any)
     }
 }
 
@@ -79,15 +106,41 @@ pub enum Policy<A: 'static> {
 }
 impl<A: Copy + Ord> Policy<A> {
     pub fn allows(&self, grants: &Permissions<A>, mine: bool) -> bool {
-        let (atoms, least) = match *self {
-            Self::Covers(atoms) if mine => (atoms, Reach::Own),
-            Self::Covers(atoms) | Self::Whole(atoms) => (atoms, Reach::Whole),
-        };
-        !atoms.is_empty() && atoms.iter().all(|&a| grants.reach(a) >= least)
+        self.allows_owner(grants, mine, None)
+    }
+    pub fn allows_owner(
+        &self,
+        grants: &Permissions<A>,
+        mine: bool,
+        owner: Option<uuid::Uuid>,
+    ) -> bool {
+        self.allows_rows(grants, &[(mine, owner)])
+    }
+    pub fn allows_rows(
+        &self,
+        grants: &Permissions<A>,
+        rows: &[(bool, Option<uuid::Uuid>)],
+    ) -> bool {
+        match *self {
+            Self::Covers(atoms) => {
+                !atoms.is_empty()
+                    && atoms.iter().all(|&a| {
+                        let reach = grants.reach(a);
+                        if rows.is_empty() {
+                            reach.any()
+                        } else {
+                            rows.iter().all(|&(mine, owner)| reach.covers(mine, owner))
+                        }
+                    })
+            }
+            Self::Whole(atoms) => {
+                !atoms.is_empty() && atoms.iter().all(|&a| grants.reach(a) == Reach::Whole)
+            }
+        }
     }
     /// Could any row allow it? Decides whether to offer a way in.
     pub fn possible(&self, grants: &Permissions<A>) -> bool {
-        self.allows(grants, true)
+        self.allows_rows(grants, &[])
     }
 }
 
@@ -100,15 +153,19 @@ pub(crate) struct Asked<A: 'static> {
     steps: Vec<A>,
 }
 impl<A: Copy + Ord> Asked<A> {
-    fn allows(&self, grants: &Permissions<A>, mine: bool) -> bool {
-        let least = match self.policy {
-            Policy::Covers(_) if mine => Reach::Own,
-            _ => Reach::Whole,
+    fn allows(&self, grants: &Permissions<A>, rows: &[(bool, Option<uuid::Uuid>)]) -> bool {
+        let step_ok = |&a| {
+            let reach = grants.reach(a);
+            match self.policy {
+                Policy::Covers(_) if rows.is_empty() => reach.any(),
+                Policy::Covers(_) => rows.iter().all(|&(mine, owner)| reach.covers(mine, owner)),
+                Policy::Whole(_) => reach == Reach::Whole,
+            }
         };
-        self.policy.allows(grants, mine) && self.steps.iter().all(|&a| grants.reach(a) >= least)
+        self.policy.allows_rows(grants, rows) && self.steps.iter().all(step_ok)
     }
     pub(crate) fn possible(&self, grants: &Permissions<A>) -> bool {
-        self.allows(grants, true)
+        self.allows(grants, &[])
     }
 }
 
@@ -149,10 +206,10 @@ enum Source<'b, M> {
     #[cfg(not(target_arch = "wasm32"))]
     Locked(std::vec::IntoIter<serde_json::Value>),
 }
-/// Rows already read for this decision, and whether all of them are one's own.
+/// Rows already read for this decision, and whose they are (`mine`, `owner`).
 struct Stand<'b, M> {
     source: Source<'b, M>,
-    mine: bool,
+    rows: Vec<(bool, Option<uuid::Uuid>)>,
 }
 impl<'b, M> Stand<'b, M> {
     fn row<T: Wire + Keyed>(&mut self, key: T::Key) -> Result<std::borrow::Cow<'b, T>, String>
@@ -171,7 +228,7 @@ impl<'b, M> Stand<'b, M> {
         if row.key() != key {
             return Err("Guard identity mismatch".into());
         }
-        self.mine &= row.mine();
+        self.rows.push((row.mine(), row.owner()));
         Ok(row)
     }
     /// The second row can be gone. The action says what that means.
@@ -773,11 +830,11 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
     ) -> Result<Decision<M, C>, Error> {
         let mut stand = Stand {
             source: Source::<M>::Locked(locked.into_iter()),
-            mine: true,
+            rows: Vec::new(),
         };
         let next = (self.rule)(&mut stand, Some(actor))?;
         // Whose rows they are is only known now. Nothing has been written.
-        if !self.policy.allows(permissions, stand.mine) {
+        if !self.policy.allows(permissions, &stand.rows) {
             return Ok(Err(M::DENIED));
         }
         match next {
@@ -797,12 +854,12 @@ impl<'a, M: Resource, C: 'a> Action<'a, M, C> {
         }
         let mut stand = Stand {
             source: Source::Resident(model),
-            mine: true,
+            rows: Vec::new(),
         };
         let Ok(next) = (self.rule)(&mut stand, model.actor_id()) else {
             return denied;
         };
-        if !self.policy.allows(model.permissions(), stand.mine) {
+        if !self.policy.allows(model.permissions(), &stand.rows) {
             return denied;
         }
         match next {
@@ -859,8 +916,37 @@ mod tests {
             assert_eq!(policy.allows(&grants, false), other);
         }
         // An unknown answer is refused, never read as yes or no.
-        for odd in [json!("all"), json!(1), json!(null), json!({})] {
+        for odd in [
+            json!("all"),
+            json!(1),
+            json!(null),
+            json!({}),
+            json!(["not-a-uuid"]),
+        ] {
             assert!(serde_json::from_value::<Permissions<String>>(json!({"read":odd})).is_err());
         }
+        // Reach::Owners serializes as sorted UUID strings and covers mine || owner in set.
+        let rep_a = uuid::Uuid::from_u128(1);
+        let rep_b = uuid::Uuid::from_u128(2);
+        let raw = json!({"read": [rep_b, rep_a], "edit": [rep_a]});
+        let branch: Permissions<String> = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            json!(branch),
+            json!({"read": [rep_a.to_string(), rep_b.to_string()], "edit": [rep_a.to_string()]})
+        );
+        let branch = Permissions::from_map(BTreeMap::from([
+            ("read", Reach::Owners(BTreeSet::from([rep_a, rep_b]))),
+            ("edit", Reach::Owners(BTreeSet::from([rep_a]))),
+        ]));
+        let covers = Policy::Covers(&["edit"]);
+        let whole = Policy::Whole(&["edit"]);
+        assert!(covers.possible(&branch));
+        assert!(!whole.possible(&branch));
+        assert!(covers.allows_owner(&branch, true, None));
+        assert!(covers.allows_owner(&branch, false, Some(rep_a)));
+        assert!(!covers.allows_owner(&branch, false, Some(rep_b)));
+        assert!(!covers.allows_owner(&branch, false, None));
+        assert!(!covers.allows_rows(&branch, &[(false, Some(rep_a)), (false, Some(rep_b))]));
+        assert!(covers.allows_rows(&branch, &[(true, None), (false, Some(rep_a))]));
     }
 }

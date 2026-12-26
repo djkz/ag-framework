@@ -37,6 +37,29 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
                     }
                 )
             });
+        let owner = data
+            .fields
+            .iter()
+            .find(|f| f.ident.as_ref().is_some_and(|i| i == "owner_id"))
+            .map(|f| {
+                let is_option = matches!(
+                    &f.ty,
+                    Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Option")
+                );
+                if is_option {
+                    quote!(
+                        fn owner(&self) -> ::std::option::Option<::uuid::Uuid> {
+                            self.owner_id.map(::uuid::Uuid::from)
+                        }
+                    )
+                } else {
+                    quote!(
+                        fn owner(&self) -> ::std::option::Option<::uuid::Uuid> {
+                            ::std::option::Option::Some(::uuid::Uuid::from(self.owner_id))
+                        }
+                    )
+                }
+            });
         let (step, step_graph) = match input.attrs.iter().find(|a| a.path().is_ident("steps")) {
             Some(a) => match a.parse_args::<syn::Type>() {
                 Ok(step) => (
@@ -99,6 +122,7 @@ pub fn keyed(tokens: TokenStream) -> TokenStream {
                 fn may_be_absent() -> &'static [&'static str] { &[#(stringify!(#defaulted)),*] }
                 fn key(&self) -> Self::Key { self.id }
                 #mine
+                #owner
             }
             impl #name { #(#methods)* }
         }

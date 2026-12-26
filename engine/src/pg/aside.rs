@@ -108,7 +108,8 @@ pub(super) async fn stored<M: Store + crate::Screen>() -> Result<Vec<String>, Er
             .filter(|c| c.into == *list)
             .map(|c| c.field)
             .collect();
-        let cols = match rows_meta.iter().find(|r| r.relation() == *list) {
+        let row_meta = rows_meta.iter().find(|r| r.relation() == *list);
+        let cols = match row_meta {
             Some(row) => row.columns(M::SCHEMA, &[]),
             None => "r.*".into(),
         };
@@ -120,9 +121,13 @@ pub(super) async fn stored<M: Store + crate::Screen>() -> Result<Vec<String>, Er
             extra.push_str(&format!(", 0::bigint AS \"{field}\""));
         }
         let sql = format!("SELECT r.id, {cols}{extra} FROM read_{list} r");
+        let skip: &[&str] = if row_meta.is_some_and(|r| r.has("owner_id")) {
+            &["target_id", "sort_key"]
+        } else {
+            &["target_id", "owner_id", "sort_key"]
+        };
         for row in db.query(&sql, &[]).await? {
-            let obj =
-                super::codec::row_to_json_skip(&row, 1, &["target_id", "owner_id", "sort_key"])?;
+            let obj = super::codec::row_to_json_skip(&row, 1, skip)?;
             if let Err(why) = M::typed(list, obj) {
                 let id: Uuid = row.try_get(0)?;
                 found.entry(list).or_default().push(format!("{id}: {why}"));

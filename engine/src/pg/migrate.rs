@@ -28,8 +28,12 @@ macro_rules! views {
     };
 }
 
-const ENGINE: &[Migration] =
-    crate::migrations!["0001_engine", "0002_atom_rules", "0003_staged_blobs"];
+const ENGINE: &[Migration] = crate::migrations![
+    "0001_engine",
+    "0002_atom_rules",
+    "0003_staged_blobs",
+    "0004_access_hierarchy"
+];
 /// Views and update triggers follow from the tables. They are removed before a
 /// change and installed after it, so no file has to work around them.
 const DERIVED: &str = "derived";
@@ -163,12 +167,12 @@ pub(super) async fn current(app: &'static [Migration], views: &str) -> Result<()
     Ok(())
 }
 
-/// One file, one transaction: a failure leaves the earlier files applied and
-/// recorded, and nothing of its own.
+/// Single-transaction atomic migration: a failure in any pending migration,
+/// view, or trigger rolls back completely, leaving live views and triggers intact.
 pub(super) async fn run(
     app: &'static [Migration],
     views: &str,
-    atoms: &[(String, String)],
+    atoms: &[(String, String, String)],
 ) -> Result<Vec<String>, Error> {
     let mut db = connect().await?;
     let path: String = db.query_one("SHOW search_path", &[]).await?.get(0);
@@ -199,7 +203,7 @@ async fn locked(
     schema: &str,
     app: &'static [Migration],
     views: &str,
-    atoms: &[(String, String)],
+    atoms: &[(String, String, String)],
 ) -> Result<Vec<String>, Error> {
     let known = known(db, app).await?;
     let mut done = vec![];
@@ -226,50 +230,58 @@ async fn locked(
     let applied = history(db).await?.unwrap_or_default();
     let (engine, own) = known.split_at(ENGINE.len());
     let todo = pending(engine, own, &applied)?;
-    if !todo.is_empty() {
-        // The server refuses to start until the last step has installed them again.
-        let tx = db.transaction().await?;
+    let watch_checksum = checksum(db, &[views, WATCH].concat()).await?;
+    let current_derived: Option<String> = db
+        .query_opt(
+            "SELECT checksum FROM c1_migrations WHERE name=$1",
+            &[&DERIVED],
+        )
+        .await?
+        .map(|r| r.get(0));
+    let rederive = !todo.is_empty() || current_derived.as_deref() != Some(watch_checksum.as_str());
+
+    let tx = db.transaction().await?;
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
+    if rederive {
         tx.batch_execute(UNDERIVE).await?;
-        tx.execute("DELETE FROM c1_migrations WHERE name=$1", &[&DERIVED])
-            .await?;
-        tx.commit().await?;
     }
     for next in todo {
         let file = list(app)
             .find(|m| m.name == next.name)
             .ok_or("Missing file")?;
-        let tx = db.transaction().await?;
         if let Err(error) = tx.batch_execute(file.sql).await {
             return Err(format!("{}: {}", next.name, explain(&error, file.sql)).into());
         }
         installed(&tx, next).await?;
-        tx.commit().await?;
         done.push(next.name.clone());
     }
-    let tx = db.transaction().await?;
     if !atoms.is_empty() {
-        let names: Vec<&str> = atoms.iter().map(|(a, _)| a.as_str()).collect();
-        let rules: Vec<&str> = atoms.iter().map(|(_, r)| r.as_str()).collect();
+        let names: Vec<&str> = atoms.iter().map(|(a, _, _)| a.as_str()).collect();
+        let rules: Vec<&str> = atoms.iter().map(|(_, r, _)| r.as_str()).collect();
+        let features: Vec<&str> = atoms.iter().map(|(_, _, f)| f.as_str()).collect();
         tx.execute(
-            "INSERT INTO c1_known_atoms(atom, rule)
-             SELECT a, r FROM unnest($1::text[], $2::text[]) AS t(a, r)
-             ON CONFLICT(atom) DO UPDATE SET rule = excluded.rule
-             WHERE c1_known_atoms.rule IS DISTINCT FROM excluded.rule",
-            &[&names, &rules],
+            "INSERT INTO c1_known_atoms(atom, rule, feature)
+             SELECT a, r, f FROM unnest($1::text[], $2::text[], $3::text[]) AS t(a, r, f)
+             ON CONFLICT(atom) DO UPDATE
+             SET rule = excluded.rule, feature = excluded.feature
+             WHERE c1_known_atoms.rule IS DISTINCT FROM excluded.rule
+                OR c1_known_atoms.feature IS DISTINCT FROM excluded.feature",
+            &[&names, &rules, &features],
         )
         .await?;
     }
-    tx.batch_execute(UNDERIVE).await?;
-    for (name, sql) in [("views.sql", views), ("watch.sql", WATCH)] {
-        tx.batch_execute(sql)
-            .await
-            .map_err(|e| format!("{name}: {}", explain(&e, sql)))?;
+    if rederive {
+        for (name, sql) in [("views.sql", views), ("watch.sql", WATCH)] {
+            tx.batch_execute(sql)
+                .await
+                .map_err(|e| format!("{name}: {}", explain(&e, sql)))?;
+        }
+        let watch = Applied {
+            name: DERIVED.into(),
+            checksum: watch_checksum,
+        };
+        installed(&tx, &watch).await?;
     }
-    let watch = Applied {
-        name: DERIVED.into(),
-        checksum: checksum(&tx, &[views, WATCH].concat()).await?,
-    };
-    installed(&tx, &watch).await?;
     tx.commit().await?;
     Ok(done)
 }

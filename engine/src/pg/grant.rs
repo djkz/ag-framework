@@ -382,6 +382,7 @@ pub(super) async fn locked(
                     &scope.actor,
                     &session.whole_atoms,
                     &session.own_atoms,
+                    &session.group_owners,
                     &key.id,
                 ],
             )
