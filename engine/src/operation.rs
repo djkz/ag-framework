@@ -20,6 +20,18 @@ pub trait Operation<M: Resource>: Sized {
     }
     /// Opt into Current when confirming a prefilled answer is itself an action.
     const SUBMIT: crate::form::Submit = crate::form::Submit::Changed;
+    /// True when this command carries write-only secret material (e.g. SSN, FEIN,
+    /// hosted session tokens) that must never be persisted to browser sessionStorage
+    /// or stored unredacted in Postgres `receipts.command`.
+    const SECRET: bool = false;
+    /// Return a redacted copy safe for durable `receipts.command` storage and
+    /// idempotent replay comparison. Defaults to cloning `self` unchanged.
+    fn redact_for_storage(&self) -> Self
+    where
+        Self: Clone,
+    {
+        self.clone()
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn protocols() -> Result<Vec<crate::fsm::Report>, String> {
         Ok(vec![])
@@ -250,6 +262,17 @@ pub trait Dispatch<M: Resource>: Sized {
     fn reached(change: &Self::Change, model: &M, version: i32) -> bool;
     fn submission(&self) -> crate::form::Submit;
     fn compares(&self) -> bool;
+    /// True when this command carries write-only secrets and must skip sessionStorage.
+    fn is_secret(&self) -> bool {
+        false
+    }
+    /// Return a storage-safe redacted copy for `receipts.command` and replay comparison.
+    fn redact_for_storage(&self) -> Self
+    where
+        Self: Clone,
+    {
+        self.clone()
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn contracts() -> Vec<Contract>;
     #[cfg(not(target_arch = "wasm32"))]

@@ -26,7 +26,7 @@ pub use migrate::Migration;
 mod port;
 pub use port::{
     OutboxClaim, OutboxEvent, OutboxPhase, Pass, PortClient, PortSpec, PortWorker, Worker,
-    WorkerSpec, outbox_proof,
+    WorkerSpec, outbox_proof, validate_outcome,
 };
 mod reader;
 mod updates;
@@ -102,7 +102,20 @@ pub trait Store: Resource {
     /// in `--plan` and surfaced in `ONTOLOGY.md`.
     const WORKERS: &'static [WorkerSpec] = &[];
     /// Outbox tables that receive engine-installed `AFTER INSERT` wake triggers.
+    /// Strictly for wake triggers — does NOT authorize cross-workspace inserts.
     const OUTBOXES: &'static [&'static str] = &[];
+    /// Explicit opt-in allowlist of `(table, crossing_table, crossing_col)` triples
+    /// permitted to insert into a remote outbox table after locking a remote parent row.
+    const ACROSS_OUTBOXES: &'static [(&'static str, &'static str, &'static str)] = &[];
+    /// Explicit projection aliases mapping read-model list relation names
+    /// to their canonical SQL base table.
+    const RELATION_SOURCES: &'static [(&'static str, &'static str)] = &[];
+    fn effect_table(relation: &'static str) -> &'static str {
+        Self::RELATION_SOURCES
+            .iter()
+            .find_map(|&(alias, table)| (alias == relation).then_some(table))
+            .unwrap_or(relation)
+    }
     /// Periodic sweep interval in seconds for background workers and store consumers (1..=300).
     const SWEEP_SECS: u16 = 5;
     /// Write fences enforced statically across plans and dynamically in `Grant::write`.
@@ -199,6 +212,19 @@ impl Session {
                 .group_owners
                 .iter()
                 .any(|entry| entry.split_once(':').is_some_and(|(a, _)| a == atom))
+    }
+    fn covers(&self, atom: &str, owner_id: Option<Uuid>) -> bool {
+        if self.whole_atoms.iter().any(|a| a == atom) {
+            return true;
+        }
+        let Some(owner) = owner_id else {
+            return false;
+        };
+        if owner == self.scope.actor && self.own_atoms.iter().any(|a| a == atom) {
+            return true;
+        }
+        let key = format!("{atom}:{owner}");
+        self.group_owners.iter().any(|entry| entry == &key)
     }
     fn permissions<A: serde::de::DeserializeOwned + Ord>(&self) -> Result<Permissions<A>, Error> {
         permissions_from_atoms(&self.whole_atoms, &self.own_atoms, &self.group_owners)
@@ -539,7 +565,8 @@ async fn decide<M: Store + crate::delta::Replicated>(
         .find(|c| c.action == command.name())
         .ok_or("No write plan")?;
     holds::names(&tx, target, request.0, contract).await?;
-    let data = serde_json::to_value(command)?;
+    let stored_cmd = command.redact_for_storage();
+    let data = serde_json::to_value(&stored_cmd)?;
     let raw = serde_json::to_string(&data)?;
     let action_name = command.name();
     let actor = s.scope.actor;
@@ -587,12 +614,16 @@ async fn decide<M: Store + crate::delta::Replicated>(
     let mut admission = Admission {
         contract,
         fences: plan.fences,
+        schema: M::SCHEMA,
+        relation_sources: M::RELATION_SOURCES,
         guards: initial_guards,
         scoped_guards,
+        scoped_sets: Vec::new(),
         across_targets: Vec::new(),
         held_probes: Vec::new(),
         db: &tx,
         scope: &s.scope,
+        session: &s,
     };
     let held = match action.policy.possible(&permissions) {
         true => {

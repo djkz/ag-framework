@@ -69,7 +69,7 @@ fn holds(
         order.into_iter().flatten().for_each(&mut row);
     }
     for step in steps {
-        if step.operation == "update" {
+        if matches!(step.operation, "update" | "delete" | "delete_under") {
             row(step.table);
             held.updates.insert(step.table);
         } else if step.across.is_some() {
@@ -77,7 +77,10 @@ fn holds(
         }
     }
     for step in steps {
-        let writes = matches!(step.operation, "insert" | "update");
+        let writes = matches!(
+            step.operation,
+            "insert" | "update" | "delete" | "delete_under"
+        );
         if writes {
             held.writes.insert(step.table);
         }
@@ -91,10 +94,12 @@ fn holds(
         {
             held.names.insert(format!("a new {}", table(step.table)));
         }
-        // Whoever locks a whole child set and whoever inserts or reparents one take turns.
+        // Whoever locks a whole child set and whoever inserts, reparents, or deletes one take turns.
         if let Some(parents) = sets.get(table(step.table))
             && (step.operation == "lock_under"
                 || step.operation == "insert"
+                || step.operation == "delete"
+                || step.operation == "delete_under"
                 || step.operation == "update" && step.columns.iter().any(|c| parents.contains(c)))
         {
             held.names.insert(format!("a new {}", table(step.table)));
@@ -109,7 +114,7 @@ pub(super) fn plan(contracts: &mut [Contract]) -> Result<(), Error> {
     let written: BTreeSet<_> = contracts
         .iter()
         .flat_map(|c| &c.statements)
-        .filter(|s| matches!(s.operation, "insert" | "update"))
+        .filter(|s| matches!(s.operation, "insert" | "update" | "delete" | "delete_under"))
         .map(|s| s.table)
         .collect();
     let mut absent = absences(contracts.iter().map(|c| &c.statements[..]));
@@ -269,8 +274,10 @@ pub(super) fn check_fences(
                 continue;
             }
             for (write_idx, write_stmt) in contract.statements.iter().enumerate() {
-                if !matches!(write_stmt.operation, "insert" | "update")
-                    || write_stmt.table != fence.writing
+                if !matches!(
+                    write_stmt.operation,
+                    "insert" | "update" | "delete" | "delete_under"
+                ) || write_stmt.table != fence.writing
                 {
                     continue;
                 }

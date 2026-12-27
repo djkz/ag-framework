@@ -102,6 +102,8 @@ pub struct Plan {
     pub(super) fences: &'static [Fence],
     #[serde(skip)]
     schema: &'static [Binding],
+    #[serde(skip)]
+    relation_sources: &'static [(&'static str, &'static str)],
     pub(super) identities: identity::Identities,
     pub(super) triggers: &'static [Trigger],
     views: Vec<String>,
@@ -778,6 +780,7 @@ impl Plan {
             fences: M::FENCES,
             resource: M::NAME,
             schema: M::SCHEMA,
+            relation_sources: M::RELATION_SOURCES,
             triggers: M::TRIGGERS,
             calculations: calculations::<M>()?,
             workspace: M::SECTION,
@@ -883,7 +886,8 @@ impl Plan {
                 }
             }
         }
-        let mut properties = properties::inspect(&tx, &self.contracts).await?;
+        let mut properties =
+            properties::inspect(&tx, &self.contracts, self.relation_sources).await?;
         for trigger in self.triggers {
             trigger.check(&tx).await?;
         }

@@ -215,12 +215,16 @@ impl Guard {
             returning: None,
             owner: None,
             key: "id",
+            key_col: "id",
             output: None,
             locked_parent: authority,
             child_of: None,
             sql,
             bindings: vec!["id"],
             actor: true,
+            owner_scoped: true,
+            scoped_lock_many_reqs: vec![],
+            requires_remote_parent_probe: false,
             input: vec!["id"],
         };
         identities.bind(&mut step)?;
@@ -230,17 +234,18 @@ impl Guard {
 
 /// What a table says about its rows holds for every command that writes one.
 pub(super) fn ways_in(contracts: &[Contract], triggers: &[Trigger]) -> Result<(), Error> {
-    let writes = |c: &'_ Contract| -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
+    let writes = |c: &'_ Contract| -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> {
         let steps = c.statements.iter();
-        let steps = steps.filter(|s| matches!(s.operation, "insert" | "update"));
+        let steps = steps
+            .filter(|s| matches!(s.operation, "insert" | "update" | "delete" | "delete_under"));
         steps
-            .map(|s| (s.operation, s.table, s.columns.clone()))
+            .map(|s| (s.operation, s.table, s.columns.clone(), s.across.is_some()))
             .collect()
     };
     for c in contracts {
-        for (operation, table, columns) in writes(c) {
+        for (operation, table, columns, is_across) in writes(c) {
             let stepped = |o: &Contract| o.stepped && o.relation == table;
-            if c.relation != table && contracts.iter().any(stepped) {
+            if !is_across && c.relation != table && contracts.iter().any(stepped) {
                 return Err(format!(
                     "{} writes {table}, whose rows have a status, on the way to {}. Make the row its result, so that it names a step.",
                     c.action, c.relation
@@ -331,7 +336,8 @@ pub(super) fn stores(
             .into());
         }
     }
-    let writes = |s: &&Compiled| matches!(s.operation, "insert" | "update");
+    let writes =
+        |s: &&Compiled| matches!(s.operation, "insert" | "update" | "delete" | "delete_under");
     let written: Vec<_> = contract.statements.iter().filter(writes).collect();
     let made = |s: &&&Compiled| s.operation == "insert" && s.table == contract.relation;
     let Some(new) = written.iter().find(made) else {
@@ -460,6 +466,58 @@ pub(super) async fn locked(
     Ok(Some(rows))
 }
 
+/// Return the base table referenced by `table.column` via a scoped/shared FK or paired FK.
+fn referenced_relation(
+    schema: &[schema::Binding],
+    table: &str,
+    column: &str,
+) -> Option<&'static str> {
+    let base_name = table.strip_prefix("read_").unwrap_or(table);
+    schema
+        .iter()
+        .find(|t| !t.view && t.name == base_name)
+        .and_then(|t| t.fields.iter().find(|f| f.name == column))
+        .and_then(|f| f.parent.or_else(|| f.via.map(|(tbl, _)| tbl)))
+}
+
+fn resolve_relation<'a>(sources: &[(&'static str, &'static str)], name: &'a str) -> &'a str {
+    match name.strip_prefix("read_") {
+        Some(view_rel) => sources
+            .iter()
+            .find_map(|(rel, base)| (*rel == view_rel).then_some(*base))
+            .unwrap_or(view_rel),
+        None => name,
+    }
+}
+
+/// Does a candidate table/view satisfy the relation expected by `plan.table`'s `param_name`?
+fn param_matches_relation(
+    schema: &[schema::Binding],
+    relation_sources: &[(&'static str, &'static str)],
+    plan: &Compiled,
+    param_name: &str,
+    candidate_table: &str,
+) -> bool {
+    if schema.is_empty() {
+        return true;
+    }
+    let cand_base = resolve_relation(relation_sources, candidate_table);
+    let plan_base = resolve_relation(relation_sources, plan.table);
+    let col_name = if plan.operation == "lock_many" && param_name == "ids" {
+        plan.key_col
+    } else {
+        param_name
+    };
+    let ref_rel = referenced_relation(schema, plan_base, col_name);
+    if col_name == plan.key_col {
+        cand_base == plan_base || ref_rel == Some(cand_base)
+    } else if let Some(rel) = ref_rel {
+        cand_base == rel
+    } else {
+        true
+    }
+}
+
 /// Does this column name a row that belongs to a person?
 fn under_an_owner(schema: &[schema::Binding], table: &str, column: &str) -> bool {
     let base = |name: &str| schema.iter().find(|t| !t.view && t.name == name);
@@ -490,6 +548,11 @@ pub(super) fn compile<M: Store>(
             && !updated.contains(&parent_tbl)
         {
             updated.push(parent_tbl);
+        }
+    }
+    for (rel, base) in M::RELATION_SOURCES {
+        if updated.contains(base) && !updated.contains(rel) {
+            updated.push(rel);
         }
     }
     for guard in (action.guards)() {
@@ -595,23 +658,39 @@ pub(super) fn compile<M: Store>(
                 )
                 .into());
             }
-            if sql.numbered.is_some() || matches!(sql.operation, "insert" | "exists") {
-                return Err(format!(
-                    "{}.{}: .across({crossing_table}.{crossing_col}) supports only lock/lock_many/lock_under/update (target-scoped name holds required for insert/exists/AfterMax)",
-                    action.action, name
-                )
-                .into());
-            }
-            if sql.operation == "update" {
+            if sql.operation == "insert" {
                 let locked_target_row = steps.iter().any(|prior| {
                     prior.across == Some((crossing_table, crossing_col))
                         && matches!(prior.operation, "lock" | "lock_many" | "lock_under")
+                });
+                let allowed_across_outbox =
+                    M::ACROSS_OUTBOXES.contains(&(sql.table, crossing_table, crossing_col));
+                let locked_target_parent = sql.child_of.is_some()
+                    || (locked_target_row && (sql.owner.is_some() || allowed_across_outbox));
+                if !locked_target_parent {
+                    return Err(format!(
+                        "{}.{}: insert().across({crossing_table}.{crossing_col}) on {} requires .child_of(...) or .on(...) (or explicit Store::ACROSS_OUTBOXES) after locking a row with the same .across()",
+                        action.action, name, sql.table
+                    )
+                    .into());
+                }
+                if sql.child_of.is_none() {
+                    sql.requires_remote_parent_probe = true;
+                }
+            }
+            if matches!(sql.operation, "update" | "delete" | "delete_under") {
+                let locked_target_row = steps.iter().any(|prior| {
+                    prior.across == Some((crossing_table, crossing_col))
+                        && matches!(
+                            prior.operation,
+                            "lock" | "lock_many" | "lock_under" | "insert"
+                        )
                         && prior.table == sql.table
                 });
                 if !locked_target_row {
                     return Err(format!(
-                        "{}.{}: update().across({crossing_table}.{crossing_col}) on {} requires locking {} with the same .across() first",
-                        action.action, name, sql.table, sql.table
+                        "{}.{}: {}.across({crossing_table}.{crossing_col}) on {} requires locking {} with the same .across() first",
+                        action.action, name, sql.operation, sql.table, sql.table
                     )
                     .into());
                 }
@@ -625,9 +704,10 @@ pub(super) fn compile<M: Store>(
         }
         steps.push(sql);
     }
-    // The row an action changes is one it stands on. That row is then locked,
+    // The row an action changes or deletes is one it stands on. That row is then locked,
     // scoped, asked about its status, and tells two edits on one page apart.
-    let changes = |s: &Compiled| s.operation == "update" && s.table == action.relation;
+    let changes =
+        |s: &Compiled| matches!(s.operation, "update" | "delete") && s.table == action.relation;
     let stands =
         |s: &Compiled| s.scope == "guard" && s.table.strip_prefix("read_") == Some(action.relation);
     let new = !steps.iter().any(|s| s.scope == "guard");
@@ -641,25 +721,66 @@ pub(super) fn compile<M: Store>(
     // A write under a parent stands on that parent, or created it just before.
     // Only a row an action stands on is asked whose it is. Another row that shares
     // its key, such as the account's selling terms, says nothing about that.
-    for s in steps
-        .iter()
-        .filter(|s| !M::SCHEMA.is_empty() && !s.probe() && s.across.is_none())
-    {
-        for p in &s.parameters {
-            let key = p.name;
-            if s.owner != Some(key) && !under_an_owner(M::SCHEMA, s.table, key) {
+    if !M::SCHEMA.is_empty() {
+        type ScopedLockManyReq = (&'static str, &'static str, Vec<usize>);
+        let mut reqs_by_step: Vec<(usize, Vec<ScopedLockManyReq>)> = Vec::new();
+        for (s_idx, s) in steps.iter().enumerate() {
+            if s.probe() || s.across.is_some() {
                 continue;
             }
-            let held =
-                |g: &Compiled| g.scope == "guard" && g.output.is_some_and(|b| b.accepts(p.type_id));
-            let fresh = s.child_of.is_some_and(|(_, field)| field == key);
-            if !fresh && !steps.iter().any(held) {
-                return Err(format!(
-                    "{}.{} writes under {key}, but the action does not stand on that row. Name it in its Action and in @guards.",
-                    action.action, s.step
-                )
-                .into());
+            let mut step_reqs = Vec::new();
+            for p in &s.parameters {
+                let key = p.name;
+                if s.owner != Some(key) && !under_an_owner(M::SCHEMA, s.table, key) {
+                    continue;
+                }
+                let fresh = s.child_of.is_some_and(|(_, field)| field == key);
+                if fresh {
+                    continue;
+                }
+                let parent_rel = referenced_relation(M::SCHEMA, s.table, key);
+                let has_guard = steps.iter().any(|g| {
+                    g.scope == "guard"
+                        && g.output.is_some_and(|b| b.accepts(p.type_id))
+                        && parent_rel.is_none_or(|rel| g.table.strip_prefix("read_") == Some(rel))
+                });
+                if has_guard {
+                    continue;
+                }
+                let scoped_steps: Vec<(usize, &'static str)> = steps[..s_idx]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(g_idx, g)| {
+                        let base = g.table.strip_prefix("read_")?;
+                        if g.operation == "lock_many"
+                            && g.owner_scoped
+                            && g.across.is_none()
+                            && g.output.is_some_and(|b| b.accepts(p.type_id))
+                            && parent_rel.is_none_or(|rel| base == rel)
+                        {
+                            Some((g_idx, base))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if scoped_steps.is_empty() {
+                    return Err(format!(
+                        "{}.{} writes under {key}, but the action does not stand on that row. Name it in its Action and in @guards.",
+                        action.action, s.step
+                    )
+                    .into());
+                }
+                let req_rel = parent_rel.unwrap_or(scoped_steps[0].1);
+                let indices: Vec<usize> = scoped_steps.into_iter().map(|(i, _)| i).collect();
+                step_reqs.push((key, req_rel, indices));
             }
+            if !step_reqs.is_empty() {
+                reqs_by_step.push((s_idx, step_reqs));
+            }
+        }
+        for (s_idx, reqs) in reqs_by_step {
+            steps[s_idx].scoped_lock_many_reqs = reqs;
         }
     }
     if steps.is_empty() {
@@ -669,7 +790,7 @@ pub(super) fn compile<M: Store>(
         if let Some((table, _)) = s.child_of
             && !steps
                 .iter()
-                .any(|p| p.table == table && p.operation == "insert" && p.key == "id")
+                .any(|p| p.table == table && p.operation == "insert" && p.key == p.key_col)
         {
             return Err(format!("Missing parent insert for {}.{}", action.action, s.step).into());
         }
@@ -678,15 +799,38 @@ pub(super) fn compile<M: Store>(
     Ok(steps)
 }
 
+/// Authorized row membership recorded by one completed actor-scoped `read_*::lock_many`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ScopedSet {
+    pub step_idx: usize,
+    pub target: Uuid,
+    pub base_relation: &'static str,
+    pub brand_id: std::any::TypeId,
+    pub ids: std::collections::BTreeSet<Uuid>,
+}
+
+/// Primary key written or issued during a `Grant` execution.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WrittenKey {
+    pub target: Uuid,
+    pub table: &'static str,
+    pub brand: Brand,
+    pub id: Uuid,
+}
+
 // Issued once by the controller, after authorization, on the rows it holds.
 pub struct Admission<'a, 'db> {
     pub(super) db: &'a Db<'db>,
     pub(super) fences: &'static [Fence],
+    pub(super) schema: &'static [schema::Binding],
+    pub(super) relation_sources: &'static [(&'static str, &'static str)],
     pub(super) guards: Vec<crate::policy::RowKey>,
     pub(super) scoped_guards: Vec<(Uuid, crate::policy::RowKey)>,
+    pub(super) scoped_sets: Vec<ScopedSet>,
     pub(super) across_targets: Vec<(&'static str, &'static str, Uuid)>,
     pub(super) held_probes: Vec<HeldProbe>,
     pub(super) scope: &'a Scope,
+    pub(super) session: &'a Session,
     pub(super) contract: &'a Contract,
 }
 /// Persistence can only write the checked result. It cannot move a lookup
@@ -700,8 +844,8 @@ pub struct Admission<'a, 'db> {
 /// ```
 pub struct Grant<'a, 'db, M, C> {
     admission: Admission<'a, 'db>,
-    issued: Vec<(&'static str, Uuid)>,
-    written: Vec<(&'static str, Uuid)>,
+    issued: Vec<WrittenKey>,
+    written: Vec<WrittenKey>,
     marker: std::marker::PhantomData<(M, C)>,
 }
 impl Admission<'_, '_> {
@@ -724,12 +868,16 @@ impl Admission<'_, '_> {
             .receipt())
     }
 }
-/// A key of a type the action holds in `target` must be one of the rows it holds in `target`.
+/// A key of a type the action holds in `target` must be one of the rows it holds in `target`,
+/// matching the exact referenced relation and key brand.
 fn same_rows(
     plan: &Compiled,
     values: &Value,
     target: Uuid,
     guards: &[(Uuid, crate::policy::RowKey)],
+    issued: &[WrittenKey],
+    schema: &[schema::Binding],
+    relation_sources: &[(&'static str, &'static str)],
 ) -> Result<(), Error> {
     for param in &plan.parameters {
         if plan.child_of.is_some_and(|(_, field)| field == param.name) {
@@ -739,21 +887,64 @@ fn same_rows(
         if plan.across.is_some() && param.name == "across_target" {
             continue;
         }
+        if matches!(plan.operation, "update" | "delete")
+            && param.name == plan.key_col
+            && serde_json::from_value::<Uuid>(values[plan.key_col].clone())
+                .ok()
+                .is_some_and(|id| {
+                    issued.iter().any(|w| {
+                        w.target == target
+                            && w.table == plan.table
+                            && w.brand.accepts(param.type_id)
+                            && w.id == id
+                    })
+                })
+        {
+            continue;
+        }
         let keys: Vec<_> = guards
             .iter()
-            .filter(|(t, key)| *t == target && key.brand.accepts(param.type_id))
+            .filter(|(t, key)| {
+                *t == target
+                    && key.brand.accepts(param.type_id)
+                    && param_matches_relation(
+                        schema,
+                        relation_sources,
+                        plan,
+                        param.name,
+                        key.relation,
+                    )
+            })
             .collect();
         if keys.is_empty() {
-            if plan.across.is_some() && plan.operation == "update" && param.name == "id" {
+            if param.name == plan.key_col
+                && (plan.operation == "delete"
+                    || (plan.across.is_some() && plan.operation == "update"))
+            {
                 return Err(format!(
-                    "{}.{} requires a locked row in target workspace before .across() update",
-                    plan.table, param.name
+                    "{}.{} requires a locked row in target workspace before {}",
+                    plan.table, param.name, plan.operation
                 )
                 .into());
             }
             continue;
         }
-        let allowed = |v: &Value| keys.iter().any(|(_, key)| *v == serde_json::json!(key.id));
+        let allowed = |v: &Value| {
+            keys.iter().any(|(_, key)| *v == serde_json::json!(key.id))
+                || (plan.operation == "insert"
+                    && issued.iter().any(|w| {
+                        w.target == target
+                            && w.brand.accepts(param.type_id)
+                            && param_matches_relation(
+                                schema,
+                                relation_sources,
+                                plan,
+                                param.name,
+                                w.table,
+                            )
+                            && *v == serde_json::json!(w.id)
+                    }))
+        };
         let ok = if param.many {
             values[param.name]
                 .as_array()
@@ -765,6 +956,56 @@ fn same_rows(
             return Err(
                 format!("{}.{} differs from the guarded row", plan.table, param.name).into(),
             );
+        }
+    }
+    Ok(())
+}
+
+/// Shared runtime enforcement for writes authorized by an actor-scoped `read_*::lock_many`.
+/// Verifies every scalar or vector element against the completed probe's authorized ID set.
+fn verify_scoped_lock_many(
+    plan: &Compiled,
+    values: &Value,
+    target_uuid: Uuid,
+    scoped_sets: &[ScopedSet],
+) -> Result<(), Error> {
+    if plan.probe() || plan.across.is_some() {
+        return Ok(());
+    }
+    for (param_name, req_relation, allowed_steps) in &plan.scoped_lock_many_reqs {
+        let Some(param) = plan.parameters.iter().find(|p| p.name == *param_name) else {
+            return Err(format!(
+                "{}.{} missing parameter metadata for scoped lock_many",
+                plan.table, param_name
+            )
+            .into());
+        };
+        let matching_sets: Vec<&ScopedSet> = scoped_sets
+            .iter()
+            .filter(|s| {
+                allowed_steps.contains(&s.step_idx)
+                    && s.target == target_uuid
+                    && s.base_relation == *req_relation
+            })
+            .collect();
+        let in_set = |v: &Value| {
+            serde_json::from_value::<Uuid>(v.clone())
+                .ok()
+                .is_some_and(|id| matching_sets.iter().any(|s| s.ids.contains(&id)))
+        };
+        let ok = if param.many {
+            values[*param_name]
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(in_set))
+        } else {
+            in_set(&values[*param_name])
+        };
+        if !ok {
+            return Err(format!(
+                "{}.{} requires a locked row from read_{req_relation}::lock_many",
+                plan.table, param_name
+            )
+            .into());
         }
     }
     Ok(())
@@ -781,6 +1022,7 @@ fn same_rows(
 pub struct Probe<'a, 'db, M, C> {
     admission: &'a Admission<'a, 'db>,
     keys: Vec<(Uuid, crate::policy::RowKey)>,
+    scoped_sets: Vec<ScopedSet>,
     across_targets: Vec<(&'static str, &'static str, Uuid)>,
     held_probes: Vec<HeldProbe>,
     last_step: Option<usize>,
@@ -812,6 +1054,7 @@ impl Admission<'_, '_> {
             last_step: None,
             admission: self,
             keys: Default::default(),
+            scoped_sets: Default::default(),
             across_targets: Default::default(),
             held_probes: Default::default(),
             marker: std::marker::PhantomData,
@@ -819,6 +1062,7 @@ impl Admission<'_, '_> {
         let facts = input.load(&mut probe).await?;
         let Probe {
             keys,
+            scoped_sets,
             across_targets,
             held_probes,
             probed,
@@ -827,6 +1071,7 @@ impl Admission<'_, '_> {
         } = probe;
         self.guards.extend(keys.iter().map(|(_, k)| *k));
         self.scoped_guards.extend(keys);
+        self.scoped_sets.extend(scoped_sets);
         self.across_targets.extend(across_targets);
         self.held_probes.extend(held_probes);
         Ok((facts, missed || !probed))
@@ -887,13 +1132,27 @@ impl Admission<'_, '_> {
         values: Value,
         params: &std::collections::BTreeMap<&'static str, PgValue>,
         plan: &Compiled,
-        issued: &[(&'static str, Uuid)],
+        issued: &[WrittenKey],
         extra_across: &[(&'static str, &'static str, Uuid)],
     ) -> Result<Option<tokio_postgres::Row>, Error> {
         let auth = self;
-        plan.check(&values, issued)?;
         let (target_uuid, target_arg) = auth.resolve_target(plan, &values, params, extra_across)?;
-        same_rows(plan, &values, target_uuid, &auth.scoped_guards)?;
+        let target_issued: Vec<(&'static str, Uuid)> = issued
+            .iter()
+            .filter(|w| w.target == target_uuid)
+            .map(|w| (w.table, w.id))
+            .collect();
+        plan.check(&values, &target_issued)?;
+        same_rows(
+            plan,
+            &values,
+            target_uuid,
+            &auth.scoped_guards,
+            issued,
+            auth.schema,
+            auth.relation_sources,
+        )?;
+        verify_scoped_lock_many(plan, &values, target_uuid, &auth.scoped_sets)?;
         for (hold, names) in &plan.hold {
             let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
             for name in names {
@@ -932,13 +1191,27 @@ impl Admission<'_, '_> {
         values: Value,
         params: &std::collections::BTreeMap<&'static str, PgValue>,
         plan: &Compiled,
-        issued: &[(&'static str, Uuid)],
+        issued: &[WrittenKey],
         extra_across: &[(&'static str, &'static str, Uuid)],
     ) -> Result<Vec<tokio_postgres::Row>, Error> {
         let auth = self;
-        plan.check(&values, issued)?;
         let (target_uuid, target_arg) = auth.resolve_target(plan, &values, params, extra_across)?;
-        same_rows(plan, &values, target_uuid, &auth.scoped_guards)?;
+        let target_issued: Vec<(&'static str, Uuid)> = issued
+            .iter()
+            .filter(|w| w.target == target_uuid)
+            .map(|w| (w.table, w.id))
+            .collect();
+        plan.check(&values, &target_issued)?;
+        same_rows(
+            plan,
+            &values,
+            target_uuid,
+            &auth.scoped_guards,
+            issued,
+            auth.schema,
+            auth.relation_sources,
+        )?;
+        verify_scoped_lock_many(plan, &values, target_uuid, &auth.scoped_sets)?;
         for (hold, names) in &plan.hold {
             let mut args: Vec<&(dyn ToSql + Sync)> = vec![target_arg];
             for name in names {
@@ -989,6 +1262,11 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
     pub fn actor(&self) -> Uuid {
         self.admission.scope.actor
     }
+    /// True if the authenticated actor holds `atom` with reach covering `owner_id`
+    /// (`Whole`, `Own` when `owner_id == actor`, or a group grant covering `owner_id`).
+    pub fn covers(&self, atom: &str, owner_id: Option<Uuid>) -> bool {
+        self.admission.session.covers(atom, owner_id)
+    }
     fn record_step(&mut self, idx: usize) -> Result<(), Error> {
         check_monotonic_probe_step(
             self.admission.contract.action,
@@ -1034,7 +1312,7 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
-        let id = serde_json::from_value::<Uuid>(values["id"].clone())?;
+        let id = serde_json::from_value::<Uuid>(values[plan.key_col].clone())?;
         let target_uuid = if plan.across.is_some() {
             serde_json::from_value::<Uuid>(values["across_target"].clone())?
         } else {
@@ -1139,6 +1417,18 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
             ));
         }
         self.probed = true;
+        if plan.owner_scoped
+            && plan.across.is_none()
+            && let Some(base_relation) = plan.table.strip_prefix("read_")
+        {
+            self.scoped_sets.push(ScopedSet {
+                step_idx: idx,
+                target: target_uuid,
+                base_relation,
+                brand_id: std::any::TypeId::of::<T::Key>(),
+                ids: seen.clone(),
+            });
+        }
         if seen.len() != requested.len() {
             self.missed = true;
         } else if !rows.is_empty()
@@ -1259,6 +1549,38 @@ impl<M: Store, C: Persist<M>> Grant<'_, '_, M, C> {
         let day: crate::CivilDay = row.try_get(1)?;
         Ok((instant, day))
     }
+    /// Consume the grant after saving child rows under an already-written parent row.
+    /// The returned key must have been written to the effect row's canonical table
+    /// (including explicit `Store::RELATION_SOURCES` aliases) in the expected target
+    /// with the exact key brand.
+    pub fn finish_saved(
+        self,
+        key: <C::Row as Keyed>::Key,
+    ) -> Result<Write<M::Refusal, <C::Row as Keyed>::Key>, Error>
+    where
+        <C::Row as Keyed>::Key: Into<Uuid> + Copy,
+        M: HasRows<C::Row>,
+    {
+        const {
+            assert!(
+                C::RECEIPT_CHECK.is_none(),
+                "Generated changes require a single final write via Grant::finish"
+            );
+        }
+        let id: Uuid = key.into();
+        let expected_table = M::effect_table(M::RELATION);
+        let expected_type = std::any::TypeId::of::<<C::Row as Keyed>::Key>();
+        verify_finish_saved(
+            expected_table,
+            expected_type,
+            id,
+            self.admission.scope.target,
+            &self.admission.across_targets,
+            self.admission.contract,
+            &self.written,
+        )?;
+        Ok(Write::Applied(key))
+    }
 }
 impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
     /// Atomically claim a staged blob owned by the authenticated actor in this workspace.
@@ -1288,50 +1610,18 @@ impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
             .await?
             .ok_or_else(|| "Required write did not return a key".into())
     }
-    /// Consume the grant at the final write. Its key is the effect row's key.
-    pub async fn finish(
-        mut self,
+    /// Execute a guarded single-row `delete()` statement, returning the deleted row's key if present.
+    pub async fn delete<K: From<Uuid> + 'static>(
+        &mut self,
         step: C::Steps,
-    ) -> Result<Write<M::Refusal, <C::Row as Keyed>::Key>, Error> {
-        match self.write(step).await? {
-            Some(key) => Ok(Write::Applied(key)),
-            None => match C::ON_MISS {
-                Some(reason) => Ok(Write::Refused(reason)),
-                None => Err("Required write did not return a key".into()),
-            },
-        }
-    }
-    /// Consume the grant after saving child rows under an already-written parent row.
-    /// The returned key must have been returned by an earlier `save` on the effect row's table.
-    pub fn finish_saved(
-        self,
-        key: <C::Row as Keyed>::Key,
-    ) -> Result<Write<M::Refusal, <C::Row as Keyed>::Key>, Error>
-    where
-        <C::Row as Keyed>::Key: Into<Uuid> + Copy,
-        M: HasRows<C::Row>,
-    {
+    ) -> Result<Option<K>, Error> {
         const {
             assert!(
                 C::RECEIPT_CHECK.is_none(),
                 "Generated changes require a single final write via Grant::finish"
             );
         }
-        let id: Uuid = key.into();
-        if self
-            .written
-            .iter()
-            .any(|&(table, k)| table == M::RELATION && k == id)
-        {
-            Ok(Write::Applied(key))
-        } else {
-            Err("finish_saved key was not written in this grant".into())
-        }
-    }
-    async fn write<K: From<Uuid> + 'static>(&mut self, step: C::Steps) -> Result<Option<K>, Error> {
-        let (write_idx, plan) = self
-            .admission
-            .statement_indexed::<K>(&step, &["insert", "update"])?;
+        let (write_idx, plan) = self.admission.statement_indexed::<K>(&step, &["delete"])?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
         let (target_uuid, _) = self.admission.resolve_target(plan, &values, &params, &[])?;
@@ -1352,14 +1642,239 @@ impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
             return Ok(None);
         };
         let id = row.try_get::<_, Uuid>(0)?;
-        if plan.key == "id" {
-            self.written.push((plan.table, id));
+        Ok(Some(K::from(id)))
+    }
+    /// Execute a guarded `delete_under()` statement, returning every deleted child row's key.
+    pub async fn delete_under<K: From<Uuid> + 'static>(
+        &mut self,
+        step: C::Steps,
+    ) -> Result<Vec<K>, Error> {
+        const {
+            assert!(
+                C::RECEIPT_CHECK.is_none(),
+                "Generated changes require a single final write via Grant::finish"
+            );
+        }
+        let (write_idx, plan) = self
+            .admission
+            .statement_indexed::<K>(&step, &["delete_under"])?;
+        let params = step.pg_params()?;
+        let values = serde_json::to_value(step)?;
+        let (target_uuid, _) = self.admission.resolve_target(plan, &values, &params, &[])?;
+        verify_fence_evidence(
+            self.admission.contract.action,
+            write_idx,
+            plan,
+            &values,
+            target_uuid,
+            self.admission.fences,
+            &self.admission.held_probes,
+        )?;
+        verify_delete_under_evidence(
+            self.admission.contract.action,
+            write_idx,
+            plan,
+            &values,
+            target_uuid,
+            &self.admission.held_probes,
+            &self.admission.scoped_guards,
+            self.admission.schema,
+        )?;
+        let rows = self
+            .admission
+            .execute_many(values, &params, plan, &self.issued, &[])
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(K::from(row.try_get::<_, Uuid>(0)?));
+        }
+        Ok(out)
+    }
+    /// Consume the grant at the final write. Its key is the effect row's key.
+    pub async fn finish(
+        mut self,
+        step: C::Steps,
+    ) -> Result<Write<M::Refusal, <C::Row as Keyed>::Key>, Error> {
+        match self.write(step).await? {
+            Some(key) => Ok(Write::Applied(key)),
+            None => match C::ON_MISS {
+                Some(reason) => Ok(Write::Refused(reason)),
+                None => Err("Required write did not return a key".into()),
+            },
+        }
+    }
+    async fn write<K: From<Uuid> + 'static>(&mut self, step: C::Steps) -> Result<Option<K>, Error> {
+        let (write_idx, plan) = self
+            .admission
+            .statement_indexed::<K>(&step, &["insert", "update"])?;
+        let params = step.pg_params()?;
+        let values = serde_json::to_value(step)?;
+        let (target_uuid, _) = self.admission.resolve_target(plan, &values, &params, &[])?;
+        verify_fence_evidence(
+            self.admission.contract.action,
+            write_idx,
+            plan,
+            &values,
+            target_uuid,
+            self.admission.fences,
+            &self.admission.held_probes,
+        )?;
+        verify_across_insert_evidence(
+            self.admission.contract.action,
+            write_idx,
+            plan,
+            target_uuid,
+            &self.admission.held_probes,
+        )?;
+        let Some(row) = self
+            .admission
+            .execute(values, &params, plan, &self.issued, &[])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let id = row.try_get::<_, Uuid>(0)?;
+        if plan.key == plan.key_col {
+            let key = WrittenKey {
+                target: target_uuid,
+                table: plan.table,
+                brand: Brand::of::<K>(),
+                id,
+            };
+            self.written.push(key);
             if plan.operation == "insert" {
-                self.issued.push((plan.table, id));
+                self.issued.push(key);
             }
         }
         Ok(Some(K::from(id)))
     }
+}
+
+fn verify_finish_saved(
+    expected_table: &'static str,
+    expected_type: std::any::TypeId,
+    expected_id: Uuid,
+    local_target: Uuid,
+    across_targets: &[(&'static str, &'static str, Uuid)],
+    contract: &Contract,
+    written: &[WrittenKey],
+) -> Result<(), Error> {
+    let local_writes_effect = contract.statements.iter().any(|s| {
+        matches!(s.operation, "insert" | "update")
+            && s.table == expected_table
+            && s.across.is_none()
+    });
+    let across_crossings: Vec<(&'static str, &'static str)> = contract
+        .statements
+        .iter()
+        .filter(|s| matches!(s.operation, "insert" | "update") && s.table == expected_table)
+        .filter_map(|s| s.across)
+        .collect();
+    let target_ok = |t: Uuid| {
+        (local_writes_effect && t == local_target)
+            || across_crossings
+                .iter()
+                .any(|&(ct, cc)| across_targets.contains(&(ct, cc, t)))
+    };
+    if written.iter().any(|w| {
+        w.table == expected_table
+            && w.brand.id == expected_type
+            && w.id == expected_id
+            && target_ok(w.target)
+    }) {
+        Ok(())
+    } else {
+        Err(format!(
+            "finish_saved key was not written to `{expected_table}` in this grant's authorized target"
+        )
+        .into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_delete_under_evidence(
+    action: &str,
+    write_idx: usize,
+    plan: &Compiled,
+    values: &Value,
+    target_uuid: Uuid,
+    held: &[HeldProbe],
+    scoped_guards: &[(Uuid, crate::policy::RowKey)],
+    schema: &[schema::Binding],
+) -> Result<(), Error> {
+    let parent_col = plan.owner.ok_or_else(|| {
+        format!(
+            "{action}.{} delete_under on {} missing parent column",
+            plan.step, plan.table
+        )
+    })?;
+    let parent_id = serde_json::from_value::<Uuid>(values[parent_col].clone()).map_err(|_| {
+        format!(
+            "{action}.{} delete_under on {} missing parent UUID `{parent_col}`",
+            plan.step, plan.table
+        )
+    })?;
+    let has_range_lock = held.iter().any(|p| {
+        p.step_idx < write_idx
+            && p.target == target_uuid
+            && p.table == plan.table
+            && p.operation == "lock_under"
+            && p.parent_col == Some(parent_col)
+            && p.parent_id == Some(parent_id)
+    });
+    if !has_range_lock {
+        return Err(format!(
+            "{action}.{} delete_under on {} requires prior executed lock_under({parent_col}={parent_id}) in target workspace",
+            plan.step, plan.table
+        )
+        .into());
+    }
+    let parent_rel = referenced_relation(schema, plan.table, parent_col);
+    let has_parent = held.iter().any(|p| {
+        p.step_idx < write_idx
+            && p.target == target_uuid
+            && p.operation == "lock"
+            && p.parent_id == Some(parent_id)
+            && parent_rel.is_none_or(|rel| p.table == rel)
+    }) || scoped_guards.iter().any(|(t, rk)| {
+        *t == target_uuid
+            && rk.id == parent_id
+            && parent_rel
+                .is_none_or(|rel| rk.relation.strip_prefix("read_").unwrap_or(rk.relation) == rel)
+    });
+    if !has_parent {
+        return Err(format!(
+            "{action}.{} delete_under on {} requires locked parent `{parent_col}`={parent_id} in target workspace",
+            plan.step, plan.table
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_across_insert_evidence(
+    action: &str,
+    write_idx: usize,
+    plan: &Compiled,
+    target_uuid: Uuid,
+    held: &[HeldProbe],
+) -> Result<(), Error> {
+    if !plan.requires_remote_parent_probe {
+        return Ok(());
+    }
+    let has_remote_parent = held.iter().any(|p| {
+        p.step_idx < write_idx
+            && p.target == target_uuid
+            && matches!(p.operation, "lock" | "lock_many")
+    });
+    if !has_remote_parent {
+        return Err(format!(
+            "{action}.{} insert().across() on {} requires an executed remote parent lock in target {target_uuid}",
+            plan.step, plan.table
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn verify_fence_evidence(
@@ -1461,11 +1976,395 @@ mod tests {
         let ws_a = Uuid::from_u128(100);
         let ws_b = Uuid::from_u128(200);
         let args = json!({"item_id":Uuid::from_u128(1),"body":"Hello"});
-        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(1))]).is_ok());
-        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2))]).is_err());
-        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_a, held(1))]).is_ok());
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(1))], &[], &[], &[]).is_ok());
+        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2))], &[], &[], &[]).is_err());
+        assert!(
+            same_rows(
+                &note,
+                &args,
+                ws_a,
+                &[(ws_a, held(2)), (ws_a, held(1))],
+                &[],
+                &[],
+                &[]
+            )
+            .is_ok()
+        );
         // Cross-target isolation: holding item 1 in ws_b + item 2 in ws_a MUST NOT allow item 1 in ws_a!
-        assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_b, held(1))]).is_err());
+        assert!(
+            same_rows(
+                &note,
+                &args,
+                ws_a,
+                &[(ws_a, held(2)), (ws_b, held(1))],
+                &[],
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn negative_security_checks_for_issued_rows_finish_saved_scoped_lock_many_delete_under_and_across()
+     {
+        crate::pg_table!(table items {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+        });
+        crate::pg_table!(table decoys {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+        });
+        crate::pg_table!(table notes {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            item_id: ("uuid", true, Some("items")),
+            body: ("text", true, None),
+        });
+        let schema = [items::BINDING, decoys::BINDING, notes::BINDING];
+        let ws_a = Uuid::from_u128(10);
+        let ws_b = Uuid::from_u128(20);
+        let id1 = Uuid::from_u128(1);
+        let id2 = Uuid::from_u128(2);
+
+        // 1. Unrelated same-brand issued row MUST be rejected in same_rows().
+        let mut ins_note = Statement::insert("notes")
+            .on("item_id")
+            .compile(&["item_id", "body"], None, None)
+            .unwrap();
+        ins_note.parameters = vec![Parameter::of::<ItemId>("item_id")];
+        let guard_id2 = crate::policy::RowKey {
+            relation: "items",
+            id: id2,
+            brand: Brand::of::<ItemId>(),
+        };
+        let issued_decoy = WrittenKey {
+            target: ws_a,
+            table: "decoys",
+            brand: Brand::of::<ItemId>(),
+            id: id1,
+        };
+        let issued_wrong_target = WrittenKey {
+            target: ws_b,
+            table: "items",
+            brand: Brand::of::<ItemId>(),
+            id: id1,
+        };
+        let issued_real = WrittenKey {
+            target: ws_a,
+            table: "items",
+            brand: Brand::of::<ItemId>(),
+            id: id1,
+        };
+        let args = json!({"item_id": id1, "body": "ok"});
+        assert!(
+            same_rows(
+                &ins_note,
+                &args,
+                ws_a,
+                &[(ws_a, guard_id2)],
+                &[issued_decoy],
+                &schema,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            same_rows(
+                &ins_note,
+                &args,
+                ws_a,
+                &[(ws_a, guard_id2)],
+                &[issued_wrong_target],
+                &schema,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            same_rows(
+                &ins_note,
+                &args,
+                ws_a,
+                &[(ws_a, guard_id2)],
+                &[issued_real],
+                &schema,
+                &[]
+            )
+            .is_ok()
+        );
+
+        // 2. Local delete() without a locked row MUST fail.
+        let mut del_item = Statement::delete("items")
+            .compile(&["id"], None, None)
+            .unwrap();
+        del_item.parameters = vec![Parameter::of::<ItemId>("id")];
+        assert!(same_rows(&del_item, &json!({"id": id1}), ws_a, &[], &[], &schema, &[]).is_err());
+        assert!(
+            same_rows(
+                &del_item,
+                &json!({"id": id1}),
+                ws_a,
+                &[(ws_b, guard_id2)],
+                &[],
+                &schema,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            same_rows(
+                &del_item,
+                &json!({"id": id2}),
+                ws_a,
+                &[(ws_a, guard_id2)],
+                &[],
+                &schema,
+                &[]
+            )
+            .is_ok()
+        );
+
+        // 3. Unverified delete_under (missing lock_under, wrong parent, wrong target) MUST fail.
+        let mut del_under = Statement::delete_under("notes", "item_id")
+            .compile(&["item_id"], None, None)
+            .unwrap();
+        del_under.step = "ClearNotes";
+        let probes_valid = vec![
+            HeldProbe {
+                step_idx: 0,
+                target: ws_a,
+                table: "items",
+                operation: "lock",
+                parent_col: None,
+                parent_id: Some(id1),
+            },
+            HeldProbe {
+                step_idx: 1,
+                target: ws_a,
+                table: "notes",
+                operation: "lock_under",
+                parent_col: Some("item_id"),
+                parent_id: Some(id1),
+            },
+        ];
+        // Missing range lock fails.
+        assert!(
+            verify_delete_under_evidence(
+                "Test",
+                2,
+                &del_under,
+                &json!({"item_id": id1}),
+                ws_a,
+                &probes_valid[..1],
+                &[],
+                &schema
+            )
+            .is_err()
+        );
+        // Wrong parent fails.
+        assert!(
+            verify_delete_under_evidence(
+                "Test",
+                2,
+                &del_under,
+                &json!({"item_id": id2}),
+                ws_a,
+                &probes_valid,
+                &[],
+                &schema
+            )
+            .is_err()
+        );
+        // Wrong target fails.
+        assert!(
+            verify_delete_under_evidence(
+                "Test",
+                2,
+                &del_under,
+                &json!({"item_id": id1}),
+                ws_b,
+                &probes_valid,
+                &[],
+                &schema
+            )
+            .is_err()
+        );
+        // Exact parent + range lock in same target passes.
+        assert!(
+            verify_delete_under_evidence(
+                "Test",
+                2,
+                &del_under,
+                &json!({"item_id": id1}),
+                ws_a,
+                &probes_valid,
+                &[],
+                &schema
+            )
+            .is_ok()
+        );
+
+        // 4. Scoped lock_many: skipped/empty probe, wrong relation, wrong target, and partial vector MUST fail.
+        let mut batch_write = Statement::insert("notes")
+            .on("item_id")
+            .compile(&["item_id", "body"], None, None)
+            .unwrap();
+        batch_write.parameters = vec![Parameter::of::<Vec<ItemId>>("item_id")];
+        batch_write.scoped_lock_many_reqs = vec![("item_id", "items", vec![0])];
+        let mut allowed_ids = std::collections::BTreeSet::new();
+        allowed_ids.insert(id1);
+        let good_set = ScopedSet {
+            step_idx: 0,
+            target: ws_a,
+            base_relation: "items",
+            brand_id: std::any::TypeId::of::<ItemId>(),
+            ids: allowed_ids.clone(),
+        };
+        let wrong_rel_set = ScopedSet {
+            step_idx: 0,
+            target: ws_a,
+            base_relation: "decoys",
+            brand_id: std::any::TypeId::of::<ItemId>(),
+            ids: allowed_ids.clone(),
+        };
+        // Skipped/empty probe rejected.
+        assert!(
+            verify_scoped_lock_many(&batch_write, &json!({"item_id": [id1]}), ws_a, &[]).is_err()
+        );
+        // Wrong base_relation rejected.
+        assert!(
+            verify_scoped_lock_many(
+                &batch_write,
+                &json!({"item_id": [id1]}),
+                ws_a,
+                &[wrong_rel_set]
+            )
+            .is_err()
+        );
+        // Wrong target rejected.
+        assert!(
+            verify_scoped_lock_many(
+                &batch_write,
+                &json!({"item_id": [id1]}),
+                ws_b,
+                std::slice::from_ref(&good_set)
+            )
+            .is_err()
+        );
+        // Vector containing one authorized + one unauthorized element rejected.
+        assert!(
+            verify_scoped_lock_many(
+                &batch_write,
+                &json!({"item_id": [id1, id2]}),
+                ws_a,
+                std::slice::from_ref(&good_set)
+            )
+            .is_err()
+        );
+        // All elements authorized in exact target + relation passes.
+        assert!(
+            verify_scoped_lock_many(&batch_write, &json!({"item_id": [id1]}), ws_a, &[good_set])
+                .is_ok()
+        );
+
+        // 5. Across insert without executed remote parent probe MUST fail.
+        let mut across_outbox = Statement::insert("finance_jobs")
+            .across("grower_links", "seller")
+            .compile(&["across_target", "kind"], None, None)
+            .unwrap();
+        across_outbox.requires_remote_parent_probe = true;
+        // Skipped probe rejected.
+        assert!(verify_across_insert_evidence("Test", 2, &across_outbox, ws_b, &[]).is_err());
+        // Probe on wrong target (ws_a instead of ws_b) rejected.
+        assert!(
+            verify_across_insert_evidence("Test", 2, &across_outbox, ws_b, &probes_valid).is_err()
+        );
+        // Executed lock_under alone (could be empty!) rejected.
+        let only_under = vec![HeldProbe {
+            step_idx: 1,
+            target: ws_b,
+            table: "notes",
+            operation: "lock_under",
+            parent_col: Some("item_id"),
+            parent_id: Some(id1),
+        }];
+        assert!(
+            verify_across_insert_evidence("Test", 2, &across_outbox, ws_b, &only_under).is_err()
+        );
+        // Executed remote parent lock on ws_b passes.
+        let remote_lock = vec![HeldProbe {
+            step_idx: 1,
+            target: ws_b,
+            table: "items",
+            operation: "lock",
+            parent_col: None,
+            parent_id: Some(id1),
+        }];
+        assert!(
+            verify_across_insert_evidence("Test", 2, &across_outbox, ws_b, &remote_lock).is_ok()
+        );
+
+        // 6. finish_saved rejects unrelated same-brand table AND wrong target!
+        let plan = across_tests::valid_across::Book::contracts_for_test();
+        let deal_id = Uuid::from_u128(42);
+        let deal_ty = std::any::TypeId::of::<across_tests::DealId>();
+        let wrong_table = WrittenKey {
+            target: ws_b,
+            table: "decoys",
+            brand: Brand::of::<across_tests::DealId>(),
+            id: deal_id,
+        };
+        let wrong_target = WrittenKey {
+            target: ws_a,
+            table: "deals",
+            brand: Brand::of::<across_tests::DealId>(),
+            id: deal_id,
+        };
+        let good_write = WrittenKey {
+            target: ws_b,
+            table: "deals",
+            brand: Brand::of::<across_tests::DealId>(),
+            id: deal_id,
+        };
+        let crossings = vec![("grower_links", "seller", ws_b)];
+        assert!(
+            verify_finish_saved(
+                "deals",
+                deal_ty,
+                deal_id,
+                ws_a,
+                &crossings,
+                &plan,
+                &[wrong_table]
+            )
+            .is_err()
+        );
+        assert!(
+            verify_finish_saved(
+                "deals",
+                deal_ty,
+                deal_id,
+                ws_a,
+                &crossings,
+                &plan,
+                &[wrong_target]
+            )
+            .is_err()
+        );
+        assert!(
+            verify_finish_saved(
+                "deals",
+                deal_ty,
+                deal_id,
+                ws_a,
+                &crossings,
+                &plan,
+                &[good_write]
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1588,7 +2487,7 @@ mod tests {
 
         macro_rules! across_harness {
             ($mod_name:ident, $steps:item) => {
-                mod $mod_name {
+                pub mod $mod_name {
                     use super::*;
                     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
                     pub struct Cmd {
@@ -1678,6 +2577,7 @@ mod tests {
                     impl Store for Book {
                         const MIGRATIONS: &'static [Migration] = &[];
                         const SCHEMA: &'static [Binding] = SCHEMA;
+                        const OUTBOXES: &'static [&'static str] = &["deals"];
                         const READ: &'static [Relation<Atom>] = Self::READS;
                     }
                 }
@@ -1765,6 +2665,30 @@ mod tests {
             }
         );
 
+        // 7. OUTBOXES alone MUST NOT authorize ownerless insert().across()!
+        across_harness!(
+            outbox_not_across_insert,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id, grower_links::seller]),
+                    Deal { across_target: Uuid, id: DealId } =>
+                        deals::lock(&[deals::id, deals::state]).across(grower_links::seller),
+                    RogueOutboxInsert { across_target: Uuid, state: String } =>
+                        deals::insert().across(grower_links::seller),
+                }
+            }
+        );
+
+        #[test]
+        fn outboxes_alone_never_authorizes_across_insert() {
+            let err = Plan::compile::<outbox_not_across_insert::Book>()
+                .err()
+                .expect("Store::OUTBOXES alone must NOT authorize ownerless insert().across()")
+                .to_string();
+            assert!(err.contains("ACROSS_OUTBOXES"), "{err}");
+        }
+
         #[test]
         fn generated_probes_rejects_probe_in_write_tail() {
             let err = Plan::compile::<probe_in_generated_tail::Book>()
@@ -1825,6 +2749,13 @@ mod tests {
             assert_eq!(accept.scope, "across");
             assert_eq!(accept.across, Some(("grower_links", "seller")));
             assert!(accept.sql.contains("WHERE t.target_id=$1 AND t.id=$3"));
+        }
+
+        impl valid_across::Book {
+            pub fn contracts_for_test() -> Contract {
+                let mut plan = Plan::compile::<valid_across::Book>().unwrap();
+                plan.contracts.remove(0)
+            }
         }
     }
 

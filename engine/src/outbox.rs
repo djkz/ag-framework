@@ -401,9 +401,12 @@ impl<M: Screen> Outbox<M> {
         }))
     }
 
-    /// In order, everything the server has not answered.
+    /// In order, everything the server has not answered that is safe to persist
+    /// across reloads. Commands marked `is_secret()` stay strictly in memory.
     pub(crate) fn journal(&self) -> Vec<&Entry<M::Command>> {
-        self.unanswered().collect()
+        self.unanswered()
+            .filter(|e| !e.command().is_secret())
+            .collect()
     }
     /// The first may have been committed before the reload. It is asked again
     /// under the same ID.

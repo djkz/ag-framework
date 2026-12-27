@@ -173,7 +173,7 @@ impl OutboxPhase {
             PortOutcome::Accepted { .. } => OutboxEvent::Accepted,
             PortOutcome::Declined { .. } => OutboxEvent::Declined,
             PortOutcome::PreflightFailed { .. } => OutboxEvent::PreflightFailed,
-            PortOutcome::Lost { .. } => OutboxEvent::Lost,
+            PortOutcome::Lost { .. } | PortOutcome::Mismatch { .. } => OutboxEvent::Lost,
         };
         self.transition(event)
     }
@@ -248,6 +248,22 @@ struct Reply<O> {
     id: Uuid,
     #[serde(flatten)]
     outcome: PortOutcome<O>,
+}
+
+/// Run `P::validate_reply` on any `PortOutcome::Accepted` outcome, turning a
+/// validation failure into `PortOutcome::Mismatch` (which quarantines the outbox
+/// row as `uncertain` without posting money or retrying).
+pub fn validate_outcome<P: Port>(
+    input: &P::Input,
+    outcome: PortOutcome<P::Output>,
+) -> PortOutcome<P::Output> {
+    match outcome {
+        PortOutcome::Accepted { output } => match P::validate_reply(input, &output) {
+            Ok(()) => PortOutcome::Accepted { output },
+            Err(reason) => PortOutcome::Mismatch { reason },
+        },
+        other => other,
+    }
 }
 
 /// Async stdio JSON-lines bridge to a stateless Bun port worker.
@@ -366,7 +382,7 @@ impl PortWorker {
             .read_line_json::<Reply<P::Output>>(16 * 1024 * 1024)
             .await
         {
-            Ok(reply) if reply.id == id => reply.outcome,
+            Ok(reply) if reply.id == id => validate_outcome::<P>(input, reply.outcome),
             Ok(_) => {
                 self.kill().await;
                 PortOutcome::Lost {
@@ -743,7 +759,9 @@ impl Worker {
                     Ok((Pass::Progress, true))
                 } else if matches!(
                     outcome,
-                    PortOutcome::PreflightFailed { .. } | PortOutcome::Lost { .. }
+                    PortOutcome::PreflightFailed { .. }
+                        | PortOutcome::Lost { .. }
+                        | PortOutcome::Mismatch { .. }
                 ) {
                     deferred.push((target_id, id));
                     Ok((Pass::Deferred, false))
@@ -1053,11 +1071,81 @@ mod tests {
             OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::PreflightFailed { reason: None }),
             Some(OutboxPhase::Queued)
         );
-        // Lost means remote state is unknown -> remains Uncertain!
+        // Lost and Mismatch mean remote state is unknown/quarantined -> remains Uncertain!
         assert_eq!(
             OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::Lost { reason: None }),
             Some(OutboxPhase::Uncertain)
         );
+        assert_eq!(
+            OutboxPhase::Uncertain.settle(&PortOutcome::<&str>::Mismatch {
+                reason: "account mismatch".into()
+            }),
+            Some(OutboxPhase::Uncertain)
+        );
+
+        struct CheckedPort;
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+        struct CheckedIn {
+            account: String,
+        }
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+        struct CheckedOut {
+            account: String,
+            provider_ref: String,
+        }
+        impl Port for CheckedPort {
+            const NAME: &'static str = "test.checked";
+            type Input = CheckedIn;
+            type Output = CheckedOut;
+            fn validate_reply(input: &Self::Input, output: &Self::Output) -> Result<(), String> {
+                if output.account != input.account {
+                    return Err("provider_account mismatch".into());
+                }
+                if output.provider_ref.trim().is_empty() {
+                    return Err("empty provider_ref".into());
+                }
+                Ok(())
+            }
+        }
+        let req = CheckedIn {
+            account: "acct_a".into(),
+        };
+        assert!(matches!(
+            validate_outcome::<CheckedPort>(
+                &req,
+                PortOutcome::Accepted {
+                    output: CheckedOut {
+                        account: "acct_a".into(),
+                        provider_ref: "ref_1".into(),
+                    }
+                }
+            ),
+            PortOutcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            validate_outcome::<CheckedPort>(
+                &req,
+                PortOutcome::Accepted {
+                    output: CheckedOut {
+                        account: "acct_b".into(),
+                        provider_ref: "ref_1".into(),
+                    }
+                }
+            ),
+            PortOutcome::Mismatch { ref reason } if reason.contains("provider_account")
+        ));
+        assert!(matches!(
+            validate_outcome::<CheckedPort>(
+                &req,
+                PortOutcome::Accepted {
+                    output: CheckedOut {
+                        account: "acct_a".into(),
+                        provider_ref: "  ".into(),
+                    }
+                }
+            ),
+            PortOutcome::Mismatch { ref reason } if reason.contains("provider_ref")
+        ));
         // Terminal states refuse further transitions.
         for terminal in [
             OutboxPhase::Suppressed,

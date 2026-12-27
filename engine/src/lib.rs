@@ -25,6 +25,11 @@ pub enum PortOutcome<O> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Reply arrived from the port worker but failed `Port::validate_reply`.
+    /// Quarantines the outbox row (`uncertain`) without posting money or retrying.
+    Mismatch {
+        reason: String,
+    },
 }
 
 /// Typed boundary between the Rust outbox and an external stateless port worker.
@@ -33,6 +38,13 @@ pub trait Port: 'static {
     const NAME: &'static str;
     type Input: Wire + schemars::JsonSchema;
     type Output: Wire + schemars::JsonSchema;
+
+    /// Validate a provider reply against the exact request before returning
+    /// `PortOutcome::Accepted`. Returning `Err(reason)` quarantines the reply
+    /// as `PortOutcome::Mismatch { reason }`.
+    fn validate_reply(_input: &Self::Input, _output: &Self::Output) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 extern crate self as c1;

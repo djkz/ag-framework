@@ -920,7 +920,12 @@ where
                                 let steps = contract
                                     .statements
                                     .iter()
-                                    .filter(|s| matches!(s.operation, "update" | "insert"))
+                                    .filter(|s| {
+                                        matches!(
+                                            s.operation,
+                                            "update" | "insert" | "delete" | "delete_under"
+                                        )
+                                    })
                                     .map(|s| {
                                         serde_json::json!({
                                             "step":s.step, "table":s.table,

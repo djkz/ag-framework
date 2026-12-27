@@ -127,7 +127,11 @@ impl Field {
 }
 
 // Validate declared parents against the actual FK.
-async fn check_links(tx: &Db<'_>, action: &Contract) -> Result<(), Error> {
+async fn check_links(
+    tx: &Db<'_>,
+    action: &Contract,
+    relation_sources: &[(&'static str, &'static str)],
+) -> Result<(), Error> {
     for step in &action.statements {
         if let Some((crossing_table, crossing_col)) = step.across {
             let valid: bool = tx
@@ -164,6 +168,13 @@ async fn check_links(tx: &Db<'_>, action: &Contract) -> Result<(), Error> {
             if key == "id" && parent.is_some() {
                 continue;
             }
+            let table_name = match step.table.strip_prefix("read_") {
+                Some(view_rel) => relation_sources
+                    .iter()
+                    .find_map(|(rel, base)| (*rel == view_rel).then_some(*base))
+                    .unwrap_or(view_rel),
+                None => step.table,
+            };
             let valid:bool=tx.query_one(
                 "SELECT EXISTS (
                  SELECT FROM pg_constraint fk
@@ -175,7 +186,7 @@ async fn check_links(tx: &Db<'_>, action: &Contract) -> Result<(), Error> {
                    AND fk.conrelid=to_regclass($1) AND ($3::text IS NULL OR fk.confrelid=to_regclass($3))
                    AND fk.conkey=ARRAY[src.attnum,child.attnum] AND fk.confkey=ARRAY[dest.attnum,parent.attnum]
                    AND child.atttypid='uuid'::regtype)",
-                &[&step.table.strip_prefix("read_").unwrap_or(step.table),&key,&parent]).await?.try_get(0)?;
+                &[&table_name,&key,&parent]).await?.try_get(0)?;
             if !valid {
                 return Err(format!(
                     "{}.{} needs scoped FK {}.{key} → {}.id",
@@ -191,10 +202,14 @@ async fn check_links(tx: &Db<'_>, action: &Contract) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) async fn inspect(tx: &Db<'_>, actions: &[Contract]) -> Result<Vec<Value>, Error> {
+pub(super) async fn inspect(
+    tx: &Db<'_>,
+    actions: &[Contract],
+    relation_sources: &[(&'static str, &'static str)],
+) -> Result<Vec<Value>, Error> {
     let mut evidence = vec![];
     for action in actions {
-        check_links(tx, action).await?;
+        check_links(tx, action, relation_sources).await?;
         for step in action.statements.iter().filter(|s| {
             action.field.is_none()
                 || matches!(s.operation, "lock" | "lock_many" | "lock_under" | "exists")

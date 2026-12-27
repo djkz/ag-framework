@@ -38,6 +38,8 @@ enum Kind {
     Exists(Vec<Match>),
     Insert,
     Update,
+    Delete,
+    DeleteUnder(Name),
 }
 pub struct Statement {
     pub(super) binding: Option<Name>,
@@ -50,7 +52,8 @@ pub struct Statement {
     parent: Option<(Name, Name)>,
     lookup: Option<(Name, Name, Vec<Name>)>,
     absent: Option<Name>,
-    returning: Name,
+    key_col: Name,
+    returning: Option<Name>,
     hold: Name,
     /// Some of its rows are for one person.
     addressed: bool,
@@ -84,9 +87,13 @@ impl Statement {
             Kind::Lock(_) | Kind::LockMany(_) | Kind::LockUnder(..) | Kind::Exists(_)
         )
     }
-    /// The table this updates, if it does.
+    /// The table this updates or deletes from, if it does.
     pub(super) fn updates(&self) -> Option<Name> {
-        matches!(self.kind, Kind::Update).then_some(self.table)
+        matches!(
+            self.kind,
+            Kind::Update | Kind::Delete | Kind::DeleteUnder(_)
+        )
+        .then_some(self.table)
     }
     pub(super) fn held_among(mut self, updated: &[Name]) -> Self {
         self.hold = hold(self.table, updated);
@@ -118,7 +125,8 @@ impl Statement {
             parent: None,
             lookup: None,
             absent: None,
-            returning: "id",
+            key_col: "id",
+            returning: None,
             hold: "FOR SHARE",
             addressed: false,
             has_base: true,
@@ -146,6 +154,12 @@ impl Statement {
     }
     pub fn update(table: Name) -> Self {
         Self::new(table, Kind::Update)
+    }
+    pub fn delete(table: Name) -> Self {
+        Self::new(table, Kind::Delete)
+    }
+    pub fn delete_under(table: Name, parent: Name) -> Self {
+        Self::new(table, Kind::DeleteUnder(parent)).on(parent)
     }
     /// The parent this row belongs to. An update cannot find it under another one.
     pub fn on(mut self, key: Name) -> Self {
@@ -184,7 +198,7 @@ impl Statement {
             Over::Row => Ok(None),
             Over::Unsaid => {
                 let kept = |p: &&Parameter| {
-                    p.name != "id"
+                    p.name != self.key_col
                         && !(self.across.is_some() && p.name == "across_target")
                         && !self.keys.contains(&p.name)
                 };
@@ -225,8 +239,14 @@ impl Statement {
         self.fresh = Some((table, field));
         self
     }
+    /// Primary key column for singletons or non-`id` tables (defaults to `"id"`).
+    /// Governs `WHERE`, `ORDER BY`, `RETURNING` (unless overridden by `.key()`), and hold probes.
+    pub fn key_col(mut self, col: Name) -> Self {
+        self.key_col = col;
+        self
+    }
     pub fn key(mut self, key: Name) -> Self {
-        self.returning = key;
+        self.returning = Some(key);
         self
     }
 }
@@ -258,6 +278,8 @@ pub struct Compiled {
     pub returning: Option<Name>,
     pub owner: Option<Name>,
     pub key: Name,
+    #[serde(skip)]
+    pub key_col: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) output: Option<Brand>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,6 +290,18 @@ pub struct Compiled {
     pub(super) bindings: Vec<Name>,
     #[serde(skip)]
     pub(super) actor: bool,
+    /// True only when a `read_*` probe had the actor/owner `sees` reach predicate injected
+    /// (distinct from `addressed`/`only_for`).
+    #[serde(skip)]
+    pub(super) owner_scoped: bool,
+    /// Non-probe local writes authorized by an actor-scoped `read_*::lock_many`:
+    /// `(param_name, required_base_relation, allowed_lock_many_step_indices)`.
+    #[serde(skip)]
+    pub(super) scoped_lock_many_reqs: Vec<(Name, Name, Vec<usize>)>,
+    /// True for `.across()` inserts that do not use `.child_of(...)`, requiring an
+    /// executed remote parent `HeldProbe` in `target_uuid` before SQL execution.
+    #[serde(skip)]
+    pub(super) requires_remote_parent_probe: bool,
     pub(super) input: Vec<Name>,
 }
 
@@ -279,35 +313,47 @@ fn ident(name: &str) -> Result<&str, Error> {
 pub(super) fn hold_row(relation: &str, hold: Name) -> String {
     format!("SELECT FROM {relation} WHERE target_id=$1 AND id=$2 {hold}")
 }
-fn hold_probe_row(relation: &str, hold: Name, parent: Option<Name>) -> (String, Vec<Name>) {
+fn hold_probe_row(
+    relation: &str,
+    pk: Name,
+    hold: Name,
+    parent: Option<Name>,
+) -> (String, Vec<Name>) {
     match parent {
         Some(p) => (
-            format!("SELECT FROM {relation} WHERE target_id=$1 AND id=$2 AND {p}=$3 {hold}"),
-            vec!["id", p],
+            format!("SELECT FROM {relation} WHERE target_id=$1 AND {pk}=$2 AND {p}=$3 {hold}"),
+            vec![pk, p],
         ),
         None => (
-            format!("SELECT FROM {relation} WHERE target_id=$1 AND id=$2 {hold}"),
-            vec!["id"],
+            format!("SELECT FROM {relation} WHERE target_id=$1 AND {pk}=$2 {hold}"),
+            vec![pk],
         ),
     }
 }
-fn hold_probe_many(relation: &str, hold: Name, parent: Option<Name>) -> (String, Vec<Name>) {
+fn hold_probe_many(
+    relation: &str,
+    pk: Name,
+    hold: Name,
+    parent: Option<Name>,
+) -> (String, Vec<Name>) {
     match parent {
         Some(p) => (
             format!(
-                "SELECT FROM {relation} WHERE target_id=$1 AND id=ANY($2) AND {p}=$3 ORDER BY id {hold}"
+                "SELECT FROM {relation} WHERE target_id=$1 AND {pk}=ANY($2) AND {p}=$3 ORDER BY {pk} {hold}"
             ),
             vec!["ids", p],
         ),
         None => (
-            format!("SELECT FROM {relation} WHERE target_id=$1 AND id=ANY($2) ORDER BY id {hold}"),
+            format!(
+                "SELECT FROM {relation} WHERE target_id=$1 AND {pk}=ANY($2) ORDER BY {pk} {hold}"
+            ),
             vec!["ids"],
         ),
     }
 }
-fn hold_probe_under(relation: &str, parent: Name, hold: Name) -> (String, Vec<Name>) {
+fn hold_probe_under(relation: &str, pk: Name, parent: Name, hold: Name) -> (String, Vec<Name>) {
     (
-        format!("SELECT FROM {relation} WHERE target_id=$1 AND {parent}=$2 ORDER BY id {hold}"),
+        format!("SELECT FROM {relation} WHERE target_id=$1 AND {parent}=$2 ORDER BY {pk} {hold}"),
         vec![parent],
     )
 }
@@ -330,9 +376,11 @@ impl Statement {
         sees: Option<&str>,
     ) -> Result<Compiled, Error> {
         use Kind::*;
-        if matches!(self.kind, Update)
+        let pk = self.key_col;
+        let ret_col = self.returning.unwrap_or(pk);
+        if matches!(self.kind, Update | Delete)
             && let Some(key) = self.on
-            && key != "id"
+            && key != pk
             && !self.keys.contains(&key)
         {
             self.keys.push(key);
@@ -342,17 +390,19 @@ impl Statement {
             return Err(format!("Wrong table for {table}").into());
         }
         ident(table)?;
-        if self.absent.is_some() && !matches!(self.kind, Update | Exists(_))
-            || !self.keys.is_empty() && !matches!(self.kind, Update)
+        ident(pk)?;
+        ident(ret_col)?;
+        if self.absent.is_some()
+            && !matches!(self.kind, Update | Delete | DeleteUnder(_) | Exists(_))
+            || !self.keys.is_empty() && !matches!(self.kind, Update | Delete | DeleteUnder(_))
         {
             return Err("Unexpected predicate".into());
         }
         let lookup = self.probe();
         let edited = if lookup { None } else { edited };
-        if lookup && !self.values.is_empty() {
-            return Err("Cannot assign a field on a lookup".into());
+        if (lookup || matches!(self.kind, Delete | DeleteUnder(_))) && !self.values.is_empty() {
+            return Err("Cannot assign a field on a lookup or delete".into());
         }
-        ident(self.returning)?;
         if self.lookup.is_some() && !matches!(self.kind, Lock(_) | LockMany(_) | LockUnder(..)) {
             return Err("Parent projection requires a lock".into());
         }
@@ -362,7 +412,7 @@ impl Statement {
             ident(crossing_col)?;
             if !matches!(
                 self.kind,
-                Lock(_) | LockMany(_) | LockUnder(..) | Insert | Update
+                Lock(_) | LockMany(_) | LockUnder(..) | Insert | Update | Delete | DeleteUnder(_)
             ) {
                 return Err("Unsupported .across() on this statement".into());
             }
@@ -375,6 +425,7 @@ impl Statement {
         let mut numbered = None;
         let mut held = vec![];
         let mut actor = false;
+        let owner_scoped = sees.is_some();
         let mut conditions = vec!["t.target_id=$1".to_owned()];
         // A row chosen by the request is one this person could have opened.
         if let Some(sees) = sees {
@@ -422,8 +473,8 @@ impl Statement {
                     _ => unreachable!(),
                 };
                 if let Some(parent) = under_parent {
-                    if parent == "id" {
-                        return Err("lock_under requires a parent column, not id".into());
+                    if parent == pk {
+                        return Err(format!("lock_under requires a parent column, not {pk}").into());
                     }
                     if self.on != Some(parent) {
                         return Err("lock_under cannot override its parent with .on()".into());
@@ -437,14 +488,14 @@ impl Statement {
                     if many {
                         input.push("ids");
                         let arg = slot(&mut bindings, "ids");
-                        conditions.push(format!("t.id=ANY({arg})"));
+                        conditions.push(format!("t.{pk}=ANY({arg})"));
                     } else {
-                        input.push("id");
-                        let arg = slot(&mut bindings, "id");
-                        conditions.push(format!("t.id={arg}"));
+                        input.push(pk);
+                        let arg = slot(&mut bindings, pk);
+                        conditions.push(format!("t.{pk}={arg}"));
                     }
                     if let Some(parent) = self.on
-                        && parent != "id"
+                        && parent != pk
                     {
                         input.push(parent);
                         matches.push(parent);
@@ -481,13 +532,13 @@ impl Statement {
                     ));
                     shared = " FOR SHARE OF p";
                 }
-                let on_parent = self.on.filter(|&p| p != "id");
+                let on_parent = self.on.filter(|&p| p != pk);
                 let locking = match table.strip_prefix("read_").filter(|_| self.has_base) {
                     Some(own) => {
                         held.push(match (many, under_parent) {
-                            (false, _) => hold_probe_row(own, self.hold, on_parent),
-                            (true, None) => hold_probe_many(own, self.hold, on_parent),
-                            (true, Some(p)) => hold_probe_under(own, p, self.hold),
+                            (false, _) => hold_probe_row(own, pk, self.hold, on_parent),
+                            (true, None) => hold_probe_many(own, pk, self.hold, on_parent),
+                            (true, Some(p)) => hold_probe_under(own, pk, p, self.hold),
                         });
                         shared.to_owned()
                     }
@@ -495,7 +546,7 @@ impl Statement {
                 };
                 let sql = if many {
                     format!(
-                        "SELECT {} FROM {from} WHERE {} ORDER BY t.id{locking}",
+                        "SELECT {} FROM {from} WHERE {} ORDER BY t.{pk}{locking}",
                         projection.join(","),
                         conditions.join(" AND ")
                     )
@@ -542,7 +593,7 @@ impl Statement {
                     .iter()
                     .filter(|&&k| {
                         !(self.across.is_some() && k == "across_target")
-                            && (insert || (k != "id" && !self.keys.contains(&k)))
+                            && (insert || (k != pk && !self.keys.contains(&k)))
                     })
                     .map(|&k| (k, ValueOf::Input))
                     .collect::<Vec<_>>();
@@ -554,7 +605,9 @@ impl Statement {
 
                 for (field, value) in values {
                     ident(field)?;
-                    if field == "target_id" || columns.contains(&field) || field == "id" && !insert
+                    if field == "target_id"
+                        || columns.contains(&field)
+                        || (!insert && (field == pk || field == "id"))
                     {
                         return Err(format!("Invalid assignment {table}.{field}").into());
                     }
@@ -570,12 +623,19 @@ impl Statement {
                             advances_version |= field == "version";
                             format!("t.{field}+1")
                         },
-                        ValueOf::AfterMax if insert=>{numbered=Some(field);format!(
-                            "(SELECT coalesce(max({field}),0)+1 FROM {table} WHERE target_id=$1)")},
+                        ValueOf::AfterMax if insert => {
+                            numbered = Some(field);
+                            if self.across.is_some() {
+                                held.push((format!("SELECT c1_hold($1,'{table}.{field}')"), vec![]));
+                            }
+                            format!(
+                                "(SELECT coalesce(max({field}),0)+1 FROM {table} WHERE target_id=$1)"
+                            )
+                        }
                         _=>return Err(format!("Invalid calculation {field}").into())
                     });
                 }
-                let mut ret = format!("t.{}", self.returning);
+                let mut ret = format!("t.{ret_col}");
                 if let Some(field) = edited {
                     if !input.contains(&field) {
                         return Err("Returned field must be written".into());
@@ -601,10 +661,10 @@ impl Statement {
                         ),
                     )
                 } else {
-                    input.push("id");
-                    matches.push("id");
-                    let id_arg = slot(&mut bindings, "id");
-                    conditions.push(format!("t.id={id_arg}"));
+                    input.push(pk);
+                    matches.push(pk);
+                    let id_arg = slot(&mut bindings, pk);
+                    conditions.push(format!("t.{pk}={id_arg}"));
                     for k in self.keys {
                         ident(k)?;
                         input.push(k);
@@ -626,6 +686,56 @@ impl Statement {
                         ),
                     )
                 }
+            }
+            Delete => {
+                input.push(pk);
+                matches.push(pk);
+                let pk_arg = slot(&mut bindings, pk);
+                conditions.push(format!("t.{pk}={pk_arg}"));
+                for k in self.keys {
+                    ident(k)?;
+                    input.push(k);
+                    matches.push(k);
+                    let arg = slot(&mut bindings, k);
+                    conditions.push(format!("t.{k}={arg}"));
+                }
+                (
+                    "delete",
+                    format!(
+                        "DELETE FROM {table} t WHERE {} RETURNING t.{ret_col}",
+                        conditions.join(" AND ")
+                    ),
+                )
+            }
+            DeleteUnder(parent) => {
+                if parent == pk {
+                    return Err(format!("delete_under requires a parent column, not {pk}").into());
+                }
+                if self.on != Some(parent) {
+                    return Err("delete_under cannot override its parent with .on()".into());
+                }
+                ident(parent)?;
+                input.push(parent);
+                matches.push(parent);
+                let parent_arg = slot(&mut bindings, parent);
+                conditions.push(format!("t.{parent}={parent_arg}"));
+                for k in self.keys {
+                    if k == parent {
+                        continue;
+                    }
+                    ident(k)?;
+                    input.push(k);
+                    matches.push(k);
+                    let arg = slot(&mut bindings, k);
+                    conditions.push(format!("t.{k}={arg}"));
+                }
+                (
+                    "delete_under",
+                    format!(
+                        "DELETE FROM {table} t WHERE {} RETURNING t.{ret_col}",
+                        conditions.join(" AND ")
+                    ),
+                )
             }
         };
         let sql = if actor {
@@ -660,7 +770,8 @@ impl Statement {
             requires: self.parent,
             absent: self.absent,
             owner: self.on,
-            key: self.returning,
+            key: ret_col,
+            key_col: pk,
             output: None,
             child_of: self.fresh,
             locked_parent: self.lookup,
@@ -679,6 +790,9 @@ impl Statement {
             sql,
             bindings,
             actor,
+            owner_scoped,
+            scoped_lock_many_reqs: vec![],
+            requires_remote_parent_probe: false,
             input,
         })
     }
@@ -847,6 +961,81 @@ mod tests {
                 .across("grower_links", "seller")
                 .compile(&["across_target", "state"], None, None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn key_col_and_guarded_delete_compile_for_singleton_and_child_tables() {
+        // Singleton table keyed by `(target_id, applicant_id)`.
+        let vault_lock = Statement::lock("gov_id_vault", ["applicant_id", "generation"])
+            .key_col("applicant_id")
+            .held_among(&["gov_id_vault"])
+            .compile(&["applicant_id"], None, None)
+            .unwrap();
+        assert_eq!(vault_lock.key, "applicant_id");
+        assert_eq!(vault_lock.key_col, "applicant_id");
+        assert!(vault_lock.sql.contains("t.applicant_id=$2"));
+        assert!(!vault_lock.sql.contains("t.id"));
+
+        let vault_under = Statement::lock_under(
+            "gov_id_vault",
+            "application_id",
+            ["applicant_id", "generation"],
+        )
+        .key_col("applicant_id")
+        .held_among(&["gov_id_vault"])
+        .compile(&["application_id"], None, None)
+        .unwrap();
+        assert!(
+            vault_under
+                .sql
+                .contains("ORDER BY t.applicant_id FOR NO KEY UPDATE OF t")
+        );
+        assert!(!vault_under.sql.contains("ORDER BY t.id"));
+
+        let vault_upd = Statement::update("gov_id_vault")
+            .key_col("applicant_id")
+            .compile(&["applicant_id", "key_id"], None, None)
+            .unwrap();
+        assert_eq!(vault_upd.columns, ["key_id"]);
+        assert!(
+            vault_upd
+                .sql
+                .contains("WHERE t.target_id=$1 AND t.applicant_id=$3 RETURNING t.applicant_id")
+        );
+        assert!(!vault_upd.sql.contains("t.id"));
+
+        // Physical `id` stays immutable on update even when `.key_col` != `"id"`.
+        let id_overwrite = Statement::update("gov_id_vault")
+            .key_col("applicant_id")
+            .compile(&["applicant_id", "id", "key_id"], None, None);
+        assert!(
+            id_overwrite
+                .err()
+                .expect("updating physical id under custom key_col must fail")
+                .to_string()
+                .contains("Invalid assignment gov_id_vault.id")
+        );
+
+        let vault_del = Statement::delete("gov_id_vault")
+            .key_col("applicant_id")
+            .compile(&["applicant_id"], None, None)
+            .unwrap();
+        assert_eq!(vault_del.operation, "delete");
+        assert_eq!(vault_del.key, "applicant_id");
+        assert_eq!(
+            vault_del.sql,
+            "DELETE FROM gov_id_vault t WHERE t.target_id=$1 AND t.applicant_id=$2 RETURNING t.applicant_id"
+        );
+
+        let figs_del = Statement::delete_under("applicant_figures", "applicant_id")
+            .compile(&["applicant_id"], None, None)
+            .unwrap();
+        assert_eq!(figs_del.operation, "delete_under");
+        assert_eq!(figs_del.owner, Some("applicant_id"));
+        assert_eq!(
+            figs_del.sql,
+            "DELETE FROM applicant_figures t WHERE t.target_id=$1 AND t.applicant_id=$2 RETURNING t.id"
         );
     }
 

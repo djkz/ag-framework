@@ -322,6 +322,12 @@ pub trait Writable: Column {
     fn update() -> Query<Self> {
         Query::new(Statement::update(Self::BINDING.name))
     }
+    fn delete() -> Query<Self> {
+        Query::new(Statement::delete(Self::BINDING.name))
+    }
+    fn delete_under(parent: Self) -> Query<Self> {
+        Query::new(Statement::delete_under(Self::BINDING.name, parent.name()))
+    }
 }
 pub struct Query<C>(Statement, PhantomData<C>);
 impl<C: Column> From<Query<C>> for Statement {
@@ -339,6 +345,9 @@ impl<C: Column> Query<C> {
     }
     pub fn absent(self, key: C) -> Self {
         Self::new(self.0.absent(key.name()))
+    }
+    pub fn key_col(self, key: C) -> Self {
+        Self::new(self.0.key_col(key.name()))
     }
     pub fn key(self, key: C) -> Self {
         Self::new(self.0.key(key.name()))
@@ -421,11 +430,37 @@ pub(super) fn bind<M: Store>(s: &Compiled) -> Result<(), Error> {
 }
 fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
     let t = binding(schema, s.table)?;
-    if t.view && matches!(s.operation, "insert" | "update") {
+    if t.view && matches!(s.operation, "insert" | "update" | "delete" | "delete_under") {
         return Err(format!("Cannot write view {}", t.name).into());
     }
     if t.view && s.across.is_some() {
         return Err(format!("Cannot use .across() on view {}", t.name).into());
+    }
+    if s.key_col != "id" {
+        let base_name = if t.view {
+            t.name.strip_prefix("read_").unwrap_or(t.name)
+        } else {
+            t.name
+        };
+        if let Some(base) = schema.iter().find(|b| !b.view && b.name == base_name) {
+            let key_field = base
+                .fields
+                .iter()
+                .find(|c| c.name == s.key_col)
+                .ok_or_else(|| {
+                    format!(
+                        "Custom key_col {}.{} does not exist on base table {}",
+                        t.name, s.key_col, base.name
+                    )
+                })?;
+            if !key_field.required {
+                return Err(format!(
+                    "Custom key_col {}.{} must be NOT NULL on base table {}",
+                    t.name, s.key_col, base.name
+                )
+                .into());
+            }
+        }
     }
     if let Some((parent, key, _)) = &s.locked_parent
         && !t
@@ -437,7 +472,7 @@ fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
     }
     for name in s.columns.iter().chain(&s.input).chain(s.absent.iter()) {
         let column = if s.operation == "lock_many" && *name == "ids" {
-            "id"
+            s.key_col
         } else if s.across.is_some() && *name == "across_target" {
             "target_id"
         } else {
@@ -486,6 +521,32 @@ fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
     Ok(())
 }
 
+/// Verify that a custom `.key_col(col)` on `base_table` is `NOT NULL` and backed
+/// by a valid, non-partial, non-expression unique index scoped to `(target_id, col)` or `(col)`.
+pub(super) fn check_unique_key_col(
+    base_table: &str,
+    key_col: &str,
+    required: bool,
+    unique_indexes: &[Vec<String>],
+) -> Result<(), Error> {
+    if !required {
+        return Err(format!("Custom key_col {base_table}.{key_col} must be NOT NULL").into());
+    }
+    let has_unique = unique_indexes.iter().any(|cols| {
+        (cols.len() == 1 && cols[0] == key_col)
+            || (cols.len() == 2
+                && ((cols[0] == "target_id" && cols[1] == key_col)
+                    || (cols[0] == key_col && cols[1] == "target_id")))
+    });
+    if !has_unique {
+        return Err(format!(
+            "Custom key_col {base_table}.{key_col} requires a NOT NULL unique index on ({key_col}) or (target_id, {key_col})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // Check only mounted projections and statement sources. Unrelated schema changes
 // and additional app-only columns must not invalidate an application.
 pub(super) async fn verify(
@@ -499,6 +560,29 @@ pub(super) async fn verify(
         return Ok(serde_json::Value::Null);
     }
     let db = inspect(tx).await?;
+    let mut unique_indexes: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    for row in tx
+        .query(
+            "SELECT c.relname::text, array_agg(a.attname::text ORDER BY u.ord)
+             FROM pg_index i
+             JOIN pg_class c ON c.oid=i.indrelid
+             CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=u.attnum
+             WHERE c.relnamespace=current_schema()::regnamespace
+               AND c.relkind='r'
+               AND i.indisunique
+               AND i.indisvalid
+               AND i.indpred IS NULL
+               AND i.indexprs IS NULL
+             GROUP BY c.relname, i.indexrelid",
+            &[],
+        )
+        .await?
+    {
+        let table: String = row.try_get(0)?;
+        let cols: Vec<String> = row.try_get(1)?;
+        unique_indexes.entry(table).or_default().push(cols);
+    }
     // Nothing but the insert itself gives these a value.
     let needed: Vec<(String, String)> = tx
         .query(
@@ -562,6 +646,28 @@ pub(super) async fn verify(
             if let Some((parent, _)) = s.requires {
                 check(parent)?
             }
+            if s.key_col != "id" {
+                let base_name = if db[s.table].0 {
+                    s.table.strip_prefix("read_").unwrap_or(s.table)
+                } else {
+                    s.table
+                };
+                if let Some((is_view, base_cols)) = db.get(base_name)
+                    && !*is_view
+                {
+                    let required = base_cols
+                        .iter()
+                        .find(|(_, c)| c.name == s.key_col)
+                        .map(|(_, c)| c.required)
+                        .unwrap_or(false);
+                    let idxs = unique_indexes
+                        .get(base_name)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    check_unique_key_col(base_name, s.key_col, required, idxs)
+                        .map_err(|e| format!("{}.{}: {e}", action.action, s.step))?;
+                }
+            }
             if s.operation == "insert"
                 && let Some((_, column)) = needed.iter().find(|(table, column)| {
                     table == s.table
@@ -578,7 +684,7 @@ pub(super) async fn verify(
             for p in &s.parameters {
                 let ids = s.operation == "lock_many" && p.name == "ids";
                 let column = if ids {
-                    "id"
+                    s.key_col
                 } else if s.across.is_some() && p.name == "across_target" {
                     "target_id"
                 } else {
@@ -655,6 +761,78 @@ mod tests {
         );
         step.parameters = vec![Parameter::of::<Vec<uuid::Uuid>>("ids")];
         check_parameters(&[items::BINDING], &step).unwrap();
+    }
+
+    #[test]
+    fn custom_key_col_requires_not_null_and_target_scoped_unique_index() {
+        crate::pg_table!(table custom_rows {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            nullable_key: ("uuid", false, None),
+            non_unique_key: ("uuid", true, None),
+        });
+        let nullable_step = Statement::from(
+            custom_rows::lock(&[custom_rows::nullable_key]).key_col(custom_rows::nullable_key),
+        )
+        .compile(&["nullable_key"], None, None)
+        .unwrap();
+        let err = check_parameters(&[custom_rows::BINDING], &nullable_step)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOT NULL"), "{err}");
+
+        // Non-unique key_col fails check_unique_key_col.
+        let err = check_unique_key_col(
+            "custom_rows",
+            "non_unique_key",
+            true,
+            &[vec!["target_id".into(), "id".into()]],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unique index"), "{err}");
+
+        // Extra column in composite unique index does NOT satisfy target-scoped uniqueness.
+        assert!(
+            check_unique_key_col(
+                "custom_rows",
+                "non_unique_key",
+                true,
+                &[vec![
+                    "target_id".into(),
+                    "non_unique_key".into(),
+                    "extra".into()
+                ]],
+            )
+            .is_err()
+        );
+
+        // Nullable column rejected even if unique index exists.
+        assert!(
+            check_unique_key_col(
+                "custom_rows",
+                "nullable_key",
+                false,
+                &[vec!["target_id".into(), "nullable_key".into()]],
+            )
+            .is_err()
+        );
+
+        // Valid NOT NULL unique index on (target_id, key_col) or (key_col) succeeds.
+        check_unique_key_col(
+            "custom_rows",
+            "non_unique_key",
+            true,
+            &[vec!["target_id".into(), "non_unique_key".into()]],
+        )
+        .unwrap();
+        check_unique_key_col(
+            "custom_rows",
+            "non_unique_key",
+            true,
+            &[vec!["non_unique_key".into()]],
+        )
+        .unwrap();
     }
 
     #[test]

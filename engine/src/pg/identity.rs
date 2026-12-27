@@ -476,7 +476,7 @@ impl Identities {
     pub fn bind(&self, s: &mut Compiled) -> Result<(), Error> {
         for p in &s.parameters {
             let column = if s.operation == "lock_many" && p.name == "ids" {
-                "id"
+                s.key_col
             } else if s.across.is_some() && p.name == "across_target" {
                 "target_id"
             } else {
@@ -486,7 +486,7 @@ impl Identities {
         }
         if matches!(
             s.operation,
-            "lock" | "lock_many" | "lock_under" | "insert" | "update"
+            "lock" | "lock_many" | "lock_under" | "insert" | "update" | "delete" | "delete_under"
         ) {
             s.output = Some(self.get((s.table, s.key)).ok_or_else(|| {
                 format!(

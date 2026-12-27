@@ -116,6 +116,8 @@ pub fn expand(
     let mut name_arms = Vec::new();
     let mut compares_arms = Vec::new();
     let mut submission_arms = Vec::new();
+    let mut is_secret_arms = Vec::new();
+    let mut redact_arms = Vec::new();
     let mut persist_arms = Vec::new();
     let mut contract_stmts = Vec::new();
     let mut edits = Vec::new();
@@ -182,6 +184,12 @@ pub fn expand(
             );
             submission_arms.push(
                 quote!(Self::#variant(sub) => <#ty as ::c1::Dispatch<#model>>::submission(sub)),
+            );
+            is_secret_arms.push(
+                quote!(Self::#variant(sub) => <#ty as ::c1::Dispatch<#model>>::is_secret(sub)),
+            );
+            redact_arms.push(
+                quote!(Self::#variant(sub) => Self::#variant(<#ty as ::c1::Dispatch<#model>>::redact_for_storage(sub))),
             );
             persist_arms.push(
                 quote!(#change_ty::#variant(c) => <#ty as ::c1::Dispatch<#model>>::persist(c, grant).await),
@@ -340,6 +348,8 @@ pub fn expand(
             quote!(Self::#variant(_) => <<#ty as ::c1::Operation<#model>>::Change as ::c1::Effect<#model>>::COMPARES),
         );
         submission_arms.push(quote!(Self::#variant(_) => <#ty as ::c1::Operation<#model>>::SUBMIT));
+        is_secret_arms.push(quote!(Self::#variant(_) => <#ty as ::c1::Operation<#model>>::SECRET));
+        redact_arms.push(quote!(Self::#variant(v) => Self::#variant(::c1::Operation::<#model>::redact_for_storage(v))));
         persist_arms.push(quote!(#change_ty::#variant(c) => grant.apply::<#model, _>(c).await));
         contract_stmts.push(quote!(
             all.push(::c1::Contract::of::<#model, #ty>(stringify!(#variant), #field_expr, #draft_expr));
@@ -389,6 +399,12 @@ pub fn expand(
             }
             fn submission(&self)->::c1::form::Submit {
                 match self {#(#submission_arms),*}
+            }
+            fn is_secret(&self)->bool {
+                match self {#(#is_secret_arms),*}
+            }
+            fn redact_for_storage(&self)->Self {
+                match self {#(#redact_arms),*}
             }
             #[cfg(not(target_arch="wasm32"))]
             async fn persist(change: Self::Change, grant: ::c1::pg::Admission<'_,'_>)->Result<::c1::pg::Write<<#model as ::c1::Resource>::Refusal>,::c1::pg::Error>{
