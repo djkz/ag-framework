@@ -255,21 +255,28 @@ pub enum ReceiptCheck {
     Column(&'static [Name]),
 }
 
-#[derive(Default, Serialize)]
-#[serde(transparent)]
-pub(super) struct Identities(BTreeMap<Name, BTreeMap<Name, Brand>>);
+#[derive(Default)]
+pub(super) struct Identities {
+    slots: BTreeMap<Name, BTreeMap<Name, Brand>>,
+    singletons: BTreeSet<Name>,
+}
+impl Serialize for Identities {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.slots.serialize(serializer)
+    }
+}
 // A generated insert compares every checked field. Values supplied by SQL
 // (for example, the signed-in author) are columns but not change inputs.
-fn inserted_receipt(relation: Name, fields: &[Name], steps: &[Compiled]) -> bool {
+fn inserted_receipt(relation: Name, pk: Name, fields: &[Name], steps: &[Compiled]) -> bool {
     matches!(steps, [guards @ .., s]
         if guards.iter().all(|g| g.scope == "guard" && g.operation == "lock")
-        && s.operation == "insert" && s.table == relation && s.key == "id"
+        && s.operation == "insert" && s.table == relation && s.key == pk
         && s.input.len() == fields.len() && fields.iter().all(|f| s.input.contains(f)))
 }
 
 // Compares the old version and must write exactly the observed edits.
-fn versioned_receipt(relation: Name, fields: &[Name], steps: &[Compiled]) -> bool {
-    matches!(steps, [g, s] if guarded(relation, g, s) && advances(s, fields))
+fn versioned_receipt(relation: Name, pk: Name, fields: &[Name], steps: &[Compiled]) -> bool {
+    matches!(steps, [g, s] if guarded(relation, g, s) && advances(s, pk, fields))
 }
 fn guarded(relation: Name, g: &Compiled, s: &Compiled) -> bool {
     g.operation == "lock"
@@ -280,14 +287,14 @@ fn guarded(relation: Name, g: &Compiled, s: &Compiled) -> bool {
         && s.owner.is_none()
 }
 // Another column cannot ride along with an edit of this one.
-fn column_receipt(relation: Name, fields: &[Name], steps: &[Compiled]) -> bool {
+fn column_receipt(relation: Name, pk: Name, fields: &[Name], steps: &[Compiled]) -> bool {
     matches!(steps, [g, writes @ ..] if writes.len() == fields.len()
-        && fields.iter().zip(writes).all(|(f, s)| guarded(relation, g, s) && advances(s, &[f])))
+        && fields.iter().zip(writes).all(|(f, s)| guarded(relation, g, s) && advances(s, pk, &[f])))
 }
-fn advances(write: &Compiled, fields: &[Name]) -> bool {
+fn advances(write: &Compiled, pk: Name, fields: &[Name]) -> bool {
     write.operation == "update"
-        && write.key == "id"
-        && write.matches == ["id", "version"]
+        && write.key == pk
+        && write.matches == [pk, "version"]
         && write.advances_version
         && write.columns.len() == fields.len() + 1
         && write.input.len() == fields.len() + 2
@@ -298,7 +305,7 @@ fn advances(write: &Compiled, fields: &[Name]) -> bool {
 
 impl Identities {
     pub(super) fn get(&self, (t, c): Slot) -> Option<Brand> {
-        self.0.get(t)?.get(c).copied()
+        self.slots.get(t)?.get(c).copied()
     }
     fn add(&mut self, (t, c): Slot, key: Brand) -> Result<bool, Error> {
         if key.id == TypeId::of::<Uuid>() {
@@ -314,11 +321,18 @@ impl Identities {
             }
             return Ok(false);
         }
-        self.0.entry(t).or_default().insert(c, key);
+        self.slots.entry(t).or_default().insert(c, key);
         Ok(true)
     }
     pub fn tables(&self) -> impl Iterator<Item = Name> + '_ {
-        self.0.keys().copied()
+        self.slots.keys().copied()
+    }
+    fn pk_col(&self, relation: Name) -> Name {
+        if self.singletons.contains(relation) {
+            "target_id"
+        } else {
+            "id"
+        }
     }
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut rows = M::row_types();
@@ -346,10 +360,21 @@ impl Identities {
         let mut links = Vec::new();
         let mut columns = BTreeSet::new();
         for t in schema {
+            if t.singleton {
+                if t.view {
+                    return Err(format!("View {} cannot be declared `singleton`", t.name).into());
+                }
+                out.singletons.insert(t.name);
+            }
             for c in t.fields.iter().filter(|c| c.sql == "uuid") {
                 let here = (t.name, c.name);
                 columns.insert(here);
-                if let Some(other) = c.parent.map(|p| (p, "id")).or(c.via) {
+                // Only declared target-singletons hold a resident row key on `target_id`
+                // and must not propagate that brand back into `targets.id`.
+                // Ordinary tables preserve full FK / via link propagation.
+                if !(t.singleton && c.name == "target_id")
+                    && let Some(other) = c.parent.map(|p| (p, "id")).or(c.via)
+                {
                     links.push((here, other));
                 }
             }
@@ -385,7 +410,16 @@ impl Identities {
                 .iter()
                 .filter(|t| t.name == row.relation || t.name == view)
             {
-                if columns.contains(&(t.name, "id")) {
+                if !t.view && t.singleton {
+                    if !columns.contains(&(t.name, "target_id")) {
+                        return Err(format!(
+                            "Singleton table {} requires uuid column target_id",
+                            t.name
+                        )
+                        .into());
+                    }
+                    out.add((t.name, "target_id"), row.key)?;
+                } else if columns.contains(&(t.name, "id")) {
                     out.add((t.name, "id"), row.key)?;
                 }
                 for &(name, field, _) in &row.fields {
@@ -424,36 +458,39 @@ impl Identities {
         Ok(out)
     }
     pub fn check_receipt(&self, action: &Contract, steps: &[Compiled]) -> Result<(), Error> {
+        let pk = self.pk_col(action.relation);
+        let is_singleton = self.singletons.contains(action.relation);
         if let Some(ReceiptCheck::Inserted(fields)) = action.receipt_check
-            && !inserted_receipt(action.relation, fields, steps)
+            && !inserted_receipt(action.relation, pk, fields, steps)
         {
             return Err(format!(
-                "{}: Inserted requires one insert returning {}.id with inputs {:?}",
+                "{}: Inserted requires one insert returning {}.{pk} with inputs {:?}",
                 action.action, action.relation, fields
             )
             .into());
         }
         if let Some(ReceiptCheck::Versioned(fields)) = action.receipt_check
-            && !versioned_receipt(action.relation, fields, steps)
+            && !versioned_receipt(action.relation, pk, fields, steps)
         {
             return Err(format!(
-                "{}: Versioned requires one guarded update of {} by id and version, advancing version and writing {:?}",
+                "{}: Versioned requires one guarded update of {} by {pk} and version, advancing version and writing {:?}",
                 action.action, action.relation, fields
             ).into());
         }
         if let Some(ReceiptCheck::Column(fields)) = action.receipt_check
-            && !column_receipt(action.relation, fields, steps)
+            && !column_receipt(action.relation, pk, fields, steps)
         {
             return Err(format!(
-                "{}: Edits requires one guarded update of {} per column, by id and version, writing only it: {:?}",
+                "{}: Edits requires one guarded update of {} per column, by {pk} and version, writing only it: {:?}",
                 action.action, action.relation, fields
             )
             .into());
         }
-        if let Some(key) = self.get((action.relation, "id"))
+        if let Some(key) = self.get((action.relation, pk))
             && !steps
                 .iter()
                 .filter(|s| matches!(s.operation, "insert" | "update"))
+                .filter(|s| !is_singleton || (s.table == action.relation && s.key == pk))
                 .filter_map(|s| s.output)
                 .any(|k| k.id == key.id)
         {
@@ -643,24 +680,30 @@ mod tests {
             &["order_id", "amount"],
         )];
         let fields = &["amount", "order_id"];
-        assert!(inserted_receipt("invoices", fields, &inserts));
-        assert!(!inserted_receipt("orders", fields, &inserts));
-        assert!(!inserted_receipt("invoices", &["amount"], &inserts));
+        assert!(inserted_receipt("invoices", "id", fields, &inserts));
+        assert!(!inserted_receipt("orders", "id", fields, &inserts));
+        assert!(!inserted_receipt("invoices", "id", &["amount"], &inserts));
         assert!(!inserted_receipt(
             "invoices",
+            "id",
             &["amount", "author_id"],
             &inserts
         ));
         let [insert] = inserts;
         let lock = compile(Statement::lock("orders", ["id"]), &["id"]);
         let mut steps = vec![lock, insert];
-        assert!(!inserted_receipt("invoices", fields, &steps));
+        assert!(!inserted_receipt("invoices", "id", fields, &steps));
         steps[0].scope = "guard";
-        assert!(inserted_receipt("invoices", fields, &steps));
+        assert!(inserted_receipt("invoices", "id", fields, &steps));
         steps.push(compile(Statement::insert("invoices"), fields));
-        assert!(!inserted_receipt("invoices", fields, &steps));
+        assert!(!inserted_receipt("invoices", "id", fields, &steps));
         let updates = [compile(Statement::update("invoices"), &["id", "amount"])];
-        assert!(!inserted_receipt("invoices", &["id", "amount"], &updates));
+        assert!(!inserted_receipt(
+            "invoices",
+            "id",
+            &["id", "amount"],
+            &updates
+        ));
     }
 
     #[test]
@@ -673,13 +716,18 @@ mod tests {
             guard,
             compile(Statement::update("invoices").versioned(), columns),
         ];
-        let valid = |steps: &[Compiled]| versioned_receipt("invoices", fields, steps);
+        let valid = |steps: &[Compiled]| versioned_receipt("invoices", "id", fields, steps);
         assert!(!valid(&steps));
         steps[0].scope = "guard";
         assert!(valid(&steps));
         assert!(!valid(&steps[1..]));
-        assert!(!versioned_receipt("invoices", &["amount", "due"], &steps));
-        assert!(!versioned_receipt("invoices", &["due"], &steps));
+        assert!(!versioned_receipt(
+            "invoices",
+            "id",
+            &["amount", "due"],
+            &steps
+        ));
+        assert!(!versioned_receipt("invoices", "id", &["due"], &steps));
         steps[1] = compile(Statement::update("orders").versioned(), columns);
         assert!(!valid(&steps));
         steps[1] = compile(
@@ -784,11 +832,12 @@ mod tests {
             update(&["id", "version", "amount"]),
             update(&["id", "version", "due"]),
         ];
-        let valid = |fields: &[Name], steps: &[Compiled]| column_receipt("invoices", fields, steps);
+        let valid =
+            |fields: &[Name], steps: &[Compiled]| column_receipt("invoices", "id", fields, steps);
         assert!(valid(&["amount", "due"], &steps));
         assert!(!valid(&["due", "amount"], &steps));
         assert!(!valid(&["amount"], &steps));
-        assert!(!column_receipt("orders", &["amount", "due"], &steps));
+        assert!(!column_receipt("orders", "id", &["amount", "due"], &steps));
         let [guard, _, due] = steps;
         let steps = [guard, update(&["id", "version", "amount", "due"]), due];
         assert!(!valid(&["amount", "due"], &steps));
@@ -880,5 +929,225 @@ mod tests {
         wired
             .verify("deals", &[("Open", &open), ("Cancel", &cancel)])
             .unwrap();
+    }
+
+    #[test]
+    fn target_singleton_table_carries_row_key_and_composite_key_tables_never_misbrand_target_id() {
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct SettingsId(Uuid);
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct UserId(Uuid);
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct AccountId(Uuid);
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct ApplicationId(Uuid);
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct WalletId(Uuid);
+        #[derive(crate::Keyed)]
+        #[allow(dead_code)]
+        struct SettingsRow {
+            id: SettingsId,
+            version: i32,
+        }
+        #[derive(crate::Keyed)]
+        #[allow(dead_code)]
+        struct RepRow {
+            id: UserId,
+            rep_id: UserId,
+        }
+        #[derive(crate::Keyed)]
+        #[allow(dead_code)]
+        struct OrgRow {
+            id: AccountId,
+            account_id: AccountId,
+        }
+        #[derive(crate::Keyed)]
+        #[allow(dead_code)]
+        struct UnderwritingRow {
+            id: ApplicationId,
+            application_id: ApplicationId,
+        }
+        #[derive(crate::Keyed)]
+        #[allow(dead_code)]
+        struct WalletYieldRow {
+            id: WalletId,
+            wallet_id: WalletId,
+        }
+        crate::pg_table!(table targets {
+            id: ("uuid", true, None),
+        });
+        crate::pg_table!(singleton dealer_settings {
+            target_id: ("uuid", true, Some("targets")),
+            version: ("integer", true, None),
+        });
+        crate::pg_table!(view read_dealer_settings {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            version: ("integer", false, None),
+        });
+        // Four composite-key tables (no `id` column, non-singleton) that MUST NOT brand `target_id`.
+        crate::pg_table!(table reps {
+            target_id: ("uuid", true, Some("targets")),
+            rep_id: ("uuid", true, None),
+        });
+        crate::pg_table!(view read_reps {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            rep_id: ("uuid", false, None),
+        });
+        crate::pg_table!(table organizations {
+            target_id: ("uuid", true, Some("targets")),
+            account_id: ("uuid", true, None),
+        });
+        crate::pg_table!(view read_organizations {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            account_id: ("uuid", false, None),
+        });
+        crate::pg_table!(table underwriting {
+            target_id: ("uuid", true, Some("targets")),
+            application_id: ("uuid", true, None),
+        });
+        crate::pg_table!(view read_underwriting {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            application_id: ("uuid", false, None),
+        });
+        crate::pg_table!(table wallet_yield {
+            target_id: ("uuid", true, Some("targets")),
+            wallet_id: ("uuid", true, None),
+        });
+        crate::pg_table!(view read_wallet_yield {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            wallet_id: ("uuid", false, None),
+        });
+        crate::pg_table!(table other_rows {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+        });
+        const SCHEMA: &[Binding] = &[
+            targets::BINDING,
+            dealer_settings::BINDING,
+            read_dealer_settings::BINDING,
+            reps::BINDING,
+            read_reps::BINDING,
+            organizations::BINDING,
+            read_organizations::BINDING,
+            underwriting::BINDING,
+            read_underwriting::BINDING,
+            wallet_yield::BINDING,
+            read_wallet_yield::BINDING,
+            other_rows::BINDING,
+        ];
+        let ids = Identities::build(
+            SCHEMA,
+            vec![
+                RowTypes::of::<SettingsRow>("dealer_settings"),
+                RowTypes::of::<RepRow>("reps"),
+                RowTypes::of::<OrgRow>("organizations"),
+                RowTypes::of::<UnderwritingRow>("underwriting"),
+                RowTypes::of::<WalletYieldRow>("wallet_yield"),
+            ],
+            vec![],
+        )
+        .expect("explicit singleton and composite-key tables bind cleanly");
+        assert_eq!(
+            ids.get(("dealer_settings", "target_id")).map(|b| b.id),
+            Some(TypeId::of::<SettingsId>())
+        );
+        assert_eq!(
+            ids.get(("read_dealer_settings", "id")).map(|b| b.id),
+            Some(TypeId::of::<SettingsId>())
+        );
+        // None of the four composite-key tables may brand `target_id`!
+        for tbl in [
+            "reps",
+            "organizations",
+            "underwriting",
+            "wallet_yield",
+            "other_rows",
+        ] {
+            assert!(
+                ids.get((tbl, "target_id")).is_none(),
+                "{tbl}.target_id must NOT be branded"
+            );
+        }
+        assert!(ids.get(("targets", "id")).is_none());
+        // Composite-key real key columns stay cleanly branded.
+        assert_eq!(
+            ids.get(("reps", "rep_id")).map(|b| b.id),
+            Some(TypeId::of::<UserId>())
+        );
+        assert_eq!(
+            ids.get(("organizations", "account_id")).map(|b| b.id),
+            Some(TypeId::of::<AccountId>())
+        );
+        assert_eq!(
+            ids.get(("underwriting", "application_id")).map(|b| b.id),
+            Some(TypeId::of::<ApplicationId>())
+        );
+        assert_eq!(
+            ids.get(("wallet_yield", "wallet_id")).map(|b| b.id),
+            Some(TypeId::of::<WalletId>())
+        );
+
+        // Singleton receipt check accepts insert returning dealer_settings.target_id,
+        // and rejects writes to another table even if they happen to return SettingsId.
+        let mut ok_insert = Statement::from(dealer_settings::insert())
+            .compile(&["version"], None, None)
+            .unwrap();
+        ids.bind(&mut ok_insert).unwrap();
+        let mk_contract = |receipt_check| Contract {
+            action: "SaveSettings",
+            submit: crate::form::Submit::Changed,
+            input: "SaveSettings",
+            change_id: TypeId::of::<()>(),
+            conditional: false,
+            inputs: None,
+            change: "SaveSettingsChange",
+            receipt: "SettingsId",
+            result: "SettingsRow",
+            relation: "dealer_settings",
+            stepped: false,
+            steps: vec![],
+            landed: None,
+            receipt_check,
+            field: None,
+            draft: None,
+            trace_inputs: || Ok(vec![]),
+            traces: vec![],
+            protocols: || Ok(vec![]),
+            generated_probes: None,
+            declarations: Vec::new,
+            holds: crate::pg::Holds::default(),
+            statements: vec![],
+            guards: Vec::new,
+        };
+        ids.check_receipt(
+            &mk_contract(Some(ReceiptCheck::Inserted(&["version"]))),
+            &[ok_insert],
+        )
+        .unwrap();
+
+        let mut wrong_table = Statement::from(other_rows::insert())
+            .compile(&["id"], None, None)
+            .unwrap();
+        wrong_table.output = Some(Brand::of::<SettingsId>());
+        assert!(
+            ids.check_receipt(&mk_contract(None), &[wrong_table])
+                .is_err(),
+            "singleton receipt check must require writing the singleton table returning target_id"
+        );
     }
 }

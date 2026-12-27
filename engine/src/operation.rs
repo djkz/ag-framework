@@ -80,12 +80,24 @@ pub trait Inputs<M: Resource>: Operation<M> + Sync {
 /// assert_eq!(version.next(3), Some(4));
 /// assert_eq!(*name, "South");
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct RowVersion(i32);
 impl RowVersion {
     pub fn of(current: i32) -> Self {
         Self(current)
+    }
+
+    /// Raw integer revision counter.
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
+    /// Bind an update to a client-observed revision: returns `Some(self)`
+    /// (for `.versioned()`) only when the locked row is still at `expected`.
+    pub fn expect(self, expected: Self) -> Option<Self> {
+        (self.0 == expected.0).then_some(self)
     }
 
     /// The version this edit creates, while the row is still the one it stood on.

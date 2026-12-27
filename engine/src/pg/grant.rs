@@ -1262,6 +1262,14 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
     pub fn actor(&self) -> Uuid {
         self.admission.scope.actor
     }
+    /// Admitted workspace target identity for the current transaction.
+    pub fn target(&self) -> crate::TargetId {
+        crate::TargetId::new(self.admission.scope.target)
+    }
+    /// Domain key for a target-scoped singleton table in the admitted workspace.
+    pub fn singleton_key<K: From<Uuid>>(&self) -> K {
+        self.target().singleton_key()
+    }
     /// True if the authenticated actor holds `atom` with reach covering `owner_id`
     /// (`Whole`, `Own` when `owner_id == actor`, or a group grant covering `owner_id`).
     pub fn covers(&self, atom: &str, owner_id: Option<Uuid>) -> bool {
@@ -1583,6 +1591,14 @@ impl<M: Store, C: Persist<M>> Grant<'_, '_, M, C> {
     }
 }
 impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
+    /// Admitted workspace target identity for the current transaction.
+    pub fn target(&self) -> crate::TargetId {
+        crate::TargetId::new(self.admission.scope.target)
+    }
+    /// Domain key for a target-scoped singleton table in the admitted workspace.
+    pub fn singleton_key<K: From<Uuid>>(&self) -> K {
+        self.target().singleton_key()
+    }
     /// Atomically claim a staged blob owned by the authenticated actor in this workspace.
     /// Automatically rolls back if the command returns `Write::Refused`.
     pub async fn claim_blob(
@@ -1891,6 +1907,12 @@ fn verify_fence_evidence(
             continue;
         }
         if let Some((parent_tbl, fk_col)) = fence.parent {
+            // An insert using `.child_of(fk_col)` into a parent row created in this same
+            // uncommitted transaction is verified against `self.issued` in `execute()`;
+            // no other transaction can observe the brand-new parent row until commit.
+            if plan.operation == "insert" && plan.child_of == Some((parent_tbl, fk_col)) {
+                continue;
+            }
             let parent_id =
                 serde_json::from_value::<Uuid>(values[fk_col].clone()).map_err(|_| {
                     format!(

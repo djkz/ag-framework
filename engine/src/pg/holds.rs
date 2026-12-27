@@ -293,6 +293,19 @@ pub(super) fn check_fences(
                         )
                         .into());
                     }
+                    // Inserting a child into a newly-created parent row in the same uncommitted
+                    // transaction (`.child_of(fk_col)` backed by an earlier `insert` into `parent_tbl`)
+                    // is exclusive under MVCC — no concurrent writer can observe `parent_id` yet.
+                    let inserts_into_new_parent = write_stmt.operation == "insert"
+                        && write_stmt.child_of == Some((parent_tbl, fk_col))
+                        && contract.statements[..write_idx].iter().any(|s| {
+                            s.across == write_stmt.across
+                                && s.operation == "insert"
+                                && s.table == parent_tbl
+                        });
+                    if inserts_into_new_parent {
+                        continue;
+                    }
                     let parent_idx = contract.statements[..write_idx].iter().position(|s| {
                         s.across == write_stmt.across
                             && matches!(s.operation, "lock" | "lock_many")

@@ -198,6 +198,37 @@ impl pg::Storage for StagedBlobId {
     }
 }
 
+/// Distinct identity of an admitted workspace target. Never interchangeable
+/// with bare `Uuid` or actor identities.
+#[cfg_attr(not(target_arch = "wasm32"), derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TargetId(Uuid);
+impl TargetId {
+    pub const fn new(id: Uuid) -> Self {
+        Self(id)
+    }
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+    /// Derive the domain key for a target-scoped singleton table from this workspace target.
+    pub fn singleton_key<K: From<Uuid>>(self) -> K {
+        K::from(self.0)
+    }
+}
+impl From<TargetId> for Uuid {
+    fn from(id: TargetId) -> Self {
+        id.0
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl pg::Storage for TargetId {
+    type Stored = Uuid;
+    fn to_stored(&self) -> Result<Uuid, pg::Error> {
+        Ok(self.0)
+    }
+}
+
 /// Receipt returned by `POST /p/{alias}/{target}/blobs?policy={name}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedBlob {
