@@ -198,6 +198,36 @@ impl RowTypes {
                     format!("{view} does not return {name}, which its Rust row reads").into(),
                 );
             };
+            match column.sql {
+                "date" => {
+                    if !Brand::of::<crate::CivilDay>().accepts(brand.id) {
+                        let (view, sql, rust) = (view.name, column.sql, brand.rust);
+                        return Err(format!(
+                            "{view}.{name} is {sql}, which requires c1::CivilDay, got {rust}"
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+                "timestamp with time zone" => {
+                    if !Brand::of::<crate::Instant>().accepts(brand.id) {
+                        let (view, sql, rust) = (view.name, column.sql, brand.rust);
+                        return Err(format!(
+                            "{view}.{name} is {sql}, which requires c1::Instant, got {rust}"
+                        )
+                        .into());
+                    }
+                    continue;
+                }
+                "timestamp without time zone" => {
+                    let (view, sql, rust) = (view.name, column.sql, brand.rust);
+                    return Err(format!(
+                        "{view}.{name} is {sql} (unsupported; use date or timestamptz), got {rust}"
+                    )
+                    .into());
+                }
+                _ => {}
+            }
             let sample = match column.sql {
                 "boolean" => true.into(),
                 "integer" | "bigint" => 1.into(),
@@ -693,6 +723,55 @@ mod tests {
             row.covered(&[short::read_bills::BINDING], &["held"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn covered_checks_temporal_column_brands_explicitly() {
+        #[derive(
+            Copy, Clone, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+        )]
+        struct LogId(Uuid);
+        #[derive(crate::Keyed, serde::Serialize, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct TypedLog {
+            id: LogId,
+            day: crate::CivilDay,
+            recorded_at: Option<crate::Instant>,
+        }
+        #[derive(crate::Keyed, serde::Serialize, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct StringLog {
+            id: LogId,
+            day: String,
+            recorded_at: Option<String>,
+        }
+        mod good_view {
+            crate::pg_table!(view read_logs {
+                id: ("uuid", false, None),
+                day: ("date", false, None),
+                recorded_at: ("timestamp with time zone", false, None),
+            });
+        }
+        mod naive_ts_view {
+            crate::pg_table!(view read_logs {
+                id: ("uuid", false, None),
+                day: ("date", false, None),
+                recorded_at: ("timestamp without time zone", false, None),
+            });
+        }
+        RowTypes::of::<TypedLog>("logs")
+            .covered(&[good_view::read_logs::BINDING], &[])
+            .unwrap();
+        let err = RowTypes::of::<StringLog>("logs")
+            .covered(&[good_view::read_logs::BINDING], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires c1::CivilDay"), "{err}");
+        let err2 = RowTypes::of::<TypedLog>("logs")
+            .covered(&[naive_ts_view::read_logs::BINDING], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("timestamp without time zone"), "{err2}");
     }
     #[test]
     fn a_column_edit_writes_nothing_else() {

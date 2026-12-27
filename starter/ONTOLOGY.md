@@ -15,6 +15,12 @@
 |---|---|---|---|---|
 | `read_tasks` | list | `read` | workspace | `tasks` |
 
+## Lock Order
+
+Verified acyclic global row-lock order (compiled by `c1::pg::lock_order`; every command's `holds.rows` is a strict subsequence):
+
+`tasks`
+
 ## 3. Commands & Capabilities
 
 | Command | Result Relation | Guards / Probes | Writes | Holds |

@@ -120,12 +120,13 @@ pub(super) fn plan(contracts: &mut [Contract]) -> Result<(), Error> {
     for contract in contracts.iter_mut() {
         contract.holds = holds(&contract.statements, &absent, &sets);
     }
-    ordered(contracts.iter().map(|c| (c.action, &c.holds.rows[..])))
+    ordered(contracts.iter().map(|c| (c.action, &c.holds.rows[..]))).map(|_| ())
 }
 
-/// Verify that every action across multiple `Plan`s sharing one Postgres schema
-/// obeys a single global table lock order (preventing cross-surface deadlocks).
-pub fn check_plans(plans: &[&Plan]) -> Result<(), Error> {
+/// Compute one deterministic global topological table lock order across one or
+/// more `Plan`s sharing a Postgres schema, sorting all distinct `holds.rows`
+/// tables (including singletons) by `(transitive predecessor count, table_name)`.
+pub fn lock_order(plans: &[&Plan]) -> Result<Vec<Name>, Error> {
     ordered(
         plans
             .iter()
@@ -134,11 +135,21 @@ pub fn check_plans(plans: &[&Plan]) -> Result<(), Error> {
     )
 }
 
-fn ordered<'a>(actions: impl Iterator<Item = (Name, &'a [Name])>) -> Result<(), Error> {
+/// Verify that every action across multiple `Plan`s sharing one Postgres schema
+/// obeys a single global table lock order (preventing cross-surface deadlocks).
+pub fn check_plans(plans: &[&Plan]) -> Result<(), Error> {
+    lock_order(plans).map(|_| ())
+}
+
+fn ordered<'a>(actions: impl Iterator<Item = (Name, &'a [Name])>) -> Result<Vec<Name>, Error> {
+    let mut nodes = BTreeSet::<Name>::new();
     let mut before = BTreeMap::<(Name, Name), Name>::new();
     for (action, rows) in actions {
-        for (i, first) in rows.iter().enumerate() {
-            for second in &rows[i + 1..] {
+        for &table in rows {
+            nodes.insert(table);
+        }
+        for (i, &first) in rows.iter().enumerate() {
+            for &second in &rows[i + 1..] {
                 before.entry((first, second)).or_insert(action);
             }
         }
@@ -167,7 +178,15 @@ fn ordered<'a>(actions: impl Iterator<Item = (Name, &'a [Name])>) -> Result<(), 
             .into());
         }
         if found.is_empty() {
-            return Ok(());
+            let mut ranked: Vec<(usize, Name)> = nodes
+                .into_iter()
+                .map(|table| {
+                    let preds = before.keys().filter(|&&(_, dst)| dst == table).count();
+                    (preds, table)
+                })
+                .collect();
+            ranked.sort();
+            return Ok(ranked.into_iter().map(|(_, table)| table).collect());
         }
         before.extend(found);
     }
@@ -290,5 +309,29 @@ mod tests {
         );
         // No two of these disagree. The three together still can wait in a ring.
         assert!(check(&[("A", &["x", "y"]), ("B", &["y", "z"]), ("C", &["z", "x"])]).is_err());
+
+        // Topological sort includes singletons and guarantees every action's holds are a subsequence.
+        let order = check(&[
+            ("Solo", &["warehouses"]),
+            ("Sell", &["accounts", "terms", "deals"]),
+            ("Revise", &["accounts", "deals", "lines"]),
+        ])
+        .unwrap();
+        assert_eq!(
+            order,
+            vec!["accounts", "warehouses", "terms", "deals", "lines"]
+        );
+        for seq in [
+            &["warehouses"][..],
+            &["accounts", "terms", "deals"][..],
+            &["accounts", "deals", "lines"][..],
+        ] {
+            let mut pos = 0;
+            for table in seq {
+                let idx = order.iter().position(|t| t == table).unwrap();
+                assert!(idx >= pos, "{table} out of order in {order:?}");
+                pos = idx + 1;
+            }
+        }
     }
 }

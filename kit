@@ -77,7 +77,7 @@ case "${1:-}" in
   tmp=$(mktemp)
   created=no
   cleanup() {
-    rm -f "$tmp"
+    rm -f "$tmp" "${plan_tmp:-}" "${lock_tmp:-}" "${onto_tmp:-}"
     if [[ $created == yes ]]; then
       psql "$KIT_DB" -Xq -v ON_ERROR_STOP=1 -c "SET client_min_messages=warning; DROP SCHEMA IF EXISTS $schema CASCADE"
     fi
@@ -98,19 +98,19 @@ case "${1:-}" in
   fi
   if [[ $1 == db-check ]]; then
     plan_tmp=$(mktemp)
+    lock_tmp=$(mktemp)
     onto_tmp=$(mktemp)
-    "$base/kit" oracle "$app" --db >"$tmp" || { rm -f "$plan_tmp" "$onto_tmp"; cat "$tmp" >&2; exit 1; }
+    "$base/kit" oracle "$app" --db >"$tmp" || { cat "$tmp" >&2; exit 1; }
     "target/debug/$app" --plan >"$plan_tmp"
-    env -u NODE_OPTIONS bun engine/ui/ontology.mjs "$app" "$tmp" "$plan_tmp" >"$onto_tmp"
+    "target/debug/$app" --lock-order >"$lock_tmp"
+    env -u NODE_OPTIONS bun engine/ui/ontology.mjs "$app" "$tmp" "$plan_tmp" --lock-order "$lock_tmp" >"$onto_tmp"
     ontology="$src/ONTOLOGY.md"
     if [[ ${3:-} == --write ]]; then
       cp "$onto_tmp" "$ontology"
     elif [[ -f "$ontology" ]] && ! diff -u "$ontology" "$onto_tmp"; then
-      rm -f "$plan_tmp" "$onto_tmp"
       echo "Stale ontology. Run ./kit db-check $app --write then inspect the diff." >&2
       exit 1
     fi
-    rm -f "$plan_tmp" "$onto_tmp"
     echo 'Migrations, generated bindings, ontology and Oracle catalog passed.'
   fi ;;
  build)

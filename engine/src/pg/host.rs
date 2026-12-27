@@ -849,6 +849,14 @@ where
             println!("{output}");
             return;
         }
+        Some("--lock-order") => {
+            let order = super::lock_order(&[&plan]).unwrap_or_else(|error| {
+                eprintln!("Invalid lock order: {error}");
+                std::process::exit(1);
+            });
+            println!("{}", serde_json::to_string(&order).unwrap());
+            return;
+        }
         Some("--oracle-db") => {
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()

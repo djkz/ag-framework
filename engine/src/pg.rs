@@ -47,7 +47,7 @@ mod holds;
 mod trace;
 mod writes;
 pub use grant::{Admission, Declaration, FactSet, Grant, Guard, Load, Probe, Statements};
-pub use holds::{Holds, check_plans};
+pub use holds::{Holds, check_plans, lock_order};
 pub use writes::{Compiled, Match, Statement, ValueOf};
 
 /// A conditional write can still lose its version check after admission.

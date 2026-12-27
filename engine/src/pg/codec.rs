@@ -1,10 +1,122 @@
 //! Native binary PostgreSQL row decoder. Reads typed columns directly over the
 //! wire without `to_jsonb`, `jsonb_build_object`, `jsonb_agg`, or SQL wrappers.
-use super::Error;
+use super::{Error, Storage};
+use bytes::BytesMut;
 use serde_json::{Map, Number, Value};
 use tokio_postgres::Row;
-use tokio_postgres::types::{FromSql, Kind, Type};
+use tokio_postgres::types::{FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 use uuid::Uuid;
+
+const PG_EPOCH_DATE: chrono::NaiveDate = match chrono::NaiveDate::from_ymd_opt(2000, 1, 1) {
+    Some(d) => d,
+    None => unreachable!(),
+};
+
+fn pg_epoch_utc() -> chrono::DateTime<chrono::Utc> {
+    PG_EPOCH_DATE
+        .and_hms_opt(0, 0, 0)
+        .expect("2000-01-01T00:00:00Z")
+        .and_utc()
+}
+
+impl Storage for crate::CivilDay {
+    type Stored = Self;
+    fn to_stored(&self) -> Result<Self, Error> {
+        Ok(*self)
+    }
+}
+
+impl ToSql for crate::CivilDay {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let days = i32::try_from(
+            self.as_naive()
+                .signed_duration_since(PG_EPOCH_DATE)
+                .num_days(),
+        )
+        .map_err(|_| "CivilDay out of PostgreSQL DATE range")?;
+        out.extend_from_slice(&days.to_be_bytes());
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+    to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for crate::CivilDay {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let bytes: [u8; 4] = raw
+            .try_into()
+            .map_err(|_| "invalid PostgreSQL DATE binary length")?;
+        let days = i32::from_be_bytes(bytes);
+        if days == i32::MIN || days == i32::MAX {
+            return Err("PostgreSQL DATE infinity is unsupported".into());
+        }
+        let date = PG_EPOCH_DATE
+            .checked_add_signed(chrono::TimeDelta::days(i64::from(days)))
+            .ok_or("PostgreSQL DATE out of range")?;
+        Self::from_naive(date).map_err(Into::into)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+}
+
+impl Storage for crate::Instant {
+    type Stored = Self;
+    fn to_stored(&self) -> Result<Self, Error> {
+        Ok(*self)
+    }
+}
+
+impl ToSql for crate::Instant {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let micros = self
+            .as_utc()
+            .signed_duration_since(pg_epoch_utc())
+            .num_microseconds()
+            .ok_or("Instant out of PostgreSQL TIMESTAMPTZ range")?;
+        out.extend_from_slice(&micros.to_be_bytes());
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMPTZ
+    }
+    to_sql_checked!();
+}
+
+impl<'a> FromSql<'a> for crate::Instant {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let bytes: [u8; 8] = raw
+            .try_into()
+            .map_err(|_| "invalid PostgreSQL TIMESTAMPTZ binary length")?;
+        let micros = i64::from_be_bytes(bytes);
+        if micros == i64::MIN || micros == i64::MAX {
+            return Err("PostgreSQL TIMESTAMPTZ infinity is unsupported".into());
+        }
+        let dt = pg_epoch_utc()
+            .checked_add_signed(chrono::TimeDelta::microseconds(micros))
+            .ok_or("PostgreSQL TIMESTAMPTZ out of range")?;
+        Self::from_utc(dt).map_err(Into::into)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMPTZ
+    }
+}
 
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
@@ -245,6 +357,8 @@ fn cell_to_json(row: &Row, idx: usize, ty: &Type, name: &str) -> Result<Value, E
                     )
                 })
         }
+        Type::DATE => serde_json::to_value(row.try_get::<_, Option<crate::CivilDay>>(idx)?)?,
+        Type::TIMESTAMPTZ => serde_json::to_value(row.try_get::<_, Option<crate::Instant>>(idx)?)?,
         Type::JSON | Type::JSONB => row.try_get::<_, Option<Value>>(idx)?.unwrap_or(Value::Null),
         _ => match ty.kind() {
             Kind::Enum(_) => row
@@ -371,5 +485,64 @@ mod tests {
             PgEnumArray::from_sql(&Type::TEXT_ARRAY, &raw).unwrap().0,
             vec![Some("herbicide".to_owned()), Some("seed".to_owned())]
         );
+    }
+
+    #[test]
+    fn civil_day_and_instant_pg_binary_wire_codec_is_strict() {
+        // CivilDay accepts ONLY DATE
+        assert!(<crate::CivilDay as ToSql>::accepts(&Type::DATE));
+        assert!(<crate::CivilDay as FromSql>::accepts(&Type::DATE));
+        assert!(!<crate::CivilDay as ToSql>::accepts(&Type::TEXT));
+        assert!(!<crate::CivilDay as ToSql>::accepts(&Type::TIMESTAMPTZ));
+        assert!(!<crate::CivilDay as FromSql>::accepts(&Type::TIMESTAMP));
+
+        // Instant accepts ONLY TIMESTAMPTZ (rejects TIMESTAMP without tz and DATE)
+        assert!(<crate::Instant as ToSql>::accepts(&Type::TIMESTAMPTZ));
+        assert!(<crate::Instant as FromSql>::accepts(&Type::TIMESTAMPTZ));
+        assert!(!<crate::Instant as ToSql>::accepts(&Type::TIMESTAMP));
+        assert!(!<crate::Instant as FromSql>::accepts(&Type::TIMESTAMP));
+        assert!(!<crate::Instant as ToSql>::accepts(&Type::DATE));
+
+        // Round trip pre-1970, pre-2000, leap day, and post-2000 dates
+        for iso in [
+            "0001-01-01",
+            "1969-12-31",
+            "2000-01-01",
+            "2024-02-29",
+            "9999-12-31",
+        ] {
+            let day: crate::CivilDay = iso.parse().unwrap();
+            let mut buf = BytesMut::new();
+            day.to_sql_checked(&Type::DATE, &mut buf).unwrap();
+            let decoded = crate::CivilDay::from_sql(&Type::DATE, &buf).unwrap();
+            assert_eq!(decoded, day);
+        }
+        // Reject PostgreSQL DATE +/-infinity and year <= 0 / > 9999
+        for raw_days in [i32::MIN, i32::MAX, -730_485, 2_921_940] {
+            let raw = raw_days.to_be_bytes();
+            assert!(
+                crate::CivilDay::from_sql(&Type::DATE, &raw).is_err(),
+                "should reject out-of-range PG date {raw_days}"
+            );
+        }
+
+        // Round trip negative epoch (pre-1970) and microsecond instants
+        for iso in [
+            "1969-12-31T23:59:59.500000Z",
+            "2000-01-01T00:00:00.000000Z",
+            "2026-01-15T05:59:59.999999Z",
+            "2026-07-15T05:00:00.000001Z",
+        ] {
+            let inst: crate::Instant = iso.parse().unwrap();
+            let mut buf = BytesMut::new();
+            inst.to_sql_checked(&Type::TIMESTAMPTZ, &mut buf).unwrap();
+            let decoded = crate::Instant::from_sql(&Type::TIMESTAMPTZ, &buf).unwrap();
+            assert_eq!(decoded, inst);
+        }
+        // Reject PostgreSQL TIMESTAMPTZ +/-infinity
+        for raw_us in [i64::MIN, i64::MAX] {
+            let raw = raw_us.to_be_bytes();
+            assert!(crate::Instant::from_sql(&Type::TIMESTAMPTZ, &raw).is_err());
+        }
     }
 }

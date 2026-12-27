@@ -41,6 +41,30 @@ pub mod form;
 pub mod fsm;
 pub use c1_derive::{Editors, FormFields};
 pub mod input;
+/// Generate paired RAM (`Inputs`) and native PG (`statements!` + `Load`) fact selectors
+/// from one ordered declaration while keeping admission policies and writes explicit.
+///
+/// Swapping an incompatible key type into a `many(...)` selector fails to compile with `E0277`:
+///
+/// ```compile_fail,E0277
+/// use serde::{Deserialize, Serialize};
+/// use uuid::Uuid;
+/// #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+/// struct WarehouseId(Uuid);
+/// #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+/// struct ParcelId(Uuid);
+/// #[derive(Clone, PartialEq, Serialize, Deserialize, c1::Keyed)]
+/// struct Warehouse { id: WarehouseId }
+/// struct Book { warehouses: c1::Rows<Warehouse> }
+/// struct Cmd { parcel_id: ParcelId }
+/// c1::facts! {
+///     pub BadFacts for Cmd in Book => bad_steps(BadSteps) {
+///         warehouses: Warehouse = many(warehouses, |c| [c.parcel_id]);
+///     }
+/// }
+/// fn main() {}
+/// ```
+pub use c1_derive::facts;
 pub use c1_derive::{Actions, Edits, Inserted, Versioned};
 #[doc(hidden)]
 pub use design::Flatten;
@@ -54,6 +78,8 @@ pub use operation::{
 };
 mod policy;
 pub use policy::{Action, Asks, Permissions, Policy, Reach, Steps, Transitions};
+mod time;
+pub use time::{CivilDay, Instant};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoAction {}

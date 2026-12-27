@@ -78,12 +78,13 @@ macro_rules! persist {
 /// The fields provide assignments by name, never by argument position.
 #[macro_export]
 macro_rules! statements {
-    ($vis:vis enum $name:ident { $(@inputs $facts:ident)? $(@guards $model:ident { $($guard:ident:$row:ty),+ $(,)? })? $($step:ident { $($k:ident: $ty:ty),* $(,)? } => $stmt:expr),+ $(,)? }) => {
+    ($vis:vis enum $name:ident { $(@inputs $facts:ident)? $(@guards $model:ident { $($guard:ident:$row:ty),+ $(,)? })? $(@generated_probes $generated_probes:literal)? $($step:ident { $($k:ident: $ty:ty),* $(,)? } => $stmt:expr),+ $(,)? }) => {
         #[derive(serde::Serialize)]
         #[serde(untagged)]
         $vis enum $name { $($step { $($k:$ty),* }),+ }
         impl $crate::pg::Statements for $name {
             type Inputs = ($($crate::pg::FactSet<$facts>,)? $($($row,)+)?);
+            $(const GENERATED_PROBES: ::core::option::Option<usize> = ::core::option::Option::Some($generated_probes);)?
             $(fn inputs() -> Option<&'static str> { Some(std::any::type_name::<$facts>()) })?
             $(fn guards() -> Vec<$crate::pg::Guard> {
                 vec![$($crate::pg::Guard::of::<$model,$row>(stringify!($guard))),+]
@@ -109,6 +110,7 @@ macro_rules! statements {
 pub type Declaration = (&'static str, Vec<Parameter>, Statement);
 pub trait Statements: Serialize + Send + Sync + 'static {
     type Inputs;
+    const GENERATED_PROBES: Option<usize> = None;
     fn inputs() -> Option<&'static str> {
         None
     }
@@ -736,6 +738,7 @@ pub struct Probe<'a, 'db, M, C> {
     admission: &'a Admission<'a, 'db>,
     keys: Vec<(Uuid, crate::policy::RowKey)>,
     across_targets: Vec<(&'static str, &'static str, Uuid)>,
+    last_step: Option<usize>,
     probed: bool,
     missed: bool,
     marker: std::marker::PhantomData<(M, C)>,
@@ -761,6 +764,7 @@ impl Admission<'_, '_> {
             // The row it changes is already held. Further facts can be optional.
             probed: self.guards.len() > 1,
             missed: false,
+            last_step: None,
             admission: self,
             keys: Default::default(),
             across_targets: Default::default(),
@@ -779,23 +783,32 @@ impl Admission<'_, '_> {
         self.across_targets.extend(across_targets);
         Ok((facts, missed || !probed))
     }
-    fn statement<K: 'static>(
+    fn statement_indexed<K: 'static>(
         &self,
         step: &impl Statements,
         allowed: &[&str],
-    ) -> Result<&Compiled, Error> {
+    ) -> Result<(usize, &Compiled), Error> {
         let name = step.step();
-        let plan = self
+        let (idx, plan) = self
             .contract
             .statements
             .iter()
-            .find(|x| x.step == name)
+            .enumerate()
+            .find(|(_, x)| x.step == name)
             .ok_or("Unregistered step")?;
         if !allowed.contains(&plan.operation) {
             return Err(format!("Wrong operation for {}", plan.step).into());
         }
         plan.check_output::<K>()?;
-        Ok(plan)
+        Ok((idx, plan))
+    }
+    fn statement<K: 'static>(
+        &self,
+        step: &impl Statements,
+        allowed: &[&str],
+    ) -> Result<&Compiled, Error> {
+        self.statement_indexed::<K>(step, allowed)
+            .map(|(_, plan)| plan)
     }
     fn resolve_target<'a>(
         &'a self,
@@ -912,10 +925,37 @@ impl Admission<'_, '_> {
         Ok(result?)
     }
 }
+fn check_monotonic_probe_step(
+    action: &str,
+    statements: &[Compiled],
+    last_step: &mut Option<usize>,
+    idx: usize,
+) -> Result<(), Error> {
+    if let Some(prev) = *last_step
+        && idx < prev
+    {
+        return Err(format!(
+            "{action}: probe step `{}` ran after `{}` (backward lock order)",
+            statements[idx].step, statements[prev].step
+        )
+        .into());
+    }
+    *last_step = Some(idx);
+    Ok(())
+}
+
 impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
     /// Authenticated actor for the current transaction.
     pub fn actor(&self) -> Uuid {
         self.admission.scope.actor
+    }
+    fn record_step(&mut self, idx: usize) -> Result<(), Error> {
+        check_monotonic_probe_step(
+            self.admission.contract.action,
+            &self.admission.contract.statements,
+            &mut self.last_step,
+            idx,
+        )
     }
     /// Verify every non-`may_be_absent` field of `T` is actually projected by the
     /// locked query, so an omitted nullable column can never silently read as empty.
@@ -947,7 +987,10 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         &mut self,
         step: C::Steps,
     ) -> Result<Option<T>, Error> {
-        let plan = self.admission.statement::<T::Key>(&step, &["lock"])?;
+        let (idx, plan) = self
+            .admission
+            .statement_indexed::<T::Key>(&step, &["lock"])?;
+        self.record_step(idx)?;
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
@@ -997,7 +1040,10 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         &mut self,
         step: C::Steps,
     ) -> Result<Vec<T>, Error> {
-        let plan = self.admission.statement::<T::Key>(&step, &["lock_many"])?;
+        let (idx, plan) = self
+            .admission
+            .statement_indexed::<T::Key>(&step, &["lock_many"])?;
+        self.record_step(idx)?;
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
@@ -1054,7 +1100,10 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         &mut self,
         step: C::Steps,
     ) -> Result<Vec<T>, Error> {
-        let plan = self.admission.statement::<T::Key>(&step, &["lock_under"])?;
+        let (idx, plan) = self
+            .admission
+            .statement_indexed::<T::Key>(&step, &["lock_under"])?;
+        self.record_step(idx)?;
         Self::check_locked_fields::<T>(plan)?;
         let params = step.pg_params()?;
         let values = serde_json::to_value(step)?;
@@ -1099,7 +1148,8 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         Ok(rows)
     }
     pub async fn exists(&mut self, step: C::Steps) -> Result<bool, Error> {
-        let plan = self.admission.statement::<()>(&step, &["exists"])?;
+        let (idx, plan) = self.admission.statement_indexed::<()>(&step, &["exists"])?;
+        self.record_step(idx)?;
         let params = step.pg_params()?;
         let found = self
             .admission
@@ -1115,6 +1165,23 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
             .try_get(0)?;
         self.probed = true;
         Ok(found)
+    }
+}
+impl<M: Store, C: Persist<M>> Grant<'_, '_, M, C> {
+    /// Return the admission transaction's single consistent UTC instant and
+    /// business civil day in `M::BUSINESS_TIMEZONE` (`transaction_timestamp()`).
+    pub async fn posting_time(&self) -> Result<(crate::Instant, crate::CivilDay), Error> {
+        let row = self
+            .admission
+            .db
+            .query_one(
+                "SELECT transaction_timestamp(), (transaction_timestamp() AT TIME ZONE $1)::date",
+                &[&M::BUSINESS_TIMEZONE],
+            )
+            .await?;
+        let instant: crate::Instant = row.try_get(0)?;
+        let day: crate::CivilDay = row.try_get(1)?;
+        Ok((instant, day))
     }
 }
 impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
@@ -1242,6 +1309,38 @@ mod tests {
         assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_a, held(1))]).is_ok());
         // Cross-target isolation: holding item 1 in ws_b + item 2 in ws_a MUST NOT allow item 1 in ws_a!
         assert!(same_rows(&note, &args, ws_a, &[(ws_a, held(2)), (ws_b, held(1))]).is_err());
+    }
+
+    #[test]
+    fn probe_step_index_allows_forward_and_contiguous_batches_but_rejects_backward_moves() {
+        let mut s0 = Statement::lock("recipe_specs", ["id"])
+            .compile(&["id"], None, None)
+            .unwrap();
+        s0.step = "LockRecipe";
+        let mut s1 = Statement::lock_under("recipe_components", "recipe_id", ["id"])
+            .compile(&["recipe_id"], None, None)
+            .unwrap();
+        s1.step = "LockComponents";
+        let mut s2 = Statement::lock_many("sale_catalog_items", ["id"])
+            .compile(&["ids"], None, None)
+            .unwrap();
+        s2.step = "LockItems";
+        let stmts = [s0, s1, s2];
+
+        let mut last = None;
+        check_monotonic_probe_step("RecordProductionRun", &stmts, &mut last, 0).unwrap();
+        // Contiguous repeat of the same step (parent batch loop) is allowed.
+        check_monotonic_probe_step("RecordProductionRun", &stmts, &mut last, 1).unwrap();
+        check_monotonic_probe_step("RecordProductionRun", &stmts, &mut last, 1).unwrap();
+        check_monotonic_probe_step("RecordProductionRun", &stmts, &mut last, 2).unwrap();
+        // Backward move back to an earlier step is rejected.
+        let err = check_monotonic_probe_step("RecordProductionRun", &stmts, &mut last, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("LockRecipe") && err.contains("LockItems") && err.contains("backward"),
+            "{err}"
+        );
     }
 
     #[allow(dead_code)]
@@ -1494,6 +1593,32 @@ mod tests {
                 }
             }
         );
+
+        // 6. Probe declared after @generated_probes prefix MUST fail Plan::compile.
+        across_harness!(
+            probe_in_generated_tail,
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @generated_probes 1
+                    Link { id: LinkId } => grower_links::lock(&[grower_links::id, grower_links::seller]),
+                    SneakyProbe { id: DealId } => deals::lock(&[deals::id]),
+                    UpdateDeal { id: DealId, state: String } => deals::update().from_the_row(),
+                }
+            }
+        );
+
+        #[test]
+        fn generated_probes_rejects_probe_in_write_tail() {
+            let err = Plan::compile::<probe_in_generated_tail::Book>()
+                .err()
+                .expect("probe after @generated_probes prefix must fail")
+                .to_string();
+            assert!(
+                err.contains("SneakyProbe") && err.contains("write-only"),
+                "{err}"
+            );
+        }
 
         #[test]
         fn across_enforces_targets_fk_and_prior_crossing_lock_at_compile_time() {

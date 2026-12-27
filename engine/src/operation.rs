@@ -319,6 +319,9 @@ pub struct Contract {
     pub(crate) protocols: fn() -> Result<Vec<crate::fsm::Report>, String>,
     #[serde(skip)]
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) generated_probes: Option<usize>,
+    #[serde(skip)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) declarations: fn() -> Vec<crate::pg::Declaration>,
     #[serde(skip)]
     #[cfg(not(target_arch = "wasm32"))]
@@ -356,6 +359,29 @@ impl Contract {
                 "{}: lock and exists steps require @inputs and vice versa",
                 self.action
             ));
+        }
+        if let Some(count) = self.generated_probes {
+            if declarations.len() < count {
+                return Err(format!(
+                    "{}: expected at least {count} generated probe declarations, found {}",
+                    self.action,
+                    declarations.len()
+                ));
+            }
+            for (i, (step, _, stmt)) in declarations.iter().enumerate() {
+                if i < count && !stmt.probe() {
+                    return Err(format!(
+                        "{}.{step}: generated probe prefix requires a probe statement",
+                        self.action
+                    ));
+                }
+                if i >= count && stmt.probe() {
+                    return Err(format!(
+                        "{}.{step}: c1::facts! tail must be write-only (cannot declare probe after generated prefix)",
+                        self.action
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -411,6 +437,7 @@ impl Contract {
             trace_inputs: T::trace_inputs,
             traces: vec![],
             guards: <T::Change as Persist<M>>::Steps::guards,
+            generated_probes: <T::Change as Persist<M>>::Steps::GENERATED_PROBES,
             declarations: <T::Change as Persist<M>>::Steps::declarations,
             statements: vec![],
             holds: Default::default(),

@@ -9,11 +9,13 @@ check-mounts=["web-sys/console"]
 mcp=["dep:rmcp"]
 [dependencies]
 c1-derive={path="derive"}
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 serde.workspace=true
 serde_json.workspace=true
 uuid.workspace=true
 futures-util="0.3"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bytes = "1"
 tokio-postgres.workspace=true
 schemars.workspace=true
 tokio={version="1", features=["rt-multi-thread","macros","net","sync","time","process","io-util"]}
@@ -38,4 +40,3 @@ web-sys = {version="0.3", features=["Window","Location","Document","UrlSearchPar
 syn = { version = "2", features = ["full","visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
-chrono = { version="0.4", default-features=false }

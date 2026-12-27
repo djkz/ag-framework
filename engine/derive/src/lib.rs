@@ -441,8 +441,16 @@ pub fn replicated(tokens: TokenStream) -> TokenStream {
 }
 
 mod edits;
+mod facts;
 mod form;
 mod store;
+
+/// Generate paired RAM (`Inputs`) and native PG (`statements!` + `Load`) fact selectors
+/// from one ordered declaration. Keeps admission policies and writes explicit.
+#[proc_macro]
+pub fn facts(tokens: TokenStream) -> TokenStream {
+    facts::expand(tokens).unwrap_or_else(|e| e.into_compile_error().into())
+}
 /// Give each marked column its own edit, conflict check and undo.
 #[proc_macro_derive(Edits, attributes(edits, edit))]
 pub fn edits(tokens: TokenStream) -> TokenStream {

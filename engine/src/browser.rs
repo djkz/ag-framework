@@ -4,7 +4,7 @@ mod replica;
 mod trace;
 mod value;
 use crate::*;
-pub use editor::{CommandForm, Controls, Editor, FieldsEditor, guard_insert};
+pub use editor::{CommandForm, Controls, DirectSubmit, Editor, FieldsEditor, guard_insert};
 use leptos::prelude::*;
 use replica::{Replica, Status};
 pub use trace::page as trace_page;

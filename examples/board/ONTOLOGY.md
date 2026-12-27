@@ -16,6 +16,12 @@
 |---|---|---|---|---|
 | `read_cards` | list | `read` | workspace | `actors`, `card_entries`, `cards` |
 
+## Lock Order
+
+Verified acyclic global row-lock order (compiled by `c1::pg::lock_order`; every command's `holds.rows` is a strict subsequence):
+
+`cards`
+
 ## 3. Commands & Capabilities
 
 | Command | Result Relation | Guards / Probes | Writes | Holds |

@@ -391,6 +391,20 @@ impl<C: Column> Query<C> {
 use super::{Compiled, Contract, Store};
 use tokio_postgres::types::Type;
 
+fn is_civil_day_param(type_id: std::any::TypeId) -> bool {
+    use std::any::TypeId;
+    super::Brand::of::<crate::CivilDay>().accepts(type_id)
+        || type_id == TypeId::of::<crate::Checked<crate::CivilDay>>()
+        || type_id == TypeId::of::<crate::Checked<Option<crate::CivilDay>>>()
+}
+
+fn is_instant_param(type_id: std::any::TypeId) -> bool {
+    use std::any::TypeId;
+    super::Brand::of::<crate::Instant>().accepts(type_id)
+        || type_id == TypeId::of::<crate::Checked<crate::Instant>>()
+        || type_id == TypeId::of::<crate::Checked<Option<crate::Instant>>>()
+}
+
 fn binding(schema: &[Binding], name: &str) -> Result<Binding, Error> {
     schema
         .iter()
@@ -442,6 +456,30 @@ fn check_parameters(schema: &[Binding], s: &Compiled) -> Result<(), Error> {
             }
             if p.nullable && c.required {
                 return Err(format!("{} cannot supply NULL to {}.{column}", p.rust, t.name).into());
+            }
+            match c.sql {
+                "date" if !is_civil_day_param(p.type_id) => {
+                    return Err(format!(
+                        "{} cannot bind {}.{column} (date requires c1::CivilDay)",
+                        p.rust, t.name
+                    )
+                    .into());
+                }
+                "timestamp with time zone" if !is_instant_param(p.type_id) => {
+                    return Err(format!(
+                        "{} cannot bind {}.{column} (timestamptz requires c1::Instant)",
+                        p.rust, t.name
+                    )
+                    .into());
+                }
+                "timestamp without time zone" => {
+                    return Err(format!(
+                        "{}.{column} uses unsupported timestamp without time zone; use date or timestamptz",
+                        t.name
+                    )
+                    .into());
+                }
+                _ => {}
             }
         }
     }
@@ -552,10 +590,32 @@ pub(super) async fn verify(
                     .find(|(_, c)| c.name == column)
                     .ok_or_else(|| format!("Missing {}.{column}", s.table))?;
                 let accepts = if ids { p.element_accepts } else { p.accepts };
-                if !Type::from_oid(*oid).is_some_and(|t| accepts(&t)) {
+                let pg_type = Type::from_oid(*oid);
+                if !pg_type.as_ref().is_some_and(accepts) {
                     return Err(format!(
                         "{}.{}: {} cannot bind {}.{column} ({})",
                         action.action, s.step, p.rust, s.table, c.sql
+                    )
+                    .into());
+                }
+                if pg_type == Some(Type::DATE) && !is_civil_day_param(p.type_id) {
+                    return Err(format!(
+                        "{}.{}: {}.{column} (date) requires c1::CivilDay, got {}",
+                        action.action, s.step, s.table, p.rust
+                    )
+                    .into());
+                }
+                if pg_type == Some(Type::TIMESTAMPTZ) && !is_instant_param(p.type_id) {
+                    return Err(format!(
+                        "{}.{}: {}.{column} (timestamptz) requires c1::Instant, got {}",
+                        action.action, s.step, s.table, p.rust
+                    )
+                    .into());
+                }
+                if pg_type == Some(Type::TIMESTAMP) {
+                    return Err(format!(
+                        "{}.{}: {}.{column} uses unsupported timestamp without time zone",
+                        action.action, s.step, s.table
                     )
                     .into());
                 }
@@ -595,6 +655,69 @@ mod tests {
         );
         step.parameters = vec![Parameter::of::<Vec<uuid::Uuid>>("ids")];
         check_parameters(&[items::BINDING], &step).unwrap();
+    }
+
+    #[test]
+    fn temporal_columns_require_civil_day_and_instant_brands() {
+        crate::pg_table!(table events {
+            id: ("uuid", true, None),
+            day: ("date", true, None),
+            recorded_at: ("timestamp with time zone", false, None),
+            legacy_ts: ("timestamp without time zone", false, None),
+        });
+        // DATE requires c1::CivilDay
+        let mut step = Statement::from(events::insert())
+            .compile(&["day"], None, None)
+            .unwrap();
+        step.parameters = vec![Parameter::of::<String>("day")];
+        assert!(
+            check_parameters(&[events::BINDING], &step)
+                .unwrap_err()
+                .to_string()
+                .contains("date requires c1::CivilDay")
+        );
+        step.parameters = vec![Parameter::of::<crate::Instant>("day")];
+        assert!(
+            check_parameters(&[events::BINDING], &step)
+                .unwrap_err()
+                .to_string()
+                .contains("date requires c1::CivilDay")
+        );
+        step.parameters = vec![Parameter::of::<crate::CivilDay>("day")];
+        check_parameters(&[events::BINDING], &step).unwrap();
+
+        // TIMESTAMPTZ requires c1::Instant / Option<c1::Instant>
+        let mut step = Statement::from(events::insert())
+            .compile(&["recorded_at"], None, None)
+            .unwrap();
+        step.parameters = vec![Parameter::of::<Option<String>>("recorded_at")];
+        assert!(
+            check_parameters(&[events::BINDING], &step)
+                .unwrap_err()
+                .to_string()
+                .contains("timestamptz requires c1::Instant")
+        );
+        step.parameters = vec![Parameter::of::<Option<crate::CivilDay>>("recorded_at")];
+        assert!(
+            check_parameters(&[events::BINDING], &step)
+                .unwrap_err()
+                .to_string()
+                .contains("timestamptz requires c1::Instant")
+        );
+        step.parameters = vec![Parameter::of::<Option<crate::Instant>>("recorded_at")];
+        check_parameters(&[events::BINDING], &step).unwrap();
+
+        // TIMESTAMP without time zone is always rejected
+        let mut step = Statement::from(events::insert())
+            .compile(&["legacy_ts"], None, None)
+            .unwrap();
+        step.parameters = vec![Parameter::of::<Option<crate::Instant>>("legacy_ts")];
+        assert!(
+            check_parameters(&[events::BINDING], &step)
+                .unwrap_err()
+                .to_string()
+                .contains("timestamp without time zone")
+        );
     }
     #[test]
     fn pg_enum_parity_catches_missing_extra_and_unbound_enums() {

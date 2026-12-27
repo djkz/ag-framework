@@ -463,16 +463,48 @@ impl<M: Screen> Controls<M> {
     }
     /// Submit a one-shot command (such as claiming a freshly staged blob) directly
     /// through the live replica outbox without opening an interactive `Draft`.
-    /// Returns `true` if accepted into the outbox.
-    pub fn submit_command(self, command: M::Command) -> bool {
+    /// Evaluates local admission first so refusals are surfaced explicitly instead
+    /// of silently treated as queued.
+    #[cfg_attr(feature = "check-mounts", track_caller)]
+    pub fn submit_command(self, command: M::Command) -> DirectSubmit {
         let Some(target) = self.0.target else {
-            return false;
+            return DirectSubmit::Unavailable;
         };
-        !matches!(
-            self.0.submit(At { target, command }, false),
-            super::replica::Submitted::No
-        )
+        let check = self.0.model.with_untracked(|model| {
+            let Some(Resident::One(desk)) = model else {
+                return Err(DirectSubmit::Unavailable);
+            };
+            let offered = offer(&desk.model, &command);
+            match offered.presentation {
+                Presentation::Enabled => Ok(()),
+                Presentation::Disabled => Err(DirectSubmit::Refused(
+                    offered
+                        .refusal
+                        .as_ref()
+                        .map_or("Action refused.", M::refusal),
+                )),
+                Presentation::Hidden => Err(DirectSubmit::Unavailable),
+            }
+        });
+        if let Err(outcome) = check {
+            return outcome;
+        }
+        match self.0.submit(At { target, command }, false) {
+            super::replica::Submitted::Waiting(id) => DirectSubmit::Queued(id.0),
+            super::replica::Submitted::Shown => DirectSubmit::Applied,
+            super::replica::Submitted::Noted => DirectSubmit::Refused("Action refused."),
+            super::replica::Submitted::No => DirectSubmit::Unavailable,
+        }
     }
+}
+
+/// Outcome of a direct one-shot submission via `Controls::submit_command`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSubmit {
+    Queued(Uuid),
+    Applied,
+    Refused(&'static str),
+    Unavailable,
 }
 impl<M: Screen> CommandForm<M> {
     pub fn action_label(self) -> String {

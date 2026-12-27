@@ -19,6 +19,14 @@
 | `read_reservations` | list | `read` | own | `inbox`, `reservations` |
 | `read_stock` | list | `read` | workspace | `equipment`, `reservations`, `stock` |
 
+## Lock Order
+
+Verified acyclic global row-lock order (compiled by `c1::pg::lock_order`; every command's `holds.rows` is a strict subsequence):
+
+`stock` → `reservations`
+
+**Advisory name holds** (acquired first, in alphabetical order): `a new reservations`
+
 ## 3. Commands & Capabilities
 
 | Command | Result Relation | Guards / Probes | Writes | Holds |
