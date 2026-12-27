@@ -95,11 +95,15 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     enums: Vec<EnumBinding>,
     ports: Vec<PortSpec>,
-    workers: &'static [WorkerSpec],
+    pub(super) workers: &'static [WorkerSpec],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(super) outboxes: &'static [&'static str],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(super) fences: &'static [Fence],
     #[serde(skip)]
     schema: &'static [Binding],
     pub(super) identities: identity::Identities,
-    triggers: &'static [Trigger],
+    pub(super) triggers: &'static [Trigger],
     views: Vec<String>,
     workspace: &'static str,
     collection: Vec<&'static str>,
@@ -301,6 +305,9 @@ fn check_row<M: Store + Screen>(row: &RowTypes) -> Result<bool, Error> {
 }
 
 impl Plan {
+    pub(super) fn resource_name(&self) -> &'static str {
+        self.resource
+    }
     pub fn compile<M: Store + Screen>() -> Result<Self, Error> {
         let mut preview = None;
         let mut sources = std::collections::BTreeMap::new();
@@ -709,9 +716,28 @@ impl Plan {
                 );
             }
         }
+        if !(1..=300).contains(&M::SWEEP_SECS) {
+            return Err(format!(
+                "Store::SWEEP_SECS must be in 1..=300, got {}",
+                M::SWEEP_SECS
+            )
+            .into());
+        }
+        let _ = migrate::outbox_triggers_sql(M::OUTBOXES)?;
+        if !M::SCHEMA.is_empty() {
+            for &table in M::OUTBOXES {
+                if !M::SCHEMA.iter().any(|b| !b.view && b.name == table) {
+                    return Err(
+                        format!("Store::OUTBOXES declares unknown base table `{table}`").into(),
+                    );
+                }
+            }
+        }
+        holds::validate_fences(M::FENCES, M::SCHEMA)?;
         let ports = M::ports();
         port::validate_ports(&ports)?;
         port::validate_workers(M::WORKERS, M::SCHEMA, &ports)?;
+        holds::check_fences(&contracts, M::FENCES, M::TRIGGERS, M::WORKERS)?;
         let atoms = M::ATOMS
             .iter()
             .map(atom)
@@ -748,6 +774,8 @@ impl Plan {
             enums,
             ports,
             workers: M::WORKERS,
+            outboxes: M::OUTBOXES,
+            fences: M::FENCES,
             resource: M::NAME,
             schema: M::SCHEMA,
             triggers: M::TRIGGERS,
@@ -858,6 +886,12 @@ impl Plan {
         let mut properties = properties::inspect(&tx, &self.contracts).await?;
         for trigger in self.triggers {
             trigger.check(&tx).await?;
+        }
+        if !migrate::check_outbox_triggers(&*tx, self.outboxes).await? {
+            return Err(
+                "Outbox wake triggers are missing or drifted from Store::OUTBOXES. Run ./kit migrate."
+                    .into(),
+            );
         }
         // A trigger can take a name of its own, after the rows.
         let taken = tx

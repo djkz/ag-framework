@@ -1,7 +1,7 @@
 use super::trace;
 use crate::{
     delivery::Delivery,
-    outbox::{Entry, Outbox, same_slot},
+    outbox::{DirectTracker, Entry, Outbox, SubmissionState, same_slot},
     *,
 };
 use futures_util::{
@@ -74,6 +74,10 @@ pub struct Replica<M: Screen> {
     pub(super) aside: RwSignal<usize>,
     /// Monotonic invalidation counters for key-scoped on-demand relations.
     pub touched: RwSignal<std::collections::BTreeMap<String, u64>>,
+    /// Reactive tracking map for direct one-shot submissions (`Controls::submit_command`).
+    pub(super) submissions: RwSignal<std::collections::BTreeMap<Uuid, SubmissionState>>,
+    /// Private memory-only direct submission observation tracker.
+    tracker: StoredValue<DirectTracker<M>>,
     /// Unsaved text per value, over the value it started from.
     pub(super) typing: RwSignal<Vec<(M::Command, String)>>,
     pub(super) undo: RwSignal<Option<(RequestId, &'static str, M::Command)>>,
@@ -112,6 +116,8 @@ impl<M: Screen> Replica<M> {
             unread: RwSignal::new(0),
             aside: RwSignal::new(0),
             touched: RwSignal::new(std::collections::BTreeMap::new()),
+            submissions: RwSignal::new(std::collections::BTreeMap::new()),
+            tracker: StoredValue::new(DirectTracker::default()),
             typing: RwSignal::new(vec![]),
             undo: RwSignal::new(None),
             status: RwSignal::new(Status::Loading),
@@ -193,6 +199,8 @@ impl<M: Screen> Replica<M> {
         self.outbox.set_value(Default::default());
         self.aside.set(0);
         self.touched.set(std::collections::BTreeMap::new());
+        self.tracker.update_value(DirectTracker::clear);
+        self.submissions.set(std::collections::BTreeMap::new());
         self.refused.set(vec![]);
         self.typing.set(vec![]);
         self.undo.set(None);
@@ -291,8 +299,36 @@ impl<M: Screen> Replica<M> {
         if self.outbox.try_update_value(|o| o.confirm(Some(model))) == Some(true) {
             self.show();
             self.reconcile_editor();
+            self.reconcile_submissions();
         }
         true
+    }
+
+    fn sync_submissions(self) {
+        let next = self.tracker.with_value(|t| t.states().clone());
+        self.submissions.set(next);
+    }
+
+    fn reconcile_submissions(self) {
+        let changed = self.outbox.with_value(|o| {
+            let base = o.base();
+            self.tracker
+                .try_update_value(|t| t.reconcile(base))
+                .unwrap_or(false)
+        });
+        if changed {
+            self.sync_submissions();
+        }
+    }
+
+    pub(super) fn dismiss_submission(self, id: Uuid) {
+        if self
+            .tracker
+            .try_update_value(|t| t.dismiss(id))
+            .unwrap_or(false)
+        {
+            self.sync_submissions();
+        }
     }
 
     fn revoked(self) {
@@ -326,6 +362,8 @@ impl<M: Screen> Replica<M> {
                 .collect();
             // Another version of this page wrote the rest. Say so.
             self.unread.set(count - entries.len());
+            self.tracker.update_value(|t| t.restore_entries(&entries));
+            self.sync_submissions();
             self.outbox.set_value(Outbox::restore(entries));
             let asked = self
                 .outbox
@@ -488,18 +526,28 @@ impl<M: Screen> Replica<M> {
         }
     }
     pub fn act(self, command: At<M::Command>) {
-        self.submit(command, false);
+        self.submit_inner(command, false, false);
     }
     /// With `show` the editor closes, and a refusal comes back as a notice.
     pub(super) fn submit(self, command: At<M::Command>, show: bool) -> Submitted {
+        self.submit_inner(command, show, false)
+    }
+    /// Submit a direct one-shot command (`Controls::submit_command`) tracked by `Controls::track`.
+    pub(super) fn submit_direct(self, command: At<M::Command>) -> Submitted {
+        self.submit_inner(command, false, true)
+    }
+    fn submit_inner(self, command: At<M::Command>, show: bool, direct: bool) -> Submitted {
         if !self.accepts(show) {
             return Submitted::No;
         }
         let edit = command.command.clone();
-        let route = show.then(|| self.route.get_untracked());
+        let route = (!direct && show).then(|| self.route.get_untracked());
         let taken = self
             .outbox
-            .try_update_value(|o| o.submit(command, route).map(|e| (e.id, e.route.is_some())))
+            .try_update_value(|o| {
+                o.submit(command, route, direct)
+                    .map(|e| (e.id, e.route.is_some()))
+            })
             .unwrap();
         let (id, shown) = match taken {
             Ok(taken) => taken,
@@ -523,6 +571,10 @@ impl<M: Screen> Replica<M> {
             // A picker already shows the choice. Put the stored one back.
             self.model.notify();
             return Submitted::No;
+        }
+        if direct {
+            self.tracker.update_value(|t| t.register_pending(id.0));
+            self.sync_submissions();
         }
         self.settle_status();
         if shown {
@@ -674,9 +726,24 @@ impl<M: Screen> Replica<M> {
                         .outbox
                         .try_update_value(|o| o.committed(intent.id, version))
                         .flatten();
-                    if form.is_some() {
+                    if let Some((entry, change)) = form {
                         self.review.set(None);
-                        self.delivered(intent.id, &intent.command.command, receipt, version);
+                        if entry.direct {
+                            let waiting = self.outbox.with_value(|o| {
+                                let base = o.base();
+                                self.tracker
+                                    .try_update_value(|t| {
+                                        t.on_committed(entry.id.0, change, receipt, base)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                            self.sync_submissions();
+                            if waiting && self.draft.with_untracked(Option::is_none) {
+                                self.message.set("Committed, waiting for refresh".into());
+                            }
+                        } else {
+                            self.delivered(intent.id, &intent.command.command, receipt, version);
+                        }
                     }
                     self.show();
                     None
@@ -695,6 +762,7 @@ impl<M: Screen> Replica<M> {
                     self.outbox.update_value(|o| {
                         o.withdraw(intent.id);
                     });
+                    self.journal();
                     if let Some(stream) = self.stream.get_value() {
                         stream.abort();
                     }
@@ -764,6 +832,10 @@ impl<M: Screen> Replica<M> {
                 continue;
             }
             self.message.set(reason.into());
+            if entry.direct {
+                self.tracker.update_value(|t| t.on_refused(id.0, reason));
+                self.sync_submissions();
+            }
             if self.draft.try_update(|draft| {
                 let Some(d) = draft.as_mut().filter(|d| d.request == Some(id)) else {
                     return false;

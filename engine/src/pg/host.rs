@@ -779,6 +779,33 @@ async fn download_blob(
     }
 }
 
+/// Execute one short transaction calling `M::consume(&tx)` and commit on `Ok`.
+pub async fn consume_once<M: Store>() -> Result<Pass, Error> {
+    if !M::CONSUMES {
+        return Ok(Pass::Idle);
+    }
+    let mut db = connect().await?;
+    let tx = db.transaction().await?;
+    let pass = M::consume(&tx).await?;
+    tx.commit().await?;
+    Ok(pass)
+}
+
+/// Launch the trusted store's `Store::consume` wake/sweep loop in the background
+/// (for `app_router` integration tests). Returns a handle that can be aborted on drop.
+pub fn spawn_consumer<M: Store>() -> tokio::task::JoinHandle<()> {
+    let sweep = std::time::Duration::from_secs(u64::from(M::SWEEP_SECS.clamp(1, 300)));
+    tokio::spawn(async move {
+        if !M::CONSUMES {
+            return;
+        }
+        let _ = port::run_wake_loop(M::NAME, sweep, None::<fn()>, async || {
+            consume_once::<M>().await
+        })
+        .await;
+    })
+}
+
 /// Mount the core API routes (`/state`, `/read/{relation}`, `/blobs`) for embedding or testing.
 pub fn app_router<M: Store + Screen>(plan: Arc<Plan>, blobs: Arc<dyn BlobStore>) -> Router
 where
@@ -939,14 +966,26 @@ where
         format!("dist/{}", M::NAME)
     };
     let assets = Arc::new(Assets::load(&dir, css, console));
+    let kit_release = assets.release.clone();
+    let consumer_alive = Arc::new(std::sync::atomic::AtomicBool::new(!M::CONSUMES));
+    let kit_consumer_alive = consumer_alive.clone();
     let mut app = Router::new()
         .route(
             "/kit.css",
-            get(|| async {
-                (
-                    [("content-type", "text/css")],
-                    include_str!("../../ui/kit.css"),
-                )
+            get(move || {
+                let release = kit_release.clone();
+                let alive = kit_consumer_alive.clone();
+                async move {
+                    if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, PRIVATE, "").into_response();
+                    }
+                    let mut headers = release_header(&release);
+                    headers.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("text/css"),
+                    );
+                    (headers, include_str!("../../ui/kit.css")).into_response()
+                }
             }),
         )
         .route(
@@ -1004,6 +1043,44 @@ where
                     eprintln!("Cannot prepare projection: {error}");
                     std::process::exit(1);
                 }
+            }
+            let mut _consumer_handle = None;
+            if M::CONSUMES {
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+                let alive = consumer_alive.clone();
+                let sweep = std::time::Duration::from_secs(u64::from(M::SWEEP_SECS.clamp(1, 300)));
+                let handle = tokio::spawn(async move {
+                    struct ClearOnExit(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for ClearOnExit {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let _clear = ClearOnExit(alive.clone());
+                    let ready_alive = alive.clone();
+                    let res = port::run_wake_loop(
+                        M::NAME,
+                        sweep,
+                        Some(move || {
+                            ready_alive.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = ready_tx.send(());
+                        }),
+                        async || consume_once::<M>().await,
+                    )
+                    .await;
+                    if let Err(err) = res {
+                        eprintln!("Store consumer `{}` exited: {err}", M::NAME);
+                    }
+                });
+                if tokio::time::timeout(std::time::Duration::from_secs(15), ready_rx)
+                    .await
+                    .is_err()
+                {
+                    eprintln!("Store consumer `{}` did not become ready in time", M::NAME);
+                    handle.abort();
+                    std::process::exit(1);
+                }
+                _consumer_handle = Some(handle);
             }
             let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::default_dir());
             let feed = live::start(Some(blobs.clone()));

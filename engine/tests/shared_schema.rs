@@ -405,6 +405,7 @@ impl Store for OwnerBookV1 {
         writes: &["outbox_jobs"],
         ports: &["test.outbox"],
     }];
+    const OUTBOXES: &'static [&'static str] = &["outbox_jobs"];
 }
 
 // V2 drops `obsolete_shadow` (which had a dependent `read_obsolete_shadow` view in V1!).
@@ -462,6 +463,7 @@ impl Store for OwnerBookV2 {
     fn atom_grants() -> BTreeMap<String, String> {
         BTreeMap::from([("read".into(), "required".into())])
     }
+    const OUTBOXES: &'static [&'static str] = &["outbox_jobs"];
 }
 
 #[tokio::test]
@@ -519,6 +521,32 @@ async fn atomic_upgrade_drops_obsolete_views_and_drain_outbox_scopes_by_target()
             .unwrap()
             .get(0);
         assert!(!zombie_exists, "removed views must never persist as zombies");
+
+        // 2b. Verify engine-installed outbox wake trigger (`c1_outbox_outbox_jobs`),
+        //     catalog drift detection when disabled, and automatic re-derivation on migrate!
+        let trig_enabled: String = db
+            .query_one(
+                "SELECT g.tgenabled::text FROM pg_trigger g
+                 JOIN pg_class c ON c.oid = g.tgrelid
+                 WHERE c.relnamespace = current_schema()::regnamespace
+                   AND c.relname = 'outbox_jobs'
+                   AND g.tgname = 'c1_outbox_outbox_jobs'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(trig_enabled, "O", "c1_outbox_outbox_jobs must be enabled");
+        db.batch_execute("ALTER TABLE outbox_jobs DISABLE TRIGGER c1_outbox_outbox_jobs")
+            .await
+            .unwrap();
+        assert!(
+            c1::pg::current::<OwnerBookV2>().await.is_err(),
+            "current() must detect disabled outbox wake trigger"
+        );
+        let rederived = c1::pg::migrate::<OwnerBookV2>().await.unwrap();
+        assert!(rederived.is_empty());
+        c1::pg::current::<OwnerBookV2>().await.unwrap();
 
         // 3. Worker::drain_outbox enforces composite (target_id, id) + non-tx prepare + OutboxPhase!
         let ws: Uuid = db
@@ -679,6 +707,83 @@ for await (const line of console) {
         assert_eq!(phase_of(id_preflight).await, ("queued".into(), None));
         assert_eq!(phase_of(id_lost).await, ("uncertain".into(), None));
         assert_eq!(phase_of(id_suppress).await, ("suppressed".into(), None));
+
+        // 4. Verify `c1_outbox_outbox_jobs` wakes an idle `Worker::listen` on committed insert
+        //    (and NEVER on a rolled-back insert!).
+        let wake_target = ws;
+        let wake_job_id = Uuid::new_v4();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (woke_tx, mut woke_rx) = tokio::sync::mpsc::unbounded_channel::<Uuid>();
+        let worker_for_listen = Worker::for_store::<OwnerBookV1>("outbox_runner").unwrap();
+        let listen_thread = std::thread::spawn(move || {
+            let mut ready_tx = Some(ready_tx);
+            let _ = worker_for_listen.listen(
+                Some(move || {
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }),
+                async move |w| {
+                    let found: Option<Uuid> = w
+                        .tx(async move |tx| {
+                            let row = tx
+                                .query_opt(
+                                    "UPDATE outbox_jobs
+                                     SET phase = 'captured', receipt = 'woken'
+                                     WHERE target_id = $1 AND id = $2 AND phase = 'queued'
+                                     RETURNING id",
+                                    &[&wake_target, &wake_job_id],
+                                )
+                                .await?;
+                            Ok(row.map(|r| r.get(0)))
+                        })
+                        .await?;
+                    if let Some(id) = found {
+                        let _ = woke_tx.send(id);
+                        return Ok(c1::pg::Pass::Progress);
+                    }
+                    Ok(c1::pg::Pass::Idle)
+                },
+            );
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx)
+            .await
+            .expect("idle Worker::listen must signal ready after LISTEN + initial pass")
+            .expect("ready channel must not drop");
+
+        // Rolled-back insert must NOT wake the worker.
+        let mut db_rb = db;
+        {
+            let tx = db_rb.transaction().await.unwrap();
+            tx.execute(
+                "INSERT INTO outbox_jobs(target_id, id, mode, phase) VALUES($1, $2, 'accept', 'queued')",
+                &[&ws, &wake_job_id],
+            )
+            .await
+            .unwrap();
+            tx.rollback().await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), woke_rx.recv())
+                .await
+                .is_err(),
+            "rolled-back insert must not trigger outbox wake"
+        );
+
+        // Committed insert wakes the idle worker immediately via `c1_outbox_outbox_jobs`!
+        db_rb
+            .execute(
+                "INSERT INTO outbox_jobs(target_id, id, mode, phase) VALUES($1, $2, 'accept', 'queued')",
+                &[&ws, &wake_job_id],
+            )
+            .await
+            .unwrap();
+        let got_id = tokio::time::timeout(std::time::Duration::from_secs(4), woke_rx.recv())
+            .await
+            .expect("committed insert must wake idle worker via c1_outbox_outbox_jobs")
+            .expect("woke channel must yield inserted id");
+        assert_eq!(got_id, wake_job_id);
+        drop(listen_thread);
     }
     .await;
 

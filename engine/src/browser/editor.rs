@@ -489,12 +489,20 @@ impl<M: Screen> Controls<M> {
         if let Err(outcome) = check {
             return outcome;
         }
-        match self.0.submit(At { target, command }, false) {
+        match self.0.submit_direct(At { target, command }) {
             super::replica::Submitted::Waiting(id) => DirectSubmit::Queued(id.0),
             super::replica::Submitted::Shown => DirectSubmit::Applied,
             super::replica::Submitted::Noted => DirectSubmit::Refused("Action refused."),
             super::replica::Submitted::No => DirectSubmit::Unavailable,
         }
+    }
+    /// Reactive delivery & observation state for a direct submission queued via `submit_command`.
+    pub fn track(self, id: Uuid) -> Option<SubmissionState> {
+        self.0.submissions.with(|m| m.get(&id).cloned())
+    }
+    /// Dismiss a terminal (`Applied` or `Refused`) direct submission entry.
+    pub fn dismiss_submission(self, id: Uuid) {
+        self.0.dismiss_submission(id);
     }
 }
 

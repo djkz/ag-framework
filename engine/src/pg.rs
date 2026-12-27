@@ -25,8 +25,8 @@ mod migrate;
 pub use migrate::Migration;
 mod port;
 pub use port::{
-    OutboxClaim, OutboxEvent, OutboxPhase, PortClient, PortSpec, PortWorker, Worker, WorkerSpec,
-    outbox_proof,
+    OutboxClaim, OutboxEvent, OutboxPhase, Pass, PortClient, PortSpec, PortWorker, Worker,
+    WorkerSpec, outbox_proof,
 };
 mod reader;
 mod updates;
@@ -65,6 +65,20 @@ impl<R, K: Into<Uuid>> Write<R, K> {
         }
     }
 }
+/// Declares a write fence enforced statically at `Plan::compile` / `lock_order`
+/// and dynamically in `Grant::write`.
+///
+/// Every command writing `writing` must first hold every table in `must_hold` in
+/// the write's exact scope. When `parent` is `Some((parent_table, fk_col))`, the
+/// command must lock `parent_table` before `lock_under(fk_col)` on each remaining
+/// required table, matching the write's `fk_col` value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct Fence {
+    pub writing: &'static str,
+    pub must_hold: &'static [&'static str],
+    pub parent: Option<(&'static str, &'static str)>,
+}
+
 pub trait Store: Resource {
     /// The app's schema, oldest change first.
     const MIGRATIONS: &'static [Migration];
@@ -87,6 +101,19 @@ pub trait Store: Resource {
     /// Rust-owned background workers and the Postgres tables they write, exported
     /// in `--plan` and surfaced in `ONTOLOGY.md`.
     const WORKERS: &'static [WorkerSpec] = &[];
+    /// Outbox tables that receive engine-installed `AFTER INSERT` wake triggers.
+    const OUTBOXES: &'static [&'static str] = &[];
+    /// Periodic sweep interval in seconds for background workers and store consumers (1..=300).
+    const SWEEP_SECS: u16 = 5;
+    /// Write fences enforced statically across plans and dynamically in `Grant::write`.
+    const FENCES: &'static [Fence] = &[];
+    /// Opt-in flag enabling the trusted store's supervised `Store::consume` wake/sweep loop.
+    const CONSUMES: bool = false;
+    /// Trusted store-side consumer invoked in one short transaction per wake/sweep
+    /// when `CONSUMES` is `true`.
+    fn consume(_tx: &Transaction<'_>) -> impl Future<Output = Result<Pass, Error>> + Send {
+        async { Ok(Pass::Idle) }
+    }
     /// Optional per-atom grant rule metadata surfaced in `--plan`, synced to
     /// `c1_known_atoms(atom, rule)` by `./kit migrate`, and verified at startup.
     fn atom_grants() -> std::collections::BTreeMap<String, String> {
@@ -559,9 +586,11 @@ async fn decide<M: Store + crate::delta::Replicated>(
         .collect();
     let mut admission = Admission {
         contract,
+        fences: plan.fences,
         guards: initial_guards,
         scoped_guards,
         across_targets: Vec::new(),
+        held_probes: Vec::new(),
         db: &tx,
         scope: &s.scope,
     };
@@ -573,6 +602,7 @@ async fn decide<M: Store + crate::delta::Replicated>(
                 contract,
                 action.guards(),
                 &mut admission.across_targets,
+                &mut admission.held_probes,
             )
             .await?
         }
@@ -669,7 +699,7 @@ mod host;
 mod live;
 #[cfg(feature = "mcp")]
 mod mcp;
-pub use host::{app_router, serve};
+pub use host::{app_router, consume_once, serve, spawn_consumer};
 #[cfg(feature = "mcp")]
 pub use mcp::Tool;
 
@@ -691,7 +721,7 @@ pub async fn migrate<M: Store>() -> Result<Vec<String>, Error> {
             atoms.push((name, rule, feature));
         }
     }
-    migrate::run(M::MIGRATIONS, M::VIEWS, &atoms).await
+    migrate::run(M::MIGRATIONS, M::VIEWS, M::OUTBOXES, &atoms).await
 }
 
 /// Verify that the current schema matches this Store's migrations and derived views.

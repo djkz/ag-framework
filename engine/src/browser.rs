@@ -3,6 +3,7 @@ mod editor;
 mod replica;
 mod trace;
 mod value;
+pub use crate::outbox::SubmissionState;
 use crate::*;
 pub use editor::{CommandForm, Controls, DirectSubmit, Editor, FieldsEditor, guard_insert};
 use leptos::prelude::*;

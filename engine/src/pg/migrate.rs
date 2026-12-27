@@ -52,6 +52,97 @@ const UNDERIVE: &str = "DO $$ DECLARE views text; t record; BEGIN
   END LOOP;
   END $$";
 const CHECKSUM: &str = "SELECT encode(sha256(convert_to($1,'UTF8')),'hex')";
+const OUTBOX_TRIGGER_PREFIX: &str = "c1_outbox_";
+const MAX_OUTBOX_TABLE_LEN: usize = 53;
+
+/// Build one deterministic SQL script installing `c1_outbox_wake()` and one
+/// `AFTER INSERT FOR EACH ROW` trigger per declared outbox table.
+pub(super) fn outbox_triggers_sql(outboxes: &[&str]) -> Result<String, Error> {
+    let mut unique = std::collections::BTreeSet::new();
+    for &table in outboxes {
+        reader::identifier(table)?;
+        if table.len() > MAX_OUTBOX_TABLE_LEN {
+            return Err(format!(
+                "Outbox table `{table}` exceeds maximum length {MAX_OUTBOX_TABLE_LEN} for derived trigger"
+            )
+            .into());
+        }
+        if !unique.insert(table) {
+            return Err(format!("Duplicate Store::OUTBOXES declaration for `{table}`").into());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(String::new());
+    }
+    let mut sql = String::from(
+        "CREATE OR REPLACE FUNCTION c1_outbox_wake() RETURNS trigger\n\
+         LANGUAGE plpgsql SET search_path FROM CURRENT AS $$\n\
+         BEGIN\n\
+           PERFORM pg_notify('c1_outbox_' || md5(TG_TABLE_SCHEMA), '');\n\
+           RETURN NULL;\n\
+         END $$;\n",
+    );
+    for table in unique {
+        sql.push_str(&format!(
+            "CREATE TRIGGER \"{OUTBOX_TRIGGER_PREFIX}{table}\" AFTER INSERT ON \"{table}\"\n\
+             FOR EACH ROW EXECUTE FUNCTION c1_outbox_wake();\n"
+        ));
+    }
+    Ok(sql)
+}
+
+/// Verify enabled local `c1_outbox_*` triggers match `outboxes` exactly:
+/// enabled (`tgenabled = 'O'`), `c1_outbox_wake`, `AFTER INSERT FOR EACH ROW` (`tgtype = 5`),
+/// zero arguments, and no `WHEN` guard.
+pub(super) async fn check_outbox_triggers(
+    db: &impl tokio_postgres::GenericClient,
+    outboxes: &[&str],
+) -> Result<bool, Error> {
+    let _ = outbox_triggers_sql(outboxes)?;
+    let mut expected: Vec<(String, String)> = outboxes
+        .iter()
+        .map(|&tbl| (format!("{OUTBOX_TRIGGER_PREFIX}{tbl}"), tbl.to_owned()))
+        .collect();
+    expected.sort();
+
+    let rows = db
+        .query(
+            "SELECT g.tgname::text, c.relname::text, g.tgenabled::text, f.proname::text,
+                    g.tgtype::int, g.tgnargs::int, g.tgqual IS NULL AS no_guard
+             FROM pg_trigger g
+             JOIN pg_class c ON c.oid = g.tgrelid
+             JOIN pg_proc f ON f.oid = g.tgfoid
+             WHERE c.relnamespace = current_schema()::regnamespace
+               AND NOT g.tgisinternal
+               AND g.tgname LIKE 'c1\\_outbox\\_%' ESCAPE '\\'
+             ORDER BY g.tgname, c.relname",
+            &[],
+        )
+        .await?;
+    if rows.len() != expected.len() {
+        return Ok(false);
+    }
+    for (row, (exp_tg, exp_tbl)) in rows.iter().zip(expected.iter()) {
+        let tgname: String = row.get(0);
+        let relname: String = row.get(1);
+        let enabled: String = row.get(2);
+        let proname: String = row.get(3);
+        let tgtype: i32 = row.get(4);
+        let tgnargs: i32 = row.get(5);
+        let no_guard: bool = row.get(6);
+        if tgname != *exp_tg
+            || relname != *exp_tbl
+            || enabled != "O"
+            || proname != "c1_outbox_wake"
+            || tgtype != 5
+            || tgnargs != 0
+            || !no_guard
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 #[derive(PartialEq, Eq, Debug)]
 struct Applied {
@@ -159,7 +250,8 @@ pub(super) async fn current<M: Store>() -> Result<(), Error> {
     if let Some(next) = pending(engine, own, &applied)?.first() {
         return Err(format!("{} has not run here. Run ./kit migrate.", next.name).into());
     }
-    let expected = checksum(&**db, &[M::VIEWS, WATCH].concat()).await?;
+    let outbox_sql = outbox_triggers_sql(M::OUTBOXES)?;
+    let expected = checksum(&**db, &[M::VIEWS, WATCH, &outbox_sql].concat()).await?;
     let watch: Option<String> = db
         .query_opt(
             "SELECT checksum FROM c1_migrations WHERE name=$1",
@@ -170,17 +262,24 @@ pub(super) async fn current<M: Store>() -> Result<(), Error> {
     if watch.as_deref() != Some(expected.as_str()) {
         return Err("The views or update triggers are out of date. Run ./kit migrate.".into());
     }
+    if !check_outbox_triggers(&**db, M::OUTBOXES).await? {
+        return Err(
+            "The outbox wake triggers are out of date or drifted. Run ./kit migrate.".into(),
+        );
+    }
     Ok(())
 }
 
 /// Single-transaction atomic migration: drops all derived `read_*` views and `c1_*` triggers,
-/// runs every pending engine + app migration, reinstalls `views` and `watch.sql`, and commits.
-/// Any failure rolls back completely, leaving existing live views and triggers intact.
+/// runs every pending engine + app migration, reinstalls `views`, `watch.sql`, and outbox wake
+/// triggers, and commits. Any failure rolls back completely, leaving existing live views and triggers intact.
 pub(super) async fn run(
     app: &'static [Migration],
     views: &str,
+    outboxes: &[&str],
     atoms: &[(String, String, String)],
 ) -> Result<Vec<String>, Error> {
+    let outbox_sql = outbox_triggers_sql(outboxes)?;
     let mut db = connect().await?;
     let path: String = db.query_one("SHOW search_path", &[]).await?.get(0);
     let schema = reader::identifier(path.split(',').next().unwrap_or_default().trim())?.to_owned();
@@ -192,7 +291,7 @@ pub(super) async fn run(
          SELECT pg_advisory_lock(hashtextextended('c1_migrations.{schema}',0))"
     ))
     .await?;
-    let result = locked(&mut db, &schema, app, views, atoms).await;
+    let result = locked(&mut db, &schema, app, views, outboxes, &outbox_sql, atoms).await;
     let result = result.map_err(|e| match e.downcast::<tokio_postgres::Error>() {
         Ok(db) => explain(&db, "").into(),
         Err(other) => other,
@@ -210,10 +309,12 @@ async fn locked(
     schema: &str,
     app: &'static [Migration],
     views: &str,
+    outboxes: &[&str],
+    outbox_sql: &str,
     atoms: &[(String, String, String)],
 ) -> Result<Vec<String>, Error> {
     let mut done = vec![];
-    let watch_checksum = checksum(db, &[views, WATCH].concat()).await?;
+    let watch_checksum = checksum(db, &[views, WATCH, outbox_sql].concat()).await?;
     let known = known(db, app).await?;
     if history(db).await?.is_none() {
         let tables: i64 = db
@@ -245,7 +346,10 @@ async fn locked(
         )
         .await?
         .map(|r| r.get(0));
-    let rederive = !todo.is_empty() || current_derived.as_deref() != Some(watch_checksum.as_str());
+    let triggers_ok = check_outbox_triggers(db, outboxes).await?;
+    let rederive = !todo.is_empty()
+        || current_derived.as_deref() != Some(watch_checksum.as_str())
+        || !triggers_ok;
 
     let tx = db.transaction().await?;
     tx.batch_execute("SET LOCAL lock_timeout = '5s'").await?;
@@ -282,6 +386,11 @@ async fn locked(
             tx.batch_execute(sql)
                 .await
                 .map_err(|e| format!("{name}: {}", explain(&e, sql)))?;
+        }
+        if !outbox_sql.is_empty() {
+            tx.batch_execute(outbox_sql)
+                .await
+                .map_err(|e| format!("outboxes.sql: {}", explain(&e, outbox_sql)))?;
         }
         let watch = Applied {
             name: DERIVED.to_owned(),
@@ -347,5 +456,25 @@ mod tests {
         ] {
             assert!(left(wrong).unwrap_err().contains(why), "{why}");
         }
+    }
+
+    #[test]
+    fn outbox_triggers_sql_is_sorted_quoted_and_rejects_bad_declarations() {
+        assert_eq!(outbox_triggers_sql(&[]).unwrap(), "");
+        let sql = outbox_triggers_sql(&["z_jobs", "a_jobs"]).unwrap();
+        let a_pos = sql.find("\"c1_outbox_a_jobs\"").unwrap();
+        let z_pos = sql.find("\"c1_outbox_z_jobs\"").unwrap();
+        assert!(
+            a_pos < z_pos,
+            "outbox triggers must be deterministically sorted"
+        );
+        assert!(sql.contains("CREATE OR REPLACE FUNCTION c1_outbox_wake()"));
+        assert!(sql.contains("PERFORM pg_notify('c1_outbox_' || md5(TG_TABLE_SCHEMA), '');"));
+        assert!(outbox_triggers_sql(&["dup", "dup"]).is_err());
+        assert!(outbox_triggers_sql(&["BadName"]).is_err());
+        let too_long = "a".repeat(54);
+        assert!(outbox_triggers_sql(&[too_long.as_str()]).is_err());
+        let max_ok = "a".repeat(53);
+        assert!(outbox_triggers_sql(&[max_ok.as_str()]).is_ok());
     }
 }

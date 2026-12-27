@@ -505,24 +505,65 @@ pub enum OutboxClaim<M, I> {
     },
 }
 
+/// Outcome of one bounded worker or store-consumer pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// No eligible work was found.
+    Idle,
+    /// At least one item made durable progress; schedule another throttled pass.
+    Progress,
+    /// Only deferred/backed-off rows remained; wait for the next sweep or wake.
+    Deferred,
+}
+
+impl Pass {
+    /// Merge lane outcomes with priority `Progress > Deferred > Idle`.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Progress, _) | (_, Self::Progress) => Self::Progress,
+            (Self::Deferred, _) | (_, Self::Deferred) => Self::Deferred,
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+}
+
 /// Scoped Postgres execution context for a declared `Store::WORKERS` entry.
 /// Replaces unrestricted pool access so every Rust worker is declared in `--plan`
 /// and visible in `ONTOLOGY.md`.
 pub struct Worker {
     spec: &'static WorkerSpec,
+    outboxes: &'static [&'static str],
+    sweep: Duration,
 }
 
 impl Worker {
     pub fn for_store<M: Store>(name: &'static str) -> Result<Self, Error> {
+        if !(1..=300).contains(&M::SWEEP_SECS) {
+            return Err(format!(
+                "Store::SWEEP_SECS must be in 1..=300, got {}",
+                M::SWEEP_SECS
+            )
+            .into());
+        }
+        let _ = super::migrate::outbox_triggers_sql(M::OUTBOXES)?;
         let spec = M::WORKERS
             .iter()
             .find(|w| w.name == name)
             .ok_or_else(|| format!("Worker {name:?} is not declared in Store::WORKERS"))?;
-        Ok(Self { spec })
+        super::holds::check_fences(&[], M::FENCES, &[], &[*spec])?;
+        Ok(Self {
+            spec,
+            outboxes: M::OUTBOXES,
+            sweep: Duration::from_secs(u64::from(M::SWEEP_SECS)),
+        })
     }
 
     pub fn spec(&self) -> &'static WorkerSpec {
         self.spec
+    }
+
+    pub fn outboxes(&self) -> &'static [&'static str] {
+        self.outboxes
     }
 
     /// Execute one short Postgres transaction and commit on `Ok`.
@@ -538,18 +579,184 @@ impl Worker {
         Ok(result)
     }
 
-    /// Enforce the proven 2-transaction `OutboxPhase` lifecycle over `table`:
-    /// 1. **Tx 1 (`claim`)**: selects one queued row (`FOR UPDATE SKIP LOCKED`),
-    ///    suppresses ineligible rows, or returns `OutboxClaim::Claimed` so this
-    ///    helper transitions `phase: 'queued' -> 'uncertain'` by composite `(target_id, id)`
-    ///    and commits before any external I/O.
-    /// 2. **External I/O + `prepare`**: invokes `client.call::<P>(id, &input)` and runs
-    ///    `prepare` (e.g. decode & write to `BlobStore`) completely outside any DB tx.
-    ///    `prepare` may downgrade an invalid reply to `OutboxPhase::Refused`.
-    /// 3. **Tx 2 (`settle`)**: transitions `phase: 'uncertain' -> final phase` by composite
-    ///    `(target_id, id)`, runs `settle` for extra SQL columns, and commits.
-    ///
-    /// Returns the number of rows settled as `OutboxPhase::Captured`.
+    fn validate_outbox_table<P: Port>(&self, table: &'static str) -> Result<&'static str, Error> {
+        if !self.outboxes.contains(&table) {
+            return Err(format!(
+                "Worker `{}` cannot drain outbox table `{table}` not declared in Store::OUTBOXES",
+                self.spec.name
+            )
+            .into());
+        }
+        if !self.spec.writes.contains(&table) {
+            return Err(format!(
+                "Worker `{}` cannot drain undeclared outbox table `{table}`",
+                self.spec.name
+            )
+            .into());
+        }
+        if !self.spec.ports.contains(&P::NAME) {
+            return Err(format!(
+                "Worker `{}` cannot call undeclared port `{}`",
+                self.spec.name,
+                P::NAME
+            )
+            .into());
+        }
+        super::reader::identifier(table)?;
+        Ok(table)
+    }
+
+    /// Execute ONE bounded candidate of the proven 2-transaction `OutboxPhase`
+    /// lifecycle over `table`, returning `Pass::Progress`, `Pass::Deferred`, or
+    /// `Pass::Idle` (plus whether the candidate settled as `Captured`).
+    pub async fn drain_outbox_one<P, M, R, Claim, Prepare, Settle>(
+        &self,
+        client: &PortClient,
+        table: &'static str,
+        deferred: &mut Vec<(Uuid, Uuid)>,
+        mut claim: Claim,
+        mut prepare: Prepare,
+        mut settle: Settle,
+    ) -> Result<(Pass, bool), Error>
+    where
+        P: Port,
+        Claim: for<'a> std::ops::AsyncFnMut(
+                &'a Transaction<'_>,
+                &'a [(Uuid, Uuid)],
+            ) -> Result<OutboxClaim<M, P::Input>, Error>,
+        Prepare: for<'a> std::ops::AsyncFnMut(
+                Uuid,
+                Uuid,
+                &'a M,
+                OutboxPhase,
+                &'a PortOutcome<P::Output>,
+            ) -> Result<(OutboxPhase, R), Error>,
+        Settle: for<'a> std::ops::AsyncFnMut(
+                &'a Transaction<'_>,
+                Uuid,
+                Uuid,
+                M,
+                OutboxPhase,
+                R,
+            ) -> Result<(), Error>,
+    {
+        let table = self.validate_outbox_table::<P>(table)?;
+        let claim_phase = OutboxPhase::Queued
+            .transition(OutboxEvent::Claim)
+            .expect("Outbox FSM allows Queued -> Uncertain")
+            .as_str();
+        let claim_sql = format!(
+            "UPDATE {table} SET phase = $3 WHERE target_id = $1 AND id = $2 AND phase = 'queued'"
+        );
+        let lock_uncertain_sql =
+            format!("SELECT phase FROM {table} WHERE target_id = $1 AND id = $2 FOR UPDATE");
+        let read_phase_sql = format!("SELECT phase FROM {table} WHERE target_id = $1 AND id = $2");
+        let settle_sql = format!(
+            "UPDATE {table} SET phase = $3 WHERE target_id = $1 AND id = $2 AND phase = 'uncertain'"
+        );
+        let next = {
+            let mut db = pool::connect().await?;
+            let client_db: &mut tokio_postgres::Client = &mut db;
+            let tx = client_db.transaction().await?;
+            let claimed = claim(&tx, deferred).await?;
+            if let OutboxClaim::Claimed { target_id, id, .. } = &claimed {
+                let updated = tx
+                    .execute(&claim_sql, &[target_id, id, &claim_phase])
+                    .await?;
+                if updated != 1 {
+                    return Err(format!(
+                        "Outbox `{table}` row ({target_id}, {id}) was not in phase 'queued' during Tx 1 claim"
+                    )
+                    .into());
+                }
+            }
+            tx.commit().await?;
+            claimed
+        };
+        match next {
+            OutboxClaim::Empty => Ok((Pass::Idle, false)),
+            OutboxClaim::Suppressed => Ok((Pass::Progress, false)),
+            OutboxClaim::Claimed {
+                target_id,
+                id,
+                meta,
+                input,
+            } => {
+                let outcome = client.call::<P>(id, &input).await;
+                let initial_phase = OutboxPhase::Uncertain
+                    .settle(&outcome)
+                    .expect("Outbox FSM settles every PortOutcome from Uncertain");
+                let (phase, prepared) =
+                    prepare(target_id, id, &meta, initial_phase, &outcome).await?;
+                if !matches!(
+                    phase,
+                    OutboxPhase::Captured
+                        | OutboxPhase::Refused
+                        | OutboxPhase::Queued
+                        | OutboxPhase::Uncertain
+                ) {
+                    return Err(format!(
+                        "Outbox `{table}` prepare returned illegal phase {:?} from Uncertain",
+                        phase
+                    )
+                    .into());
+                }
+                let phase_str = phase.as_str();
+                {
+                    let mut db = pool::connect().await?;
+                    let client_db: &mut tokio_postgres::Client = &mut db;
+                    let tx = client_db.transaction().await?;
+                    let current_phase: Option<String> = tx
+                        .query_opt(&lock_uncertain_sql, &[&target_id, &id])
+                        .await?
+                        .map(|r| r.get(0));
+                    if current_phase.as_deref() != Some("uncertain") {
+                        return Err(format!(
+                            "Outbox `{table}` row ({target_id}, {id}) was not in phase 'uncertain' during Tx 2 settle"
+                        )
+                        .into());
+                    }
+                    settle(&tx, target_id, id, meta, phase, prepared).await?;
+                    let after_phase: String = tx
+                        .query_one(&read_phase_sql, &[&target_id, &id])
+                        .await?
+                        .get(0);
+                    if after_phase == "uncertain" && phase_str != "uncertain" {
+                        let updated = tx
+                            .execute(&settle_sql, &[&target_id, &id, &phase_str])
+                            .await?;
+                        if updated != 1 {
+                            return Err(format!(
+                                "Outbox `{table}` row ({target_id}, {id}) failed phase transition to '{phase_str}'"
+                            )
+                            .into());
+                        }
+                    } else if after_phase != phase_str {
+                        return Err(format!(
+                            "Outbox `{table}` row ({target_id}, {id}) settled to '{after_phase}', expected '{phase_str}'"
+                        )
+                        .into());
+                    }
+                    tx.commit().await?;
+                }
+                if phase == OutboxPhase::Captured {
+                    Ok((Pass::Progress, true))
+                } else if matches!(
+                    outcome,
+                    PortOutcome::PreflightFailed { .. } | PortOutcome::Lost { .. }
+                ) {
+                    deferred.push((target_id, id));
+                    Ok((Pass::Deferred, false))
+                } else {
+                    Ok((Pass::Progress, false))
+                }
+            }
+        }
+    }
+
+    /// Drain all currently eligible queued rows in `table` (for explicit CLI wrappers
+    /// and integration tests). Background worker loops should use `drain_outbox_one`
+    /// so no lane can starve another.
     pub async fn drain_outbox<P, M, R, Claim, Prepare, Settle>(
         &self,
         client: &PortClient,
@@ -580,132 +787,24 @@ impl Worker {
                 R,
             ) -> Result<(), Error>,
     {
-        if !self.spec.writes.contains(&table) {
-            return Err(format!(
-                "Worker `{}` cannot drain undeclared outbox table `{table}`",
-                self.spec.name
-            )
-            .into());
-        }
-        if !self.spec.ports.contains(&P::NAME) {
-            return Err(format!(
-                "Worker `{}` cannot call undeclared port `{}`",
-                self.spec.name,
-                P::NAME
-            )
-            .into());
-        }
-        let table = super::reader::identifier(table)?;
-        let claim_phase = OutboxPhase::Queued
-            .transition(OutboxEvent::Claim)
-            .expect("Outbox FSM allows Queued -> Uncertain")
-            .as_str();
-        let claim_sql = format!(
-            "UPDATE {table} SET phase = $3 WHERE target_id = $1 AND id = $2 AND phase = 'queued'"
-        );
-        let lock_uncertain_sql =
-            format!("SELECT phase FROM {table} WHERE target_id = $1 AND id = $2 FOR UPDATE");
-        let read_phase_sql = format!("SELECT phase FROM {table} WHERE target_id = $1 AND id = $2");
-        let settle_sql = format!(
-            "UPDATE {table} SET phase = $3 WHERE target_id = $1 AND id = $2 AND phase = 'uncertain'"
-        );
         let mut captured = 0usize;
         let mut deferred: Vec<(Uuid, Uuid)> = Vec::new();
         loop {
-            let next = {
-                let mut db = pool::connect().await?;
-                let client_db: &mut tokio_postgres::Client = &mut db;
-                let tx = client_db.transaction().await?;
-                let claimed = claim(&tx, &deferred).await?;
-                if let OutboxClaim::Claimed { target_id, id, .. } = &claimed {
-                    let updated = tx
-                        .execute(&claim_sql, &[target_id, id, &claim_phase])
-                        .await?;
-                    if updated != 1 {
-                        return Err(format!(
-                            "Outbox `{table}` row ({target_id}, {id}) was not in phase 'queued' during Tx 1 claim"
-                        )
-                        .into());
-                    }
-                }
-                tx.commit().await?;
-                claimed
-            };
-            match next {
-                OutboxClaim::Empty => return Ok(captured),
-                OutboxClaim::Suppressed => continue,
-                OutboxClaim::Claimed {
-                    target_id,
-                    id,
-                    meta,
-                    input,
-                } => {
-                    let outcome = client.call::<P>(id, &input).await;
-                    let initial_phase = OutboxPhase::Uncertain
-                        .settle(&outcome)
-                        .expect("Outbox FSM settles every PortOutcome from Uncertain");
-                    let (phase, prepared) =
-                        prepare(target_id, id, &meta, initial_phase, &outcome).await?;
-                    if !matches!(
-                        phase,
-                        OutboxPhase::Captured
-                            | OutboxPhase::Refused
-                            | OutboxPhase::Queued
-                            | OutboxPhase::Uncertain
-                    ) {
-                        return Err(format!(
-                            "Outbox `{table}` prepare returned illegal phase {:?} from Uncertain",
-                            phase
-                        )
-                        .into());
-                    }
-                    let phase_str = phase.as_str();
-                    {
-                        let mut db = pool::connect().await?;
-                        let client_db: &mut tokio_postgres::Client = &mut db;
-                        let tx = client_db.transaction().await?;
-                        let current_phase: Option<String> = tx
-                            .query_opt(&lock_uncertain_sql, &[&target_id, &id])
-                            .await?
-                            .map(|r| r.get(0));
-                        if current_phase.as_deref() != Some("uncertain") {
-                            return Err(format!(
-                                "Outbox `{table}` row ({target_id}, {id}) was not in phase 'uncertain' during Tx 2 settle"
-                            )
-                            .into());
-                        }
-                        settle(&tx, target_id, id, meta, phase, prepared).await?;
-                        let after_phase: String = tx
-                            .query_one(&read_phase_sql, &[&target_id, &id])
-                            .await?
-                            .get(0);
-                        if after_phase == "uncertain" && phase_str != "uncertain" {
-                            let updated = tx
-                                .execute(&settle_sql, &[&target_id, &id, &phase_str])
-                                .await?;
-                            if updated != 1 {
-                                return Err(format!(
-                                    "Outbox `{table}` row ({target_id}, {id}) failed phase transition to '{phase_str}'"
-                                )
-                                .into());
-                            }
-                        } else if after_phase != phase_str {
-                            return Err(format!(
-                                "Outbox `{table}` row ({target_id}, {id}) settled to '{after_phase}', expected '{phase_str}'"
-                            )
-                            .into());
-                        }
-                        tx.commit().await?;
-                    }
-                    if phase == OutboxPhase::Captured {
-                        captured += 1;
-                    } else if matches!(
-                        outcome,
-                        PortOutcome::PreflightFailed { .. } | PortOutcome::Lost { .. }
-                    ) {
-                        deferred.push((target_id, id));
-                    }
-                }
+            let (pass, was_captured) = self
+                .drain_outbox_one::<P, M, R, _, _, _>(
+                    client,
+                    table,
+                    &mut deferred,
+                    &mut claim,
+                    &mut prepare,
+                    &mut settle,
+                )
+                .await?;
+            if was_captured {
+                captured += 1;
+            }
+            if pass == Pass::Idle {
+                return Ok(captured);
             }
         }
     }
@@ -719,84 +818,181 @@ impl Worker {
         tokio::runtime::Runtime::new()?.block_on(f(self))
     }
 
-    /// Listen on `<channel_prefix><md5(current_schema())>` and invoke `on_wake`
-    /// on startup and on every notification, reconnecting on Postgres restarts.
-    pub fn listen<F, R>(
-        self,
-        channel_prefix: &str,
-        mut on_ready: Option<R>,
-        mut on_wake: F,
-    ) -> Result<(), Error>
+    /// Listen on `c1_outbox_<md5(current_schema())>` with decoupled reconnect,
+    /// bounded periodic sweeps (`Store::SWEEP_SECS`), coalesced hints, 100ms
+    /// start throttling, and per-pass fair rotation (`Pass::Progress` schedules
+    /// another throttled pass).
+    pub fn listen<F, R>(self, on_ready: Option<R>, mut on_wake: F) -> Result<(), Error>
     where
-        F: std::ops::AsyncFnMut(&Self) -> Result<(), Error>,
+        F: std::ops::AsyncFnMut(&Self) -> Result<Pass, Error>,
         R: FnOnce(),
     {
         tokio::runtime::Runtime::new()?.block_on(async move {
-            loop {
-                if let Err(e) =
-                    listen_once(&self, channel_prefix, &mut on_ready, &mut on_wake).await
-                {
-                    eprintln!("Worker `{}` listener unavailable: {e}", self.spec.name);
-                }
-                tokio::time::sleep(Duration::from_secs(4)).await;
+            let db = pool::connect().await?;
+            if !super::migrate::check_outbox_triggers(&**db, self.outboxes).await? {
+                return Err(
+                    "Outbox wake triggers are missing or drifted from Store::OUTBOXES. Run ./kit migrate."
+                        .into(),
+                );
             }
+            drop(db);
+            run_wake_loop(
+                self.spec.name,
+                self.sweep,
+                on_ready,
+                async || on_wake(&self).await,
+            )
+            .await
         })
     }
 }
 
-async fn listen_once<F, R>(
-    worker: &Worker,
-    channel_prefix: &str,
-    on_ready: &mut Option<R>,
-    on_wake: &mut F,
+/// Shared wake/sweep loop used by both `Worker::listen` and the native host's
+/// trusted `Store::consume` loop.
+///
+/// The dedicated `LISTEN c1_outbox_<md5>` reconnect task is completely decoupled
+/// from the serial consumer so a listener socket drop NEVER cancels active
+/// provider I/O or an in-flight settlement transaction, and sweeps continue
+/// during reconnect.
+pub(super) async fn run_wake_loop<F, R>(
+    name: &'static str,
+    default_sweep: Duration,
+    mut on_ready: Option<R>,
+    mut on_wake: F,
 ) -> Result<(), Error>
 where
-    F: std::ops::AsyncFnMut(&Worker) -> Result<(), Error>,
+    F: std::ops::AsyncFnMut() -> Result<Pass, Error>,
     R: FnOnce(),
 {
+    let sweep = std::env::var("C1_WORKER_SWEEP_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms >= 50)
+        .map(Duration::from_millis)
+        .unwrap_or(default_sweep);
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (listened_tx, listened_rx) = tokio::sync::watch::channel(false);
+
+    let listener_wake = wake_tx.clone();
+    let listener = tokio::spawn(async move {
+        loop {
+            match subscribe_and_pump(&listener_wake, &listened_tx).await {
+                Ok(()) => {
+                    eprintln!("Worker `{name}` listener closed; reconnecting");
+                }
+                Err(e) => {
+                    eprintln!("Worker `{name}` listener unavailable: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+    });
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = AbortOnDrop(listener);
+
+    let min_gap = Duration::from_millis(100);
+    let mut ticker = tokio::time::interval(sweep);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_start: Option<tokio::time::Instant> = None;
+    let mut progress_pending = false;
+
+    loop {
+        if progress_pending {
+            progress_pending = false;
+            while wake_rx.try_recv().is_ok() {}
+        } else {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                msg = wake_rx.recv() => {
+                    if msg.is_none() {
+                        break;
+                    }
+                    while wake_rx.try_recv().is_ok() {}
+                }
+            }
+        }
+        if let Some(prev) = last_start {
+            let elapsed = prev.elapsed();
+            if elapsed < min_gap {
+                tokio::time::sleep(min_gap - elapsed).await;
+                while wake_rx.try_recv().is_ok() {}
+            }
+        }
+        last_start = Some(tokio::time::Instant::now());
+        match on_wake().await {
+            Ok(pass) => {
+                if *listened_rx.borrow()
+                    && let Some(ready) = on_ready.take()
+                {
+                    ready();
+                }
+                if pass == Pass::Progress {
+                    progress_pending = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("Worker `{name}` cycle failed: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn subscribe_and_pump(
+    wake_tx: &tokio::sync::mpsc::Sender<()>,
+    listened_tx: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), Error> {
     let database = pool::database()?;
     let (db, mut connection) = timeout(
         Duration::from_secs(5),
         database.config.connect(database.tls.clone()),
     )
     .await??;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
-    let subscribe = async {
-        let channel: String = db
-            .query_one(
-                "SELECT $1::text || md5(current_schema())",
-                &[&channel_prefix],
-            )
-            .await?
-            .try_get(0)?;
-        db.batch_execute(&format!("LISTEN {channel}")).await?;
-        let _ = tx.try_send(());
-        std::future::pending::<Result<(), Error>>().await
-    };
-    let pump = async {
+    let notify_tx = wake_tx.clone();
+    let mut pump = tokio::spawn(async move {
         while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
             if let AsyncMessage::Notification(_) = message? {
-                let _ = tx.try_send(());
-            }
-        }
-        Err::<(), Error>("Worker Postgres listener closed".into())
-    };
-    let runner = async {
-        while rx.recv().await.is_some() {
-            while rx.try_recv().is_ok() {}
-            if let Err(e) = on_wake(worker).await {
-                eprintln!("Worker `{}` cycle failed: {e}", worker.spec.name);
-            }
-            if let Some(ready) = on_ready.take() {
-                ready();
+                let _ = notify_tx.try_send(());
             }
         }
         Ok::<(), Error>(())
-    };
-    tokio::select! {
-        r = subscribe => r,
-        r = pump => r,
-        r = runner => r,
+    });
+    let subscribed = timeout(Duration::from_secs(5), async {
+        let channel: String = db
+            .query_one("SELECT 'c1_outbox_' || md5(current_schema())", &[])
+            .await?
+            .try_get(0)?;
+        db.batch_execute(&format!("LISTEN {channel}")).await?;
+        Ok::<(), Error>(())
+    })
+    .await;
+    match subscribed {
+        Ok(Ok(())) => {
+            let _ = listened_tx.send_replace(true);
+            let _ = wake_tx.try_send(());
+        }
+        Ok(Err(e)) => {
+            pump.abort();
+            return Err(e);
+        }
+        Err(_) => {
+            pump.abort();
+            return Err("Worker Postgres LISTEN timed out".into());
+        }
+    }
+    // Keep `db` alive while pumping notifications until socket EOF or error.
+    let res = (&mut pump).await;
+    drop(db);
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("Worker listener task failed: {e}").into()),
     }
 }
 

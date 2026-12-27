@@ -375,22 +375,42 @@ fn record_across_targets(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HeldProbe {
+    pub step_idx: usize,
+    pub target: Uuid,
+    pub table: &'static str,
+    pub operation: &'static str,
+    pub parent_col: Option<&'static str>,
+    pub parent_id: Option<Uuid>,
+}
+
+fn probe_base_table(plan: &Compiled) -> Option<&'static str> {
+    if let Some(base) = plan.table.strip_prefix("read_") {
+        (plan.scope == "guard" || !plan.hold.is_empty()).then_some(base)
+    } else {
+        Some(plan.table)
+    }
+}
+
 pub(super) async fn locked(
     db: &Db<'_>,
     session: &Session,
     contract: &Contract,
     keys: &[crate::policy::RowKey],
     across_targets: &mut Vec<(&'static str, &'static str, Uuid)>,
+    held_probes: &mut Vec<HeldProbe>,
 ) -> Result<Option<Vec<Value>>, Error> {
     let guards = contract
         .statements
         .iter()
-        .take_while(|s| s.scope == "guard");
+        .enumerate()
+        .take_while(|(_, s)| s.scope == "guard");
     if guards.clone().count() != keys.len() && !(guards.clone().count() == 2 && keys.len() == 1) {
         return Err("Action and store disagree on guarded inputs".into());
     }
     let mut rows = Vec::new();
-    for (plan, key) in guards.zip(keys) {
+    for ((step_idx, plan), key) in guards.zip(keys) {
         if plan.table.strip_prefix("read_") != Some(key.relation)
             || plan.output.is_none_or(|b| b.id != key.brand.id)
         {
@@ -420,6 +440,16 @@ pub(super) async fn locked(
             Some(row) => {
                 let json = codec::row_to_json(&row, 0)?;
                 record_across_targets(contract, plan.table, &json, across_targets);
+                if let Some(table) = probe_base_table(plan) {
+                    held_probes.push(HeldProbe {
+                        step_idx,
+                        target: scope.target,
+                        table,
+                        operation: "lock",
+                        parent_col: None,
+                        parent_id: Some(key.id),
+                    });
+                }
                 rows.push(json);
             }
             // Without the first there is nothing to stand on.
@@ -446,10 +476,22 @@ pub(super) fn compile<M: Store>(
 ) -> Result<Vec<Compiled>, Error> {
     let mut steps = Vec::new();
     let declarations = (action.declarations)();
-    let updated: Vec<_> = declarations
+    let mut updated: Vec<_> = declarations
         .iter()
         .filter_map(|(.., s)| s.updates())
         .collect();
+    // Serialize fenced balance writers on their parent lock (`FOR NO KEY UPDATE`),
+    // even when a command inserts child rows only.
+    for fence in M::FENCES {
+        if let Some((parent_tbl, _)) = fence.parent
+            && declarations
+                .iter()
+                .any(|(.., s)| !s.probe() && s.table() == fence.writing)
+            && !updated.contains(&parent_tbl)
+        {
+            updated.push(parent_tbl);
+        }
+    }
     for guard in (action.guards)() {
         if steps.iter().any(|s: &Compiled| s.step == guard.step) {
             return Err("Duplicate guard".into());
@@ -639,9 +681,11 @@ pub(super) fn compile<M: Store>(
 // Issued once by the controller, after authorization, on the rows it holds.
 pub struct Admission<'a, 'db> {
     pub(super) db: &'a Db<'db>,
+    pub(super) fences: &'static [Fence],
     pub(super) guards: Vec<crate::policy::RowKey>,
     pub(super) scoped_guards: Vec<(Uuid, crate::policy::RowKey)>,
     pub(super) across_targets: Vec<(&'static str, &'static str, Uuid)>,
+    pub(super) held_probes: Vec<HeldProbe>,
     pub(super) scope: &'a Scope,
     pub(super) contract: &'a Contract,
 }
@@ -738,6 +782,7 @@ pub struct Probe<'a, 'db, M, C> {
     admission: &'a Admission<'a, 'db>,
     keys: Vec<(Uuid, crate::policy::RowKey)>,
     across_targets: Vec<(&'static str, &'static str, Uuid)>,
+    held_probes: Vec<HeldProbe>,
     last_step: Option<usize>,
     probed: bool,
     missed: bool,
@@ -768,12 +813,14 @@ impl Admission<'_, '_> {
             admission: self,
             keys: Default::default(),
             across_targets: Default::default(),
+            held_probes: Default::default(),
             marker: std::marker::PhantomData,
         };
         let facts = input.load(&mut probe).await?;
         let Probe {
             keys,
             across_targets,
+            held_probes,
             probed,
             missed,
             ..
@@ -781,6 +828,7 @@ impl Admission<'_, '_> {
         self.guards.extend(keys.iter().map(|(_, k)| *k));
         self.scoped_guards.extend(keys);
         self.across_targets.extend(across_targets);
+        self.held_probes.extend(held_probes);
         Ok((facts, missed || !probed))
     }
     fn statement_indexed<K: 'static>(
@@ -801,14 +849,6 @@ impl Admission<'_, '_> {
         }
         plan.check_output::<K>()?;
         Ok((idx, plan))
-    }
-    fn statement<K: 'static>(
-        &self,
-        step: &impl Statements,
-        allowed: &[&str],
-    ) -> Result<&Compiled, Error> {
-        self.statement_indexed::<K>(step, allowed)
-            .map(|(_, plan)| plan)
     }
     fn resolve_target<'a>(
         &'a self,
@@ -1023,6 +1063,16 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
             return Err("Locked row identity mismatch".into());
         }
         self.probed = true;
+        if let Some(table) = probe_base_table(plan) {
+            self.held_probes.push(HeldProbe {
+                step_idx: idx,
+                target: target_uuid,
+                table,
+                operation: "lock",
+                parent_col: None,
+                parent_id: Some(id),
+            });
+        }
         self.keys.push((
             target_uuid,
             crate::policy::RowKey {
@@ -1091,6 +1141,17 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         self.probed = true;
         if seen.len() != requested.len() {
             self.missed = true;
+        } else if !rows.is_empty()
+            && let Some(table) = probe_base_table(plan)
+        {
+            self.held_probes.push(HeldProbe {
+                step_idx: idx,
+                target: target_uuid,
+                table,
+                operation: "lock_many",
+                parent_col: None,
+                parent_id: None,
+            });
         }
         Ok(rows)
     }
@@ -1112,6 +1173,10 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
         } else {
             self.admission.scope.target
         };
+        let parent_id = plan
+            .owner
+            .map(|col| serde_json::from_value::<Uuid>(values[col].clone()))
+            .transpose()?;
         let raw_rows = self
             .admission
             .execute_many(values, &params, plan, &[], &self.across_targets)
@@ -1143,6 +1208,17 @@ impl<M: Resource, C: Persist<M>> Probe<'_, '_, M, C> {
                     brand: Brand::of::<T::Key>(),
                 },
             ));
+        }
+        // An empty lock_under still executed the range lock on the parent key.
+        if let Some(table) = probe_base_table(plan) {
+            self.held_probes.push(HeldProbe {
+                step_idx: idx,
+                target: target_uuid,
+                table,
+                operation: "lock_under",
+                parent_col: plan.owner,
+                parent_id,
+            });
         }
         self.probed = true;
         Ok(rows)
@@ -1253,19 +1329,24 @@ impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
         }
     }
     async fn write<K: From<Uuid> + 'static>(&mut self, step: C::Steps) -> Result<Option<K>, Error> {
-        let plan = self
+        let (write_idx, plan) = self
             .admission
-            .statement::<K>(&step, &["insert", "update"])?;
+            .statement_indexed::<K>(&step, &["insert", "update"])?;
         let params = step.pg_params()?;
+        let values = serde_json::to_value(step)?;
+        let (target_uuid, _) = self.admission.resolve_target(plan, &values, &params, &[])?;
+        verify_fence_evidence(
+            self.admission.contract.action,
+            write_idx,
+            plan,
+            &values,
+            target_uuid,
+            self.admission.fences,
+            &self.admission.held_probes,
+        )?;
         let Some(row) = self
             .admission
-            .execute(
-                serde_json::to_value(step)?,
-                &params,
-                plan,
-                &self.issued,
-                &[],
-            )
+            .execute(values, &params, plan, &self.issued, &[])
             .await?
         else {
             return Ok(None);
@@ -1279,6 +1360,82 @@ impl<M: Resource, C: Persist<M>> Grant<'_, '_, M, C> {
         }
         Ok(Some(K::from(id)))
     }
+}
+
+fn verify_fence_evidence(
+    action: &str,
+    write_idx: usize,
+    plan: &Compiled,
+    values: &Value,
+    target_uuid: Uuid,
+    fences: &[Fence],
+    held: &[HeldProbe],
+) -> Result<(), Error> {
+    for fence in fences {
+        if fence.writing != plan.table {
+            continue;
+        }
+        if let Some((parent_tbl, fk_col)) = fence.parent {
+            let parent_id =
+                serde_json::from_value::<Uuid>(values[fk_col].clone()).map_err(|_| {
+                    format!(
+                        "{action}.{} writes {} without required parent key `{fk_col}`",
+                        plan.step, fence.writing
+                    )
+                })?;
+            let Some(parent_probe) = held.iter().find(|p| {
+                p.step_idx < write_idx
+                    && p.target == target_uuid
+                    && p.table == parent_tbl
+                    && p.operation == "lock"
+                    && p.parent_id == Some(parent_id)
+            }) else {
+                return Err(format!(
+                    "{action}.{} writes {} without runtime parent lock on {parent_tbl} ({parent_id})",
+                    plan.step, fence.writing
+                )
+                .into());
+            };
+            for &req in fence.must_hold {
+                if req == parent_tbl {
+                    continue;
+                }
+                let ok = held.iter().any(|p| {
+                    p.step_idx > parent_probe.step_idx
+                        && p.step_idx < write_idx
+                        && p.target == target_uuid
+                        && p.table == req
+                        && p.operation == "lock_under"
+                        && p.parent_col == Some(fk_col)
+                        && p.parent_id == Some(parent_id)
+                });
+                if !ok {
+                    return Err(format!(
+                        "{action}.{} writes {} without runtime range lock on {req} under {fk_col}={parent_id}",
+                        plan.step, fence.writing
+                    )
+                    .into());
+                }
+            }
+        } else {
+            for &req in fence.must_hold {
+                let ok = held.iter().any(|p| {
+                    p.step_idx < write_idx
+                        && p.target == target_uuid
+                        && p.table == req
+                        && matches!(p.operation, "lock" | "lock_many" | "lock_under")
+                });
+                if !ok {
+                    return Err(format!(
+                        "{action}.{} writes {} without runtime lock on {req}",
+                        plan.step, fence.writing
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1668,6 +1825,478 @@ mod tests {
             assert_eq!(accept.scope, "across");
             assert_eq!(accept.across, Some(("grower_links", "seller")));
             assert!(accept.sql.contains("WHERE t.target_id=$1 AND t.id=$3"));
+        }
+    }
+
+    #[allow(dead_code)]
+    mod fence_tests {
+        use super::*;
+        use crate::pg::{
+            After, Binding, Column, Fence, Migration, Plan, Relation, Store, Trigger, Worker,
+            WorkerSpec, Writable, lock_order,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Atom {
+            Read,
+            Pay,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Refusal {
+            Denied,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct DealId(Uuid);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct PayId(Uuid);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct AttemptId(Uuid);
+        impl From<Uuid> for DealId {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<DealId> for Uuid {
+            fn from(id: DealId) -> Self {
+                id.0
+            }
+        }
+        impl From<Uuid> for PayId {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<PayId> for Uuid {
+            fn from(id: PayId) -> Self {
+                id.0
+            }
+        }
+        impl From<Uuid> for AttemptId {
+            fn from(id: Uuid) -> Self {
+                Self(id)
+            }
+        }
+        impl From<AttemptId> for Uuid {
+            fn from(id: AttemptId) -> Self {
+                id.0
+            }
+        }
+        crate::storage! { Uuid => [DealId, PayId, AttemptId] }
+
+        #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Keyed)]
+        pub struct DealRow {
+            id: DealId,
+        }
+        #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Keyed)]
+        pub struct PayRow {
+            id: PayId,
+            deal_id: DealId,
+        }
+
+        crate::pg_table!(table deals {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+        });
+        crate::pg_table!(table deal_payments {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            deal_id: ("uuid", true, Some("deals")),
+        });
+        crate::pg_table!(table invoice_payment_attempts {
+            target_id: ("uuid", true, Some("targets")),
+            id: ("uuid", true, None),
+            deal_id: ("uuid", true, Some("deals")),
+        });
+        crate::pg_table!(view read_deals {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+        });
+        crate::pg_table!(view read_deal_payments {
+            target_id: ("uuid", false, None),
+            id: ("uuid", false, None),
+            deal_id: ("uuid", false, None),
+        });
+
+        const SCHEMA: &[Binding] = &[
+            deals::BINDING,
+            deal_payments::BINDING,
+            invoice_payment_attempts::BINDING,
+            read_deals::BINDING,
+            read_deal_payments::BINDING,
+        ];
+        const BALANCE: &[&str] = &["deals", "deal_payments", "invoice_payment_attempts"];
+        const FENCES: &[Fence] = &[Fence {
+            writing: "deal_payments",
+            must_hold: BALANCE,
+            parent: Some(("deals", "deal_id")),
+        }];
+
+        macro_rules! fence_harness {
+            ($mod_name:ident, $fences:expr, $workers:expr, $triggers:expr, $steps:item) => {
+                mod $mod_name {
+                    use super::*;
+                    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+                    pub struct Cmd {
+                        pub deal_id: DealId,
+                    }
+                    pub struct Chg;
+                    pub struct Facts;
+                    impl crate::Inputs<Book> for Cmd {
+                        type Facts = Facts;
+                        fn resident(&self, _model: &Book) -> Facts {
+                            Facts
+                        }
+                    }
+                    impl Load<Book> for Cmd {
+                        async fn load(
+                            &self,
+                            _db: &mut Probe<'_, '_, Book, Self::Change>,
+                        ) -> Result<Facts, Error> {
+                            Ok(Facts)
+                        }
+                    }
+                    impl crate::Effect<Book> for Chg {
+                        type Row = PayRow;
+                        fn observe(&self, _model: &Book, _receipt: PayId) -> crate::Observation {
+                            crate::Observation::Applied
+                        }
+                    }
+                    $steps
+                    impl Persist<Book> for Chg {
+                        type Steps = Steps;
+                        async fn persist(
+                            self,
+                            _g: Grant<'_, '_, Book, Self>,
+                        ) -> Result<Write<Refusal, PayId>, Error> {
+                            Ok(Write::Applied(PayId(Uuid::nil())))
+                        }
+                    }
+                    impl crate::Operation<Book> for Cmd {
+                        type Change = Chg;
+                        fn bind(&self) -> crate::Action<'_, Book, Chg> {
+                            crate::Action::on_row_with::<DealRow, _>(
+                                self.deal_id,
+                                "RecordInvoicePayment",
+                                crate::Policy::Whole(&[Atom::Pay]),
+                                self,
+                                |_, _| Ok(Chg),
+                            )
+                        }
+                    }
+                    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, crate::Actions)]
+                    #[serde(rename_all = "snake_case")]
+                    #[actions(Book)]
+                    pub enum Command {
+                        RecordInvoicePayment(Cmd),
+                    }
+                    #[derive(Clone, PartialEq, Serialize, Deserialize, crate::Replicated)]
+                    #[reads]
+                    pub struct Book {
+                        access: crate::Permissions<Atom>,
+                        #[list]
+                        deals: crate::Rows<DealRow>,
+                        #[list]
+                        deal_payments: crate::Rows<PayRow>,
+                    }
+                    impl crate::Resource for Book {
+                        type Atom = Atom;
+                        type Command = Command;
+                        type Change = Change;
+                        type Refusal = Refusal;
+                        const NAME: &'static str = stringify!($mod_name);
+                        const DENIED: Refusal = Refusal::Denied;
+                        const SEES: Atom = Atom::Read;
+                        const ATOMS: &'static [Atom] = &[Atom::Read, Atom::Pay];
+                        fn permissions(&self) -> &crate::Permissions<Atom> {
+                            &self.access
+                        }
+                    }
+                    impl crate::Screen for Book {
+                        const SECTION: &'static str = "Fence";
+                        fn page(&self) -> crate::Page<crate::Form<Command>> {
+                            crate::Page::new("Fence")
+                        }
+                        fn refusal(_: &Refusal) -> &'static str {
+                            "Denied"
+                        }
+                    }
+                    impl Store for Book {
+                        fn keys() -> Vec<crate::pg::Key> {
+                            vec![crate::pg::Key::of::<AttemptId>(
+                                invoice_payment_attempts::id,
+                            )]
+                        }
+                        const MIGRATIONS: &'static [Migration] = &[];
+                        const SCHEMA: &'static [Binding] = SCHEMA;
+                        const READ: &'static [Relation<Atom>] = Self::READS;
+                        const FENCES: &'static [Fence] = $fences;
+                        const WORKERS: &'static [WorkerSpec] = $workers;
+                        const TRIGGERS: &'static [Trigger] = $triggers;
+                    }
+                }
+            };
+        }
+
+        // Omitting invoice_payment_attempts lock MUST fail Plan::compile.
+        fence_harness!(
+            missing_attempt_lock,
+            FENCES,
+            &[],
+            &[],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        // Valid fenced writer locks parent deals (upgraded to FOR NO KEY UPDATE) then all child sets.
+        fence_harness!(
+            valid_fenced,
+            FENCES,
+            &[],
+            &[],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    Attempts { deal_id: DealId } => invoice_payment_attempts::lock_under(invoice_payment_attempts::deal_id, &[invoice_payment_attempts::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        // Unfenced secondary surface sharing schema must fail unified lock_order!
+        fence_harness!(
+            unfenced_peer,
+            &[],
+            &[],
+            &[],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    Attempts { deal_id: DealId } => invoice_payment_attempts::lock_under(invoice_payment_attempts::deal_id, &[invoice_payment_attempts::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        // Worker declaring write to fenced table MUST fail Plan::compile AND Worker::for_store.
+        fence_harness!(
+            worker_writes_fenced,
+            FENCES,
+            &[WorkerSpec {
+                name: "rogue_pay",
+                writes: &["deal_payments"],
+                ports: &[],
+            }],
+            &[],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    Attempts { deal_id: DealId } => invoice_payment_attempts::lock_under(invoice_payment_attempts::deal_id, &[invoice_payment_attempts::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        // Worker declaring write to protected parent (`deals`) MUST fail Plan::compile.
+        fence_harness!(
+            worker_writes_parent,
+            FENCES,
+            &[WorkerSpec {
+                name: "rogue_deal",
+                writes: &["deals"],
+                ports: &[],
+            }],
+            &[],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    Attempts { deal_id: DealId } => invoice_payment_attempts::lock_under(invoice_payment_attempts::deal_id, &[invoice_payment_attempts::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        // Trigger targeting fenced table MUST fail Plan::compile.
+        fence_harness!(
+            trigger_targets_fenced,
+            FENCES,
+            &[],
+            &[Trigger {
+                table: "deal_payments",
+                after: After::Insert,
+                name: "rogue_trig",
+                function: "rogue_fn",
+                guarded: false,
+                destination: "deal_payments",
+            }],
+            crate::statements! {
+                pub enum Steps {
+                    @inputs Facts
+                    @guards Book { Deal: DealRow }
+                    Payments { deal_id: DealId } => deal_payments::lock_under(deal_payments::deal_id, &[deal_payments::id]),
+                    Attempts { deal_id: DealId } => invoice_payment_attempts::lock_under(invoice_payment_attempts::deal_id, &[invoice_payment_attempts::id]),
+                    AddPayment { deal_id: DealId } => deal_payments::insert().on(deal_payments::deal_id),
+                }
+            }
+        );
+
+        #[test]
+        fn fences_reject_missing_locks_rogue_workers_triggers_and_runtime_omissions() {
+            // (a) Omitting a fenced lock fails Plan::compile with exact message.
+            let err = Plan::compile::<missing_attempt_lock::Book>()
+                .err()
+                .expect("omitting required fenced lock must fail")
+                .to_string();
+            assert_eq!(
+                err,
+                "RecordInvoicePayment.AddPayment writes deal_payments without required lock on invoice_payment_attempts (local)"
+            );
+
+            // Valid fenced writer compiles and upgrades parent `deals` lock to FOR NO KEY UPDATE!
+            let valid_plan = Plan::compile::<valid_fenced::Book>().expect("valid fenced plan");
+            let deal_stmt = valid_plan.contracts[0]
+                .statements
+                .iter()
+                .find(|s| s.step == "Deal")
+                .unwrap();
+            assert!(
+                deal_stmt
+                    .hold
+                    .iter()
+                    .any(|(sql, _)| sql.contains("FOR NO KEY UPDATE")),
+                "Fence parent lock must upgrade to FOR NO KEY UPDATE: {:?}",
+                deal_stmt.hold
+            );
+
+            // Inconsistent fences across shared surfaces fail unified lock_order.
+            let peer_plan = Plan::compile::<unfenced_peer::Book>().unwrap();
+            let mismatch = lock_order(&[&valid_plan, &peer_plan])
+                .expect_err("inconsistent fences across shared plans must fail")
+                .to_string();
+            assert!(mismatch.contains("Store::FENCES"), "{mismatch}");
+
+            // (b) Worker writing fenced table or parent table fails Plan::compile & Worker::for_store.
+            let w_err = Plan::compile::<worker_writes_fenced::Book>()
+                .err()
+                .expect("worker writing fenced table must fail")
+                .to_string();
+            assert!(
+                w_err.contains("rogue_pay") && w_err.contains("deal_payments"),
+                "{w_err}"
+            );
+            assert!(Worker::for_store::<worker_writes_fenced::Book>("rogue_pay").is_err());
+
+            let p_err = Plan::compile::<worker_writes_parent::Book>()
+                .err()
+                .expect("worker writing fence parent table must fail")
+                .to_string();
+            assert!(
+                p_err.contains("rogue_deal") && p_err.contains("deals"),
+                "{p_err}"
+            );
+
+            // Trigger targeting fenced table fails Plan::compile.
+            let t_err = Plan::compile::<trigger_targets_fenced::Book>()
+                .err()
+                .expect("trigger targeting fenced table must fail")
+                .to_string();
+            assert!(t_err.contains("rogue_trig"), "{t_err}");
+
+            // Runtime proof: verify_fence_evidence rejects skipped probe or mismatched deal_id!
+            let write_stmt = valid_plan.contracts[0]
+                .statements
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.step == "AddPayment")
+                .unwrap();
+            let ws = Uuid::from_u128(1);
+            let deal_a = Uuid::from_u128(10);
+            let deal_b = Uuid::from_u128(20);
+            let write_vals = json!({ "deal_id": deal_a });
+            let full_probes = vec![
+                HeldProbe {
+                    step_idx: 0,
+                    target: ws,
+                    table: "deals",
+                    operation: "lock",
+                    parent_col: None,
+                    parent_id: Some(deal_a),
+                },
+                HeldProbe {
+                    step_idx: 1,
+                    target: ws,
+                    table: "deal_payments",
+                    operation: "lock_under",
+                    parent_col: Some("deal_id"),
+                    parent_id: Some(deal_a),
+                },
+                HeldProbe {
+                    step_idx: 2,
+                    target: ws,
+                    table: "invoice_payment_attempts",
+                    operation: "lock_under",
+                    parent_col: Some("deal_id"),
+                    parent_id: Some(deal_a),
+                },
+            ];
+            assert!(
+                verify_fence_evidence(
+                    "RecordInvoicePayment",
+                    write_stmt.0,
+                    write_stmt.1,
+                    &write_vals,
+                    ws,
+                    FENCES,
+                    &full_probes,
+                )
+                .is_ok()
+            );
+            // Skipping invoice_payment_attempts at runtime MUST be rejected before SQL!
+            let missing_probe = &full_probes[..2];
+            assert!(
+                verify_fence_evidence(
+                    "RecordInvoicePayment",
+                    write_stmt.0,
+                    write_stmt.1,
+                    &write_vals,
+                    ws,
+                    FENCES,
+                    missing_probe,
+                )
+                .is_err()
+            );
+            // Locking deal_b while writing deal_a MUST be rejected before SQL!
+            let wrong_deal_vals = json!({ "deal_id": deal_b });
+            assert!(
+                verify_fence_evidence(
+                    "RecordInvoicePayment",
+                    write_stmt.0,
+                    write_stmt.1,
+                    &wrong_deal_vals,
+                    ws,
+                    FENCES,
+                    &full_probes,
+                )
+                .is_err()
+            );
         }
     }
 }

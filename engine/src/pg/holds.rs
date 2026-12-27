@@ -123,10 +123,247 @@ pub(super) fn plan(contracts: &mut [Contract]) -> Result<(), Error> {
     ordered(contracts.iter().map(|c| (c.action, &c.holds.rows[..]))).map(|_| ())
 }
 
+/// Validate `Store::FENCES` declarations against `Store::SCHEMA` (when present).
+pub(super) fn validate_fences(fences: &[Fence], schema: &[Binding]) -> Result<(), Error> {
+    let mut writers = BTreeSet::new();
+    let base = |name: &str| schema.iter().find(|b| !b.view && b.name == name);
+    for fence in fences {
+        reader::identifier(fence.writing)?;
+        if !writers.insert(fence.writing) {
+            return Err(format!(
+                "Duplicate Store::FENCES declaration for `{}`",
+                fence.writing
+            )
+            .into());
+        }
+        if fence.must_hold.is_empty() {
+            return Err(format!(
+                "Fence on `{}` must require at least one table in must_hold",
+                fence.writing
+            )
+            .into());
+        }
+        let mut reqs = BTreeSet::new();
+        for &req in fence.must_hold {
+            reader::identifier(req)?;
+            if !reqs.insert(req) {
+                return Err(format!(
+                    "Fence on `{}` lists duplicate required table `{req}`",
+                    fence.writing
+                )
+                .into());
+            }
+        }
+        if let Some((parent_tbl, fk_col)) = fence.parent {
+            reader::identifier(parent_tbl)?;
+            reader::identifier(fk_col)?;
+            if !reqs.contains(parent_tbl) {
+                return Err(format!(
+                    "Fence on `{}` names parent `{parent_tbl}` which is not in must_hold",
+                    fence.writing
+                )
+                .into());
+            }
+        }
+        if !schema.is_empty() {
+            let Some(writing_binding) = base(fence.writing) else {
+                return Err(
+                    format!("Fence declares unknown base table `{}`", fence.writing).into(),
+                );
+            };
+            for &req in fence.must_hold {
+                if base(req).is_none() {
+                    return Err(format!(
+                        "Fence on `{}` requires unknown base table `{req}`",
+                        fence.writing
+                    )
+                    .into());
+                }
+            }
+            if let Some((parent_tbl, fk_col)) = fence.parent {
+                if fence.writing != parent_tbl
+                    && !writing_binding
+                        .fields
+                        .iter()
+                        .any(|f| f.name == fk_col && f.parent == Some(parent_tbl))
+                {
+                    return Err(format!(
+                        "Fence on `{}` requires FK `{}.{fk_col}` -> `{parent_tbl}`",
+                        fence.writing, fence.writing
+                    )
+                    .into());
+                }
+                for &req in fence.must_hold {
+                    if req == parent_tbl {
+                        continue;
+                    }
+                    let req_binding = base(req).expect("validated base table");
+                    if !req_binding
+                        .fields
+                        .iter()
+                        .any(|f| f.name == fk_col && f.parent == Some(parent_tbl))
+                    {
+                        return Err(format!(
+                            "Fence on `{}` requires FK `{req}.{fk_col}` -> `{parent_tbl}`",
+                            fence.writing
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn real_lock_base(step: &Compiled) -> Option<Name> {
+    if !matches!(step.operation, "lock" | "lock_many" | "lock_under") {
+        return None;
+    }
+    if let Some(base) = step.table.strip_prefix("read_") {
+        (step.scope == "guard" || !step.hold.is_empty()).then_some(base)
+    } else {
+        Some(step.table)
+    }
+}
+
+/// Statically verify every contract, trigger, and worker obeys `fences`.
+pub(super) fn check_fences(
+    contracts: &[Contract],
+    fences: &[Fence],
+    triggers: &[Trigger],
+    workers: &[WorkerSpec],
+) -> Result<(), Error> {
+    if fences.is_empty() {
+        return Ok(());
+    }
+    for trigger in triggers {
+        if fences
+            .iter()
+            .any(|f| f.writing == trigger.table || f.writing == trigger.destination)
+        {
+            return Err(format!(
+                "Trigger `{}` ({} -> {}) cannot target fenced table",
+                trigger.name, trigger.table, trigger.destination
+            )
+            .into());
+        }
+    }
+    for worker in workers {
+        for &tbl in worker.writes {
+            if let Some(f) = fences
+                .iter()
+                .find(|f| f.writing == tbl || f.parent.is_some_and(|(p, _)| p == tbl))
+            {
+                return Err(format!(
+                    "Worker `{}` cannot declare write to fenced or parent table `{tbl}` (fenced by `{}`)",
+                    worker.name, f.writing
+                )
+                .into());
+            }
+        }
+    }
+    for contract in contracts {
+        for fence in fences {
+            if !contract.holds.writes.contains(fence.writing) {
+                continue;
+            }
+            for (write_idx, write_stmt) in contract.statements.iter().enumerate() {
+                if !matches!(write_stmt.operation, "insert" | "update")
+                    || write_stmt.table != fence.writing
+                {
+                    continue;
+                }
+                let scope_label = match write_stmt.across {
+                    Some((ct, cc)) => format!("across {ct}.{cc}"),
+                    None => "local".to_owned(),
+                };
+                if let Some((parent_tbl, fk_col)) = fence.parent {
+                    if !write_stmt.input.contains(&fk_col) {
+                        return Err(format!(
+                            "{}.{} writes {} without required parent FK column `{fk_col}` ({scope_label})",
+                            contract.action, write_stmt.step, fence.writing
+                        )
+                        .into());
+                    }
+                    let parent_idx = contract.statements[..write_idx].iter().position(|s| {
+                        s.across == write_stmt.across
+                            && matches!(s.operation, "lock" | "lock_many")
+                            && real_lock_base(s) == Some(parent_tbl)
+                    });
+                    for &req in fence.must_hold {
+                        let ok = contract.holds.rows.contains(&req)
+                            && if req == parent_tbl {
+                                parent_idx.is_some()
+                            } else {
+                                parent_idx.is_some_and(|p_idx| {
+                                    contract.statements[p_idx + 1..write_idx].iter().any(|s| {
+                                        s.across == write_stmt.across
+                                            && s.operation == "lock_under"
+                                            && s.owner == Some(fk_col)
+                                            && real_lock_base(s) == Some(req)
+                                    })
+                                })
+                            };
+                        if !ok {
+                            return Err(format!(
+                                "{}.{} writes {} without required lock on {req} ({scope_label})",
+                                contract.action, write_stmt.step, fence.writing
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    for &req in fence.must_hold {
+                        let ok = contract.holds.rows.contains(&req)
+                            && contract.statements[..write_idx].iter().any(|s| {
+                                s.across == write_stmt.across && real_lock_base(s) == Some(req)
+                            });
+                        if !ok {
+                            return Err(format!(
+                                "{}.{} writes {} without required lock on {req} ({scope_label})",
+                                contract.action, write_stmt.step, fence.writing
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type NormalizedFences = BTreeMap<Name, (BTreeSet<Name>, Option<(Name, Name)>)>;
+
+fn normalize_fences(fences: &[Fence]) -> NormalizedFences {
+    fences
+        .iter()
+        .map(|f| (f.writing, (f.must_hold.iter().copied().collect(), f.parent)))
+        .collect()
+}
+
 /// Compute one deterministic global topological table lock order across one or
-/// more `Plan`s sharing a Postgres schema, sorting all distinct `holds.rows`
-/// tables (including singletons) by `(transitive predecessor count, table_name)`.
+/// more `Plan`s sharing a Postgres schema, verifying unified `Store::FENCES`
+/// consistency and sorting all distinct `holds.rows` tables (including singletons)
+/// by `(transitive predecessor count, table_name)`.
 pub fn lock_order(plans: &[&Plan]) -> Result<Vec<Name>, Error> {
+    if let Some((first, rest)) = plans.split_first() {
+        let expected = normalize_fences(first.fences);
+        for other in rest {
+            if normalize_fences(other.fences) != expected {
+                return Err(format!(
+                    "Shared plans disagree on Store::FENCES (`{}` vs `{}`)",
+                    first.resource_name(),
+                    other.resource_name()
+                )
+                .into());
+            }
+        }
+        for plan in plans {
+            check_fences(&plan.contracts, first.fences, plan.triggers, plan.workers)?;
+        }
+    }
     ordered(
         plans
             .iter()
